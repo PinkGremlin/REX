@@ -8,6 +8,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+import json
 
 ROOT = Path(__file__).resolve().parent.parent
 REX = ROOT / "build/rex"
@@ -44,6 +45,13 @@ def make_fixtures(tmp):
     binp = Path(tmp) / "fixture"
     subprocess.run([clang, "-O2", "-g", "-o", str(binp), str(src)], check=True)
     paths["fixture"] = binp
+    try:
+        out = subprocess.check_output(
+            [str(REX), "funcs", str(binp), "--name", "work"], text=True
+        )
+        paths["fixture_work"] = json.loads(out)["items"][0]["addr"]
+    except Exception:
+        paths["fixture_work"] = "0x1120"
     if Path("/usr/bin/perf").exists():
         try:
             out = subprocess.check_output([str(REX), "funcs", "/usr/bin/perf", "--limit", "1"], text=True)
@@ -87,6 +95,11 @@ def main():
             add("line fixture", ["line", f, "--va", "0x1120"])
             add("dwarf fixture", ["dwarf", f, "--limit", "16"])
             add("decompile fixture", ["decompile", f, "--va", "0x1120"])
+            add("decompile fixture page", ["decompile", f, "--va", fx["fixture_work"], "--line-limit", "64"])
+            add("decompile fixture resume", ["decompile", f, "--va", fx["fixture_work"], "--line-start", "16", "--line-limit", "64"])
+            add("decompile-all fixture", ["decompile-all", f, "--limit", "4", "--line-limit", "32"])
+            add("cfg fixture page", ["cfg", f, "--va", fx["fixture_work"], "--limit", "16"])
+            add("callers fixture", ["callers", f, "--va", fx["fixture_work"], "--limit", "16"])
             add("inline fixture", ["inline", f, "--va", "0x1120"])
         add("analyze build/rex", ["analyze", str(REX)], args.slow_runs)
         add("funcs --discover build/rex", ["funcs", str(REX), "--discover", "--limit", "16"], args.slow_runs)

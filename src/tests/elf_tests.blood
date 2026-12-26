@@ -29,6 +29,17 @@ priv fn run_rex(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process }
     std.sys.Process.run_status(cmd)?
 }
 
+priv fn hex_u64(text: str) -> u64 {
+    let v: u64 = 0
+    let n = text.len()
+    if n < 3 { return 0 }
+    for i in 2..n {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(i)) else { return 0 }
+        v = (v << 4) | digit.to_u64()
+    }
+    v
+}
+
 @tag("integration")
 test "CLI reads the ELF header" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -1388,12 +1399,140 @@ test "stripped recursive discovery finds entry-referenced code" {
         let aj = std.json.Cursor.new(an.stdout)
         let discovered = aj.field("discovered_functions")?.as_u64()?
         let eh = aj.field("eh_frame_functions")?.as_u64()?
+        let total = aj.field("functions")?.as_u64()?
         assert discovered > 0
-        assert aj.field("functions")?.as_u64()? > eh
+        assert total > eh
         assert aj.field("immediate_targets")?.as_u64()? > 0
         let fs = run_rex(["funcs", "./build/rex", "--discover", "--limit", "4096"])?
         assert fs.status == .Code(0) && fs.stderr.is_empty()
         assert fs.stdout.contains("\"sources\":[\"call\"]")
+        let fj = std.json.Cursor.new(fs.stdout)
+        assert fj.field("stop_reason")?.as_str()? == "end"
+        let items = fj.field("items")?
+        let rows: u64 = 0
+        let max_end: u64 = 0
+        let overlaps = false
+        while items.next_elem()? is .Some(item) {
+            let addr = hex_u64(item.field("addr")?.as_str()?)
+            let end = hex_u64(item.field("end")?.as_str()?)
+            if max_end > addr { overlaps = true }
+            if end > max_end { max_end = end }
+            rows += 1
+        }
+        assert !overlaps
+        assert rows == total
+    }
+}
+
+@tag("integration")
+test "decompile pagination, cfg paging, callers and string annotations work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-pager")?
+        defer dir.close_quiet()
+        let src = dir.join("pager.c")?
+        let bin = dir.join("pager")?
+        let stripped = dir.join("pager-s")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("#include <stdio.h>\n")
+        source.push_str("__attribute__((noinline)) int sum(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) s += p[i]; return s; }\n")
+        source.push_str("int main(void) { int a[2] = {1, 2}; puts(\"rex-string-marker\"); return sum(a, 2); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", "-no-pie", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let sum_q = run_rex(["funcs", bin.clone(), "--name", "sum"])?
+        assert sum_q.status == .Code(0) && sum_q.stderr.is_empty()
+        let sum_item = std.json.Cursor.new(sum_q.stdout).field("items")?.index(0)?
+        let sum_addr = sum_item.field("addr")?.as_str()?
+        let sum_end = sum_item.field("end")?.as_str()?
+        let main_q = run_rex(["funcs", bin.clone(), "--name", "main"])?
+        assert main_q.status == .Code(0) && main_q.stderr.is_empty()
+        let main_addr = std.json.Cursor.new(main_q.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+
+        let p1 = run_rex(["cfg", bin.clone(), "--va", sum_addr.clone(), "--limit", "1"])?
+        assert p1.status == .Code(0) && p1.stderr.is_empty()
+        let pj1 = std.json.Cursor.new(p1.stdout)
+        assert pj1.field("blocks_emitted")?.as_u64()? == 1
+        assert pj1.field("blocks_total")?.as_u64()? > 1
+        assert pj1.field("blocks_offset")?.as_u64()? == 0
+        assert pj1.field("blocks_truncated")?.as_bool()? == true
+        let next_block = pj1.field("next_cursor")?.as_str()?
+        assert next_block.starts_with("0x")
+        let p1_blocks = pj1.field("blocks")?
+        let p1_count: u64 = 0
+        while p1_blocks.next_elem()? is .Some(_) { p1_count += 1 }
+        assert p1_count == 1
+        let p2 = run_rex(["cfg", bin.clone(), "--va", sum_addr.clone(), "--cursor", next_block.clone(), "--limit", "2"])?
+        assert p2.status == .Code(0) && p2.stderr.is_empty()
+        let pj2 = std.json.Cursor.new(p2.stdout)
+        assert pj2.field("blocks_offset")?.as_u64()? == 1
+        assert pj2.field("blocks_emitted")?.as_u64()? >= 1
+        let p2_blocks = pj2.field("blocks")?
+        assert p2_blocks.index(0)?.field("start")?.as_str()? == next_block
+
+        let d1 = run_rex(["decompile", bin.clone(), "--va", sum_addr.clone(), "--line-limit", "2"])?
+        assert d1.status == .Code(0) && d1.stderr.is_empty()
+        let dj1 = std.json.Cursor.new(d1.stdout)
+        assert dj1.field("line_start")?.as_u64()? == 0
+        assert dj1.field("line_limit")?.as_u64()? == 2
+        assert dj1.field("lines_emitted")?.as_u64()? == 2
+        assert dj1.field("next_line")?.as_u64()? == 2
+        assert dj1.field("truncated")?.as_bool()? == true
+        assert dj1.field("stop_reason")?.as_str()? == "line_limit"
+        let d2 = run_rex(["decompile", bin.clone(), "--va", sum_addr.clone(), "--line-start", "2", "--line-limit", "500"])?
+        assert d2.status == .Code(0) && d2.stderr.is_empty()
+        let dj2 = std.json.Cursor.new(d2.stdout)
+        assert dj2.field("line_start")?.as_u64()? == 2
+        assert dj2.field("lines_emitted")?.as_u64()? > 0
+        assert dj2.field("total_lines")?.as_u64()? > 2
+        assert dj2.field("truncated")?.as_bool()? == false
+        assert dj2.field("stop_reason")?.as_str()? == "complete"
+
+        let cp = std.sys.command("cp")
+        cp.args = [bin.clone(), stripped.clone()]
+        cp.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cp)?).status == .Code(0)
+        let strip = std.sys.command("strip")
+        strip.args = [stripped.clone()]
+        strip.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(strip)?).status == .Code(0)
+        let oc = std.sys.command("objcopy")
+        oc.args = ["--remove-section", ".eh_frame", "--remove-section", ".eh_frame_hdr", stripped.clone()]
+        oc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(oc)?).status == .Code(0)
+
+        let cold = run_rex(["func", stripped.clone(), "--va", sum_addr.clone()])?
+        assert cold.status == .Code(0) && cold.stderr.is_empty()
+        let cj = std.json.Cursor.new(cold.stdout)
+        assert cj.field("addr")?.as_str()? == sum_addr
+        assert cj.field("end")?.as_str()? == sum_end
+        assert cold.stdout.contains("\"sources\":[\"call\"]")
+
+        let sdec = run_rex(["decompile", stripped.clone(), "--va", sum_addr.clone()])?
+        assert sdec.status == .Code(0) && sdec.stderr.is_empty()
+        assert std.json.Cursor.new(sdec.stdout).field("signature")?.as_str()?.contains("void* rdi")
+        let mdec = run_rex(["decompile", stripped.clone(), "--va", main_addr.clone()])?
+        assert mdec.status == .Code(0) && mdec.stderr.is_empty()
+        assert mdec.stdout.contains("rex-string-marker")
+
+        let callers = run_rex(["callers", stripped.clone(), "--va", sum_addr.clone(), "--limit", "2"])?
+        assert callers.status == .Code(0) && callers.stderr.is_empty()
+        let clj = std.json.Cursor.new(callers.stdout)
+        assert clj.field("count")?.as_u64()? >= 1
+        let first = clj.field("items")?.index(0)?
+        assert first.field("target")?.as_str()? == sum_addr
+        assert first.field("caller")?.as_str()? == main_addr
+        assert first.field("kind")?.as_str()? == "call"
+
+        let all = run_rex(["decompile-all", bin, "--limit", "2", "--line-limit", "8"])?
+        assert all.status == .Code(0) && all.stderr.is_empty()
+        let aj = std.json.Cursor.new(all.stdout)
+        assert aj.field("count")?.as_u64()? == 2
+        assert aj.field("stop_reason")?.as_str()? == "page_limit"
+        assert aj.field("next_cursor")?.as_str()?.starts_with("0x")
+        assert aj.field("items")?.index(0)?.field("lines_emitted")?.as_u64()? <= 8
     }
 }
 
@@ -1494,11 +1633,13 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"search\",\"arguments\":{\"path\":$encoded,\"mode\":\"string\",\"query\":\"main\"}",
             "\"name\":\"list_functions\",\"arguments\":{\"path\":$encoded,\"limit\":4}",
             "\"name\":\"function_info\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
-            "\"name\":\"function_cfg\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"function_cfg\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\",\"limit\":1}",
             "\"name\":\"callgraph\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
             "\"name\":\"references\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"callers\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"decompile_all\",\"arguments\":{\"path\":$encoded,\"limit\":2,\"line_limit\":8}",
             "\"name\":\"line\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
-            "\"name\":\"decompile\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"decompile\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\",\"line_limit\":2}",
             "\"name\":\"plt\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"relocations\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"dynamic\",\"arguments\":{\"path\":$encoded}",
@@ -1533,6 +1674,8 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("summary")
                 assert list.contains("list_functions")
                 assert list.contains("decompile")
+                assert list.contains("decompile_all")
+                assert list.contains("callers")
                 assert list.contains("search")
                 assert list.contains("wstrings")
                 assert list.contains("vtables")

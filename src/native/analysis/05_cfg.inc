@@ -558,10 +558,15 @@ static int cfg_target_in_function(uint64_t start, uint64_t end, uint64_t target)
         return 0;
     if (end && target >= end)
         return 0;
-    if (!end && target != start) {
-        uint64_t es = 0, ee = 0;
-        if (eh_lookup(target, &es, &ee) && es != start)
+    if (target != start) {
+        /* Another discovered function start is a tail call, not a local block. */
+        if (G.call_starts_loaded && call_start_exists(target))
             return 0;
+        if (!end) {
+            uint64_t es = 0, ee = 0;
+            if (eh_lookup(target, &es, &ee) && es != start)
+                return 0;
+        }
     }
     return 1;
 }
@@ -578,9 +583,14 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
         return 0;
     uint64_t hard_end = end;
     if (!hard_end) {
+        ensure_call_starts();
         uint64_t nxt = 0;
         if (eh_next_start(start, &nxt) && nxt > start && nxt - start < (1ull << 24))
             hard_end = nxt;
+        uint64_t cnext = next_call_start_after(start);
+        if (cnext > start && cnext - start < (1ull << 24)
+            && (!hard_end || cnext < hard_end))
+            hard_end = cnext;
     }
     WorkList wl = {0};
     if (!wl_push(&wl, start))

@@ -545,6 +545,9 @@ typedef struct {
     size_t nfuncs, capfuncs;
     int funcs_loaded;
     int funcs_expanded;
+    uint64_t *call_starts;
+    size_t ncall_starts, capcall_starts;
+    int call_starts_loaded;
     csh cfg_handle;
     cs_insn *cfg_insn;
     int cfg_ready;
@@ -623,6 +626,11 @@ static void analysis_reset_indexes(void)
     G.capfuncs = 0;
     G.funcs_loaded = 0;
     G.funcs_expanded = 0;
+    free(G.call_starts);
+    G.call_starts = NULL;
+    G.ncall_starts = 0;
+    G.capcall_starts = 0;
+    G.call_starts_loaded = 0;
     G.ph_loaded = 0;
     G.ph_valid = 0;
     G.sec_loaded = 0;

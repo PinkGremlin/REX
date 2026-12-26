@@ -152,6 +152,15 @@ static void merge_functions(RexFunc *arr, size_t n)
     G.funcs = arr;
     G.nfuncs = out;
     G.capfuncs = n;
+    /* Keep the sorted table disjoint. Discovered CFG ends can spill into a
+       following function when no unwind info bounds them; the next recovered
+       start is the authoritative boundary for the previous function. */
+    for (size_t i = 0; i + 1 < out; ++i) {
+        RexFunc *f = &arr[i];
+        uint64_t next = arr[i + 1].addr;
+        if (next > f->addr && (f->end == 0 || f->end > next))
+            f->end = next;
+    }
 }
 
 static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t *cap);
@@ -442,6 +451,8 @@ static int symbol_containing_va(uint64_t va, uint64_t *start, uint64_t *end,
     return found;
 }
 
+static void ensure_functions_expanded(void);
+
 static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallback)
 {
     memset(out, 0, sizeof *out);
@@ -472,6 +483,14 @@ static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallba
             } else if (symbol_containing_va(va, &start, &end, &nm, &nl, &bind, &ty)) {
                 have_symbol = 1;
             } else if (allow_address_fallback && is_exec_va(va)) {
+                if (!G.funcs_expanded) {
+                    ensure_functions_expanded();
+                    size_t idx = 0;
+                    if (func_find_containing(va, &idx) || func_find_exact(va, &idx)) {
+                        *out = G.funcs[idx];
+                        return 1;
+                    }
+                }
                 start = va;
             } else {
                 return 0;
@@ -685,6 +704,80 @@ static int analyze_u64_compare(const void *a, const void *b)
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
+static void call_starts_add(uint64_t va)
+{
+    if (!analyze_is_code_va(va))
+        return;
+    if (G.ncall_starts == G.capcall_starts) {
+        size_t nc = G.capcall_starts ? G.capcall_starts * 2 : 512;
+        uint64_t *ns = realloc(G.call_starts, nc * sizeof *ns);
+        if (!ns)
+            return;
+        G.call_starts = ns;
+        G.capcall_starts = nc;
+    }
+    G.call_starts[G.ncall_starts++] = va;
+}
+
+static void call_starts_finish(void)
+{
+    if (!G.call_starts || !G.ncall_starts)
+        return;
+    qsort(G.call_starts, G.ncall_starts, sizeof *G.call_starts, analyze_u64_compare);
+    size_t out = 1;
+    for (size_t i = 1; i < G.ncall_starts; ++i) {
+        if (G.call_starts[i] != G.call_starts[out - 1])
+            G.call_starts[out++] = G.call_starts[i];
+    }
+    G.ncall_starts = out;
+}
+
+static int call_start_exists(uint64_t va)
+{
+    if (!G.call_starts || !G.ncall_starts)
+        return 0;
+    size_t lo = 0, hi = G.ncall_starts;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.call_starts[mid] < va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < G.ncall_starts && G.call_starts[lo] == va;
+}
+
+static uint64_t next_call_start_after(uint64_t va)
+{
+    if (!G.call_starts || !G.ncall_starts)
+        return 0;
+    size_t lo = 0, hi = G.ncall_starts;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.call_starts[mid] <= va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < G.ncall_starts ? G.call_starts[lo] : 0;
+}
+
+static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap,
+                                           int add_funcs, AnalyzeStats *stats);
+
+static void ensure_call_starts(void)
+{
+    if (G.call_starts_loaded)
+        return;
+    AnalyzeStats st;
+    memset(&st, 0, sizeof st);
+    discover_call_functions_linear(NULL, NULL, NULL, 0, &st);
+    if (!G.call_starts_loaded) {
+        G.call_starts_loaded = 1;
+        call_starts_finish();
+    }
+}
+
 static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap,
                                            int add_funcs, AnalyzeStats *stats)
 {
@@ -702,6 +795,9 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         stats->decoder_error = 1;
         return;
     }
+    int collect_starts = !G.call_starts_loaded;
+    if (collect_starts)
+        G.call_starts_loaded = 1;
     const uint64_t budget = 16ull * 1024 * 1024;
     uint64_t *starts = NULL;
     size_t nstarts = 0, capstarts = 0;
@@ -752,6 +848,8 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
                     if (analyze_is_code_va(target)) {
                         stats->call_targets++;
                         analyze_add_start(&starts, &nstarts, &capstarts, target);
+                        if (collect_starts)
+                            call_starts_add(target);
                     }
                 } else {
                     stats->indirect_calls++;
@@ -774,6 +872,8 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
             if (ci->size >= 4 && ci->bytes[0] == 0xf3 && ci->bytes[1] == 0x0f
                 && ci->bytes[2] == 0x1e && ci->bytes[3] == 0xfa) {
                 analyze_add_start(&starts, &nstarts, &capstarts, insn_va);
+                if (collect_starts)
+                    call_starts_add(insn_va);
             }
             if (stats->scanned_bytes >= budget) {
                 stats->scan_limited = 1;
@@ -792,6 +892,8 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         }
     }
     free(starts);
+    if (collect_starts)
+        call_starts_finish();
 }
 
 typedef struct {
@@ -842,6 +944,7 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
     load_phdrs();
     if (!G.sec_valid || !G.secs || !cfg_ensure_handle())
         return;
+    ensure_call_starts();
     enum { FUNC_QMAX = 16384 };
     uint64_t *queue = malloc(FUNC_QMAX * sizeof *queue);
     if (!queue) return;
@@ -927,6 +1030,9 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
                         target = at;
                 }
                 if (target && analyze_is_code_va(target) && target != ri->va) {
+                    uint64_t es = 0, ee = 0;
+                    if (eh_lookup(target, &es, &ee) && es != target)
+                        continue; /* internal label/code pointer inside a known FDE */
                     stats->immediate_targets++;
                     if (func_addr_set_add(&seen, target) && qn < FUNC_QMAX) {
                         queue[qn++] = target;
@@ -942,5 +1048,18 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
     #undef RECUR_PUSH
     free(seen.keys);
     free(queue);
+}
+
+static void ensure_functions_expanded(void)
+{
+    if (G.funcs_expanded)
+        return;
+    ensure_funcs_loaded();
+    AnalyzeStats st;
+    memset(&st, 0, sizeof st);
+    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st);
+    if (G.funcs && G.nfuncs)
+        merge_functions(G.funcs, G.nfuncs);
+    G.funcs_expanded = 1;
 }
 

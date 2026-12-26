@@ -12,7 +12,7 @@ priv const TOOLS_SUFFIX: str = "},"
 priv const TOOL_LEGACY_PREFIX: str = "{\"jsonrpc\":\"2.0\",\"result\":{"
 priv const TOOL_MODERN_PREFIX: str = "{\"jsonrpc\":\"2.0\",\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"rex\",\"version\":\"0.1.0\"}},"
 
-const TOOLS_JSON: str = r#"[{"name":"inspect","description":"Read the header of a local x86-64 ELF file without executing it.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a local ELF file"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"map_address","description":"Map an ELF virtual address using its PT_LOAD segments. Returns file-backed, zero-fill, unmapped, or ambiguous.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a local ELF file"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$","description":"ELF virtual address in hexadecimal, not a runtime address"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"map_file_offset","description":"Map a file offset to its ELF virtual address using file-backed PT_LOAD segments.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","offset"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"disassemble","description":"Decode up to 128 x86-64 instructions at a file-backed ELF virtual address (Intel syntax). For a whole function/CFG use function_cfg; for raw data use read_bytes.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute ELF file path"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"count":{"type":"integer","minimum":1,"maximum":128,"default":32}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"browse_elf","description":"Page through ELF sections, symbol-table symbols/functions/imports or printable ASCII. Functions/imports come from symbol tables; for stripped binaries use list_functions/analyze. Pass next_cursor with the same view and filter.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"view":{"enum":["sections","symbols","functions","imports","strings"],"type":"string"},"name":{"type":"string","description":"Exact symbol name (up to 256 bytes)"},"limit":{"type":"integer","minimum":1,"maximum":4096},"cursor":{"type":"string","description":"Continuation returned by the preceding page"}},"required":["path","view"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"find_xrefs","description":"Legacy one-shot executable operand xref scan (may include constants and stops on undecodable bytes). Prefer references for cursor pagination, function attribution and data references.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":64}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"summary","description":"Return a complete static summary of an ELF image: segments, sections, dynamic libraries, hardening, build-id, debug/unwind presence and relocation count.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute ELF file path"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"relocations","description":"Page through ELF relocations with type names, symbol names, addends and relocation sections.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":256},"cursor":{"type":"string","description":"Continuation cursor returned by the preceding page"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"dynamic","description":"Return the ELF dynamic section table, needed libraries, soname/rpath/runpath and init/fini arrays.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"notes","description":"Return parsed ELF notes including build-id, GNU ABI tag, GNU properties and generic note ownership.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"list_functions","description":"Page through discovered functions (symbols, .eh_frame FDEs, entry/init seeds and PLT stubs) with addresses, bounds, names and discovery sources.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string","description":"Continuation address from next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":64},"name":{"type":"string","description":"Exact symbol name filter"},"discover":{"type":"boolean","description":"Also scan executable bytes for call/immediate/endbr function starts","default":false}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"function_info","description":"Summarize the function containing a virtual address: bounds, name, block/call counts, direct call targets and CFG stop reason.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"function_cfg","description":"Return the recovered control-flow graph for the function containing a virtual address, including basic blocks, edges, instructions and calls.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"callgraph","description":"Traverse the direct call graph from a function address to a bounded depth and node limit.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"depth":{"type":"integer","minimum":1,"maximum":8,"default":1},"limit":{"type":"integer","minimum":1,"maximum":2048,"default":256}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"references","description":"Find instructions referencing a virtual address using a linear executable sweep, attributed to containing functions, with cursor pagination.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"cursor":{"type":"string","description":"Continuation address from next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":64}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"segments","description":"Return ELF program headers with type names, permissions, file/memory extents and alignment.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"read_bytes","description":"Read a bounded hex and ASCII view of file-backed bytes by virtual address or file offset.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"offset":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"length":{"type":"integer","minimum":1,"maximum":4096,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"plt","description":"Page through PLT stubs resolved through relocation metadata, including stub/got addresses and imported symbol names.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"search","description":"Search file bytes, symbol names or import/export names with pagination. Modes: string, symbol, bytes (hex).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"mode":{"enum":["string","symbol","bytes"],"type":"string"},"query":{"type":"string","description":"Substring, symbol name substring, or even-length hex bytes"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":32}},"required":["path","mode","query"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"line","description":"Look up DWARF line-table source information (file, directory, line, column) for a virtual address.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"decompile","description":"Lift a bounded function CFG into heuristic C-like pseudocode with per-statement instruction provenance. Unsupported instructions remain explicit asm() lines.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"dwarf","description":"Parse DWARF .debug_info into compilation units and paginated type records (structs, unions, enums, typedefs and members).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","description":"Substring filter for type names"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":512,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"wstrings","description":"Page through UTF-16LE printable ASCII strings (minimum 4 characters) with preview trimming and a scan budget.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":256}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"analyze","description":"Run bounded whole-binary code discovery and coverage analysis, reporting function sources, decoded/executable byte counts, direct/indirect calls and scan status.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"vtables","description":"Recover Itanium C++ vtables and RTTI class names from symbols or RELA/REL relocation metadata, including virtual method targets.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"demangle","description":"Demangle an Itanium C++ or legacy Rust symbol name into a readable identifier.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"signatures","description":"Generate or match FLIRT-style normalized instruction signatures for discovered functions.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"mode":{"enum":["make","match"],"type":"string"},"db":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":65536,"default":4096}},"required":["path","mode"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"inline","description":"Reconstruct inlined call frames at a virtual address, including call-site metadata, concrete parameter/variable locations and in-scope status.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}]"#
+const TOOLS_JSON: str = r#"[{"name":"inspect","description":"Read the header of a local x86-64 ELF file without executing it.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a local ELF file"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"map_address","description":"Map an ELF virtual address using its PT_LOAD segments. Returns file-backed, zero-fill, unmapped, or ambiguous.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a local ELF file"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$","description":"ELF virtual address in hexadecimal, not a runtime address"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"map_file_offset","description":"Map a file offset to its ELF virtual address using file-backed PT_LOAD segments.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","offset"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"disassemble","description":"Decode up to 128 x86-64 instructions at a file-backed ELF virtual address (Intel syntax). For a whole function/CFG use function_cfg; for raw data use read_bytes.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute ELF file path"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"count":{"type":"integer","minimum":1,"maximum":128,"default":32}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"browse_elf","description":"Page through ELF sections, symbol-table symbols/functions/imports or printable ASCII. Functions/imports come from symbol tables; for stripped binaries use list_functions/analyze. Pass next_cursor with the same view and filter.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"view":{"enum":["sections","symbols","functions","imports","strings"],"type":"string"},"name":{"type":"string","description":"Exact symbol name (up to 256 bytes)"},"limit":{"type":"integer","minimum":1,"maximum":4096},"cursor":{"type":"string","description":"Continuation returned by the preceding page"}},"required":["path","view"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"find_xrefs","description":"Legacy one-shot executable operand xref scan (may include constants and stops on undecodable bytes). Prefer references for cursor pagination, function attribution and data references.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":64}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"summary","description":"Return a complete static summary of an ELF image: segments, sections, dynamic libraries, hardening, build-id, debug/unwind presence and relocation count.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute ELF file path"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"relocations","description":"Page through ELF relocations with type names, symbol names, addends and relocation sections.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":256},"cursor":{"type":"string","description":"Continuation cursor returned by the preceding page"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"dynamic","description":"Return the ELF dynamic section table, needed libraries, soname/rpath/runpath and init/fini arrays.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"notes","description":"Return parsed ELF notes including build-id, GNU ABI tag, GNU properties and generic note ownership.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"list_functions","description":"Page through discovered functions (symbols, .eh_frame FDEs, entry/init seeds and PLT stubs) with addresses, bounds, names and discovery sources.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string","description":"Continuation address from next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":64},"name":{"type":"string","description":"Exact symbol name filter"},"discover":{"type":"boolean","description":"Also scan executable bytes for call/immediate/endbr function starts","default":false}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"function_info","description":"Summarize the function containing a virtual address: bounds, name, block/call counts, direct call targets and CFG stop reason.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"function_cfg","description":"Return a page of the recovered control-flow graph for the function containing a virtual address, including basic blocks, edges, instructions and calls. Use next_cursor as cursor for the next block page.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"cursor":{"type":"string","description":"Block start address cursor returned as next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":128,"description":"Maximum basic blocks to return"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"callgraph","description":"Traverse the direct call graph from a function address to a bounded depth and node limit.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"depth":{"type":"integer","minimum":1,"maximum":8,"default":1},"limit":{"type":"integer","minimum":1,"maximum":2048,"default":256}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"references","description":"Find instructions referencing a virtual address using a linear executable sweep, attributed to containing functions, with cursor pagination.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"cursor":{"type":"string","description":"Continuation address from next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":64}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"callers","description":"Find direct call and tail-jump sites that target the function containing a virtual address, with caller attribution and cursor pagination.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"cursor":{"type":"string","description":"Continuation call-site address returned as next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":64}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"segments","description":"Return ELF program headers with type names, permissions, file/memory extents and alignment.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"read_bytes","description":"Read a bounded hex and ASCII view of file-backed bytes by virtual address or file offset.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"offset":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"length":{"type":"integer","minimum":1,"maximum":4096,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"plt","description":"Page through PLT stubs resolved through relocation metadata, including stub/got addresses and imported symbol names.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"search","description":"Search file bytes, symbol names or import/export names with pagination. Modes: string, symbol, bytes (hex).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"mode":{"enum":["string","symbol","bytes"],"type":"string"},"query":{"type":"string","description":"Substring, symbol name substring, or even-length hex bytes"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":32}},"required":["path","mode","query"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"line","description":"Look up DWARF line-table source information (file, directory, line, column) for a virtual address.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"decompile","description":"Lift a bounded function CFG page into heuristic C-like pseudocode with per-statement instruction provenance, string annotations and explicit asm() fallbacks. Use line_start/line_limit with next_line to page large functions.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"line_start":{"type":"integer","minimum":0,"default":0,"description":"Zero-based first pseudocode line to return"},"line_limit":{"type":"integer","minimum":1,"maximum":8192,"default":8192,"description":"Maximum pseudocode lines in this page"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"decompile_all","description":"Bulk decompile a bounded page of discovered functions, each capped by line_limit. Use next_cursor to fetch the next function page and single-function decompile next_line to continue truncated items.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string","description":"Continuation function address returned as next_cursor"},"limit":{"type":"integer","minimum":1,"maximum":64,"default":8,"description":"Maximum functions in this page"},"line_limit":{"type":"integer","minimum":1,"maximum":2048,"default":128,"description":"Pseudocode line cap per function"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"dwarf","description":"Parse DWARF .debug_info into compilation units and paginated type records (structs, unions, enums, typedefs and members).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","description":"Substring filter for type names"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":512,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"wstrings","description":"Page through UTF-16LE printable ASCII strings (minimum 4 characters) with preview trimming and a scan budget.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":256}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"analyze","description":"Run bounded whole-binary code discovery and coverage analysis, reporting function sources, decoded/executable byte counts, direct/indirect calls and scan status.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"vtables","description":"Recover Itanium C++ vtables and RTTI class names from symbols or RELA/REL relocation metadata, including virtual method targets.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":64}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"demangle","description":"Demangle an Itanium C++ or legacy Rust symbol name into a readable identifier.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"signatures","description":"Generate or match FLIRT-style normalized instruction signatures for discovered functions.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"mode":{"enum":["make","match"],"type":"string"},"db":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":65536,"default":4096}},"required":["path","mode"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"inline","description":"Reconstruct inlined call frames at a virtual address, including call-site metadata, concrete parameter/variable locations and in-scope status.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}]"#
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -89,6 +89,42 @@ priv struct FuncsArgs {
 priv struct VaArgs {
     path: str
     va: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CfgArgs {
+    path: str
+    va: str
+    cursor: str = "0x0"
+    limit: u64 = 128
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DecompileArgs {
+    path: str
+    va: str
+    line_start: u64 = 0
+    line_limit: u64 = 8192
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CallersArgs {
+    path: str
+    va: str
+    cursor: str = "0x0"
+    limit: u64 = 64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DecompileAllArgs {
+    path: str
+    cursor: str = "0x0"
+    limit: u64 = 8
+    line_limit: u64 = 128
 }
 
 @derive(std.Json)
@@ -414,7 +450,8 @@ priv fn handle_line(line: [u8], mut state: ServerState) -> Option<WireResponse> 
                 || name == "list_functions" || name == "function_info" || name == "function_cfg"
                 || name == "callgraph" || name == "references" || name == "segments"
                 || name == "read_bytes" || name == "plt" || name == "search" || name == "line"
-                || name == "decompile" || name == "dwarf" || name == "wstrings"
+                || name == "decompile" || name == "decompile_all" || name == "dwarf"
+                || name == "wstrings" || name == "callers"
                 || name == "analyze" || name == "vtables" || name == "demangle"
                 || name == "signatures" || name == "inline"
             if !known { return .Some(one(rpc_error(id, -32602, "unknown tool: $name"))) }
@@ -542,12 +579,13 @@ priv fn call_tool(name: str, params: std.json.Cursor) -> ToolOutcome needs { std
         },
         "function_cfg" => {
             if analysis_fast(name, args_cur) is .Some(outcome) { return outcome }
-            let args = try { args_cur.decode<VaArgs>()? } catch {
+            let args = try { args_cur.decode<CfgArgs>()? } catch {
                 std.json.Bad { .. } => return decode_failed(),
             }
             if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
             let .Some(va) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
-            analysis_outcome_args("cfg", args.path, va, 0, 0, "")
+            let .Some(cursor) = parse_va(args.cursor) else { return invalid("invalid_cursor", "expected hexadecimal cursor") }
+            analysis_outcome_args("cfg", args.path, va, cursor, args.limit, "")
         },
         "callgraph" => {
             if analysis_fast(name, args_cur) is .Some(outcome) { return outcome }
@@ -567,6 +605,16 @@ priv fn call_tool(name: str, params: std.json.Cursor) -> ToolOutcome needs { std
             let .Some(va) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
             let .Some(cursor) = parse_va(args.cursor) else { return invalid("invalid_cursor", "expected hexadecimal cursor") }
             analysis_outcome_args("refs", args.path, va, cursor, args.limit, "")
+        },
+        "callers" => {
+            if analysis_fast(name, args_cur) is .Some(outcome) { return outcome }
+            let args = try { args_cur.decode<CallersArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(va) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
+            let .Some(cursor) = parse_va(args.cursor) else { return invalid("invalid_cursor", "expected hexadecimal cursor") }
+            analysis_outcome_args("callers", args.path, va, cursor, args.limit, "")
         },
         "segments" => {
             if analysis_path_fast(args_cur, "segments") is .Some(outcome) { return outcome }
@@ -624,12 +672,20 @@ priv fn call_tool(name: str, params: std.json.Cursor) -> ToolOutcome needs { std
         },
         "decompile" => {
             if analysis_fast(name, args_cur) is .Some(outcome) { return outcome }
-            let args = try { args_cur.decode<VaArgs>()? } catch {
+            let args = try { args_cur.decode<DecompileArgs>()? } catch {
                 std.json.Bad { .. } => return decode_failed(),
             }
             if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
             let .Some(va) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
-            analysis_outcome_args("decompile", args.path, va, 0, 0, "")
+            analysis_outcome_args("decompile", args.path, va, args.line_start, args.line_limit, "")
+        },
+        "decompile_all" => {
+            let args = try { args_cur.decode<DecompileAllArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(cursor) = parse_va(args.cursor) else { return invalid("invalid_cursor", "expected hexadecimal cursor") }
+            analysis_outcome_args("decompile-all", args.path, cursor, args.limit, args.line_limit, "")
         },
         "dwarf" => {
             if analysis_fast(name, args_cur) is .Some(outcome) { return outcome }
@@ -899,11 +955,17 @@ priv fn analysis_allowed_key(name: str, key: [u8]) -> bool {
     if name == "callgraph" {
         return std.bytes.eq(key, b"va") || std.bytes.eq(key, b"depth") || std.bytes.eq(key, b"limit")
     }
-    if name == "references" {
+    if name == "references" || name == "callers" {
         return std.bytes.eq(key, b"va") || std.bytes.eq(key, b"cursor") || std.bytes.eq(key, b"limit")
     }
-    if name == "function_info" || name == "function_cfg" || name == "line"
-        || name == "decompile" || name == "inline" {
+    if name == "function_cfg" {
+        return std.bytes.eq(key, b"va") || std.bytes.eq(key, b"cursor") || std.bytes.eq(key, b"limit")
+    }
+    if name == "decompile" {
+        return std.bytes.eq(key, b"va") || std.bytes.eq(key, b"line_start")
+            || std.bytes.eq(key, b"line_limit")
+    }
+    if name == "function_info" || name == "line" || name == "inline" {
         return std.bytes.eq(key, b"va")
     }
     false
@@ -934,7 +996,8 @@ priv fn analysis_fast_inner(name: str, args_cur: std.json.Cursor) -> Option<Tool
         .Some(cur) => cur.as_str()?,
         .None => "0x0",
     }
-    let cursor: u64 = if name == "list_functions" || name == "references" || name == "dwarf" {
+    let cursor: u64 = if name == "list_functions" || name == "references"
+        || name == "callers" || name == "function_cfg" || name == "dwarf" {
         match parse_va(cursor_text) {
             .Some(c) => c,
             .None => return .Some(invalid("invalid_cursor", "expected hexadecimal cursor")),
@@ -942,7 +1005,15 @@ priv fn analysis_fast_inner(name: str, args_cur: std.json.Cursor) -> Option<Tool
     } else { 0 }
     let limit = match args_cur.opt_field("limit")? {
         .Some(cur) => cur.as_u64()?,
-        .None => if name == "callgraph" { 256 } else { 64 },
+        .None => if name == "callgraph" { 256 } else if name == "function_cfg" { 128 } else { 64 },
+    }
+    let line_start = match args_cur.opt_field("line_start")? {
+        .Some(cur) => cur.as_u64()?,
+        .None => 0,
+    }
+    let line_limit = match args_cur.opt_field("line_limit")? {
+        .Some(cur) => cur.as_u64()?,
+        .None => 8192,
     }
     let depth = match args_cur.opt_field("depth")? {
         .Some(cur) => cur.as_u64()?,
@@ -987,9 +1058,9 @@ priv fn analysis_fast_inner(name: str, args_cur: std.json.Cursor) -> Option<Tool
         "function_cfg" => match path_text {
             .Some(text) => {
                 let bytes = std.bytes.of_str(text)
-                analysis_outcome_args("cfg", bytes.view_of(), va, 0, 0, "")
+                analysis_outcome_args("cfg", bytes.view_of(), va, cursor, limit, "")
             },
-            .None => analysis_outcome_args("cfg", path_raw, va, 0, 0, ""),
+            .None => analysis_outcome_args("cfg", path_raw, va, cursor, limit, ""),
         },
         "line" => match path_text {
             .Some(text) => {
@@ -1001,9 +1072,16 @@ priv fn analysis_fast_inner(name: str, args_cur: std.json.Cursor) -> Option<Tool
         "decompile" => match path_text {
             .Some(text) => {
                 let bytes = std.bytes.of_str(text)
-                analysis_outcome_args("decompile", bytes.view_of(), va, 0, 0, "")
+                analysis_outcome_args("decompile", bytes.view_of(), va, line_start, line_limit, "")
             },
-            .None => analysis_outcome_args("decompile", path_raw, va, 0, 0, ""),
+            .None => analysis_outcome_args("decompile", path_raw, va, line_start, line_limit, ""),
+        },
+        "callers" => match path_text {
+            .Some(text) => {
+                let bytes = std.bytes.of_str(text)
+                analysis_outcome_args("callers", bytes.view_of(), va, cursor, limit, "")
+            },
+            .None => analysis_outcome_args("callers", path_raw, va, cursor, limit, ""),
         },
         "callgraph" => match path_text {
             .Some(text) => {

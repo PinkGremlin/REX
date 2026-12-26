@@ -122,8 +122,33 @@ static void emit_cfg_instructions(Buf *out, const CFG *cfg, uint32_t first, uint
     buf_ch(out, ']');
 }
 
-static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg)
+static int cfg_block_order_compare(const void *a, const void *b)
 {
+    const RBlock *ra = a, *rb = b;
+    if (ra->start < rb->start) return -1;
+    if (ra->start > rb->start) return 1;
+    return 0;
+}
+
+static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg,
+                          uint64_t block_cursor, uint64_t block_limit)
+{
+    if (block_limit == 0)
+        block_limit = 128;
+    size_t start_idx = 0;
+    if (block_cursor) {
+        size_t lo = 0, hi = cfg->nblocks;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (cfg->blocks[mid].start < block_cursor) lo = mid + 1;
+            else hi = mid;
+        }
+        start_idx = lo;
+    }
+    size_t emit_count = cfg->nblocks > start_idx ? cfg->nblocks - start_idx : 0;
+    if (emit_count > (size_t)block_limit)
+        emit_count = (size_t)block_limit;
+    int has_more = start_idx + emit_count < cfg->nblocks;
     buf_ch(out, '{');
     int first = 1;
     buf_dec_field(out, "schema_version", 1, &first);
@@ -134,10 +159,18 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg)
     emit_func_name(out, f);
     buf_bool_field(out, "symbol", f->name != NULL && f->name_len > 0, &first);
     emit_sources(out, f->source, &first);
+    buf_dec_field(out, "blocks_total", cfg->nblocks, &first);
+    buf_dec_field(out, "blocks_offset", start_idx, &first);
+    buf_dec_field(out, "blocks_emitted", emit_count, &first);
+    if (has_more) {
+        buf_key(out, "next_cursor", &first);
+        buf_hex_str(out, cfg->blocks[start_idx + emit_count].start);
+    }
+    buf_bool_field(out, "blocks_truncated", has_more, &first);
     buf_key(out, "blocks", &first);
     buf_ch(out, '[');
-    for (size_t i = 0; i < cfg->nblocks; ++i) {
-        const RBlock *b = &cfg->blocks[i];
+    for (size_t i = 0; i < emit_count; ++i) {
+        const RBlock *b = &cfg->blocks[start_idx + i];
         if (i) buf_ch(out, ',');
         buf_ch(out, '{');
         int bf = 1;
@@ -717,11 +750,14 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
     return AN_OK;
 }
 
-static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
+static int emit_func_query(Buf *out, uint64_t va, int full_cfg,
+                           uint64_t block_cursor, uint64_t block_limit)
 {
     RexFunc fcopy;
     if (!fast_resolve_func(va, &fcopy, 1))
         return AN_ERR_NOT_FOUND;
+    if (full_cfg && (block_limit == 0 || block_limit > AN_MAX_PAGE))
+        return AN_ERR_ARGS;
     uint64_t start = fcopy.addr;
     uint64_t end = fcopy.end;
     CFG cfg;
@@ -731,7 +767,9 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
     }
     if (fcopy.end == 0) fcopy.end = cfg.computed_end;
     if (full_cfg) {
-        emit_cfg_json(out, &fcopy, &cfg);
+        if (cfg.nblocks > 1)
+            qsort(cfg.blocks, cfg.nblocks, sizeof *cfg.blocks, cfg_block_order_compare);
+        emit_cfg_json(out, &fcopy, &cfg, block_cursor, block_limit);
     } else {
         buf_ch(out, '{');
         int first = 1;
@@ -958,3 +996,131 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
     return AN_OK;
 }
 
+
+/* Reverse call graph for one function: direct call/tail-jump sites in
+   executable sections whose target lands in the resolved function range. */
+static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t limit)
+{
+    if (limit == 0) limit = 64;
+    if (limit > 256) limit = 256;
+    RexFunc targetf;
+    if (!fast_resolve_func(va, &targetf, 1))
+        return AN_ERR_NOT_FOUND;
+    uint64_t tstart = targetf.addr;
+    uint64_t tend = targetf.end;
+    load_sections();
+    load_phdrs();
+    if (!cfg_ensure_handle())
+        return AN_ERR_OOM;
+
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "target", tstart, &first);
+    if (tend > tstart) {
+        buf_hex_field(out, "end", tend, &first);
+        buf_hex_field(out, "size", tend - tstart, &first);
+    }
+    buf_key(out, "name", &first);
+    emit_func_name(out, &targetf);
+    buf_bool_field(out, "symbol", targetf.name != NULL && targetf.name_len > 0, &first);
+    buf_key(out, "items", &first);
+    buf_ch(out, '[');
+
+    uint64_t budget = 16ull * 1024 * 1024;
+    uint64_t scanned = 0;
+    uint64_t emitted = 0;
+    uint64_t last_site = 0;
+    int has_more = 0;
+    int scan_limited = 0;
+    int decoder_error = 0;
+    if (G.sec_valid && G.secs) {
+        for (size_t si = 0; si < G.shnum && !has_more && !decoder_error; ++si) {
+            const RexSec *sec = &G.secs[si];
+            if (!(sec->flags & 4) || !(sec->flags & 2))
+                continue;
+            if (sec->type == 8 || sec->size < 1 || sec->off > G.size
+                || sec->size > G.size - sec->off)
+                continue;
+            if (scanned >= budget) { scan_limited = 1; break; }
+            uint64_t avail = sec->size;
+            if (avail > budget - scanned) avail = budget - scanned;
+            const uint8_t *ptr = G.map + sec->off;
+            size_t left = (size_t)avail;
+            uint64_t addr = sec->addr;
+            while (left > 0) {
+                uint64_t site = addr;
+                uint64_t before_left = left;
+                if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
+                    decoder_error = 1;
+                    break;
+                }
+                scanned += before_left - left;
+                const cs_insn *ci = G.cfg_insn;
+                if (!ci->detail || ci->id != X86_INS_CALL && ci->id != X86_INS_JMP)
+                    continue;
+                const cs_x86 *x = &ci->detail->x86;
+                if (x->op_count < 1 || x->operands[0].type != X86_OP_IMM)
+                    continue;
+                uint64_t tgt = (uint64_t)x->operands[0].imm;
+                int kind = ci->id == X86_INS_CALL ? 0 : 1;
+                if (tgt != tstart) continue;
+                if (site <= cursor) continue;
+                if (emitted >= limit) {
+                    has_more = 1;
+                    break;
+                }
+                RexFunc callerf;
+                const uint8_t *cname = NULL;
+                size_t cname_len = 0;
+                uint64_t caddr = site;
+                int csym = 0;
+                if (fast_resolve_func(site, &callerf, 1)) {
+                    caddr = callerf.addr;
+                    cname = callerf.name;
+                    cname_len = callerf.name_len;
+                    csym = cname != NULL && cname_len > 0;
+                }
+                if (emitted) buf_ch(out, ',');
+                buf_ch(out, '{');
+                int f = 1;
+                buf_hex_field(out, "site", site, &f);
+                buf_hex_field(out, "caller", caddr, &f);
+                buf_key(out, "caller_name", &f);
+                if (cname && cname_len)
+                    buf_json_str(out, cname, cname_len);
+                else {
+                    char synthetic[32];
+                    snprintf(synthetic, sizeof synthetic, "sub_%llx",
+                             (unsigned long long)caddr);
+                    buf_json_cstr(out, synthetic, strlen(synthetic));
+                }
+                buf_bool_field(out, "symbol", csym, &f);
+                buf_hex_field(out, "target", tgt, &f);
+                buf_key(out, "kind", &f);
+                buf_json_cstr(out, kind == 0 ? "call" : "tail_call", kind == 0 ? 4 : 9);
+                buf_ch(out, '}');
+                last_site = site;
+                emitted++;
+            }
+            if (scanned >= budget && left > 0) scan_limited = 1;
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "count", emitted, &first);
+    if (has_more) {
+        buf_key(out, "next_cursor", &first);
+        buf_hex_str(out, last_site);
+    }
+    buf_key(out, "stop_reason", &first);
+    if (has_more)
+        buf_json_cstr(out, "page_limit", 10);
+    else if (decoder_error)
+        buf_json_cstr(out, "decoder_error", 13);
+    else if (scan_limited)
+        buf_json_cstr(out, "scan_limit", 10);
+    else
+        buf_json_cstr(out, "end", 3);
+    buf_ch(out, '}');
+    return AN_OK;
+}

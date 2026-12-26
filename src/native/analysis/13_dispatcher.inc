@@ -171,14 +171,14 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 4 && memcmp(op, "func", 4) == 0) {
-        rc = emit_func_query(&g_out, a, c != 0);
+        rc = emit_func_query(&g_out, a, c != 0, 0, 0);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 3 && memcmp(op, "cfg", 3) == 0) {
-        rc = emit_func_query(&g_out, a, 1);
+        rc = emit_func_query(&g_out, a, 1, b, c ? c : 128);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);
@@ -186,6 +186,13 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     }
     if (op_len == 9 && memcmp(op, "callgraph", 9) == 0) {
         rc = emit_callgraph_query(&g_out, a, b ? b : 1, c ? c : 256);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "callers", 7) == 0) {
+        rc = emit_callers_query(&g_out, a, b, c ? c : 64);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);
@@ -232,7 +239,14 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 9 && memcmp(op, "decompile", 9) == 0) {
-        rc = emit_decompile_query(&g_out, a);
+        rc = emit_decompile_query(&g_out, a, b, c);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 13 && memcmp(op, "decompile-all", 13) == 0) {
+        rc = emit_decompile_all_query(&g_out, a, b, c);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

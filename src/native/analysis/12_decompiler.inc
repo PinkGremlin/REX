@@ -235,6 +235,148 @@ static int dec_mem_abs_addr(const cs_x86_op *op, const cs_insn *insn, uint64_t *
     return 0;
 }
 
+static int dec_string_at_va(uint64_t va, char *out, size_t cap, size_t *len_out)
+{
+    if (!va || cap < 2 || is_exec_va(va))
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(va, &off, &avail) || avail < 4)
+        return 0;
+    size_t limit = avail < 96 ? (size_t)avail : 96;
+    size_t n = 0;
+    int nul = 0;
+    for (; n < limit; ++n) {
+        uint8_t c = G.map[off + n];
+        if (c == 0) { nul = 1; break; }
+        if (c < 32 || c > 126)
+            return 0;
+        if (n + 1 < cap)
+            out[n] = (char)c;
+    }
+    if (!nul || n < 4)
+        return 0;
+    if (n >= cap)
+        n = cap - 1;
+    out[n] = 0;
+    if (len_out) *len_out = n;
+    return 1;
+}
+
+static uint64_t dec_op_candidate(const cs_x86_op *op, const cs_insn *insn)
+{
+    if (op->type == X86_OP_IMM) {
+        uint64_t v = (uint64_t)op->imm;
+        return v > 0xffff ? v : 0;
+    }
+    if (op->type == X86_OP_MEM) {
+        if (op->mem.base == X86_REG_RIP)
+            return (uint64_t)(insn->address + insn->size + (uint64_t)op->mem.disp);
+        if (op->mem.base == X86_REG_INVALID && op->mem.index == X86_REG_INVALID
+            && op->mem.disp > 0xffff)
+            return (uint64_t)op->mem.disp;
+    }
+    return 0;
+}
+
+static int dec_imm_ascii(uint64_t v, char *out, size_t cap, size_t *len_out)
+{
+    char tmp[8];
+    size_t n = 0;
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = (uint8_t)(v >> (i * 8));
+        if (b == 0)
+            break;
+        if (b < 32 || b > 126)
+            return 0;
+        tmp[n++] = (char)b;
+    }
+    if (n < 4 || n >= cap)
+        return 0;
+    for (size_t i = 0; i < n; ++i)
+        out[i] = tmp[i];
+    out[n] = 0;
+    if (len_out) *len_out = n;
+    return 1;
+}
+
+static void dec_append_quoted(Buf *line, const char *s, size_t len)
+{
+    buf_lit(line, " /* \"");
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        if (c == '"' || c == '\\')
+            buf_ch(line, '\\');
+        buf_ch(line, c);
+    }
+    if (len == 95)
+        buf_lit(line, "...");
+    buf_lit(line, "\" */");
+}
+
+static void dec_annotate_cond(Buf *line, const DCond *c)
+{
+    if (!c->valid)
+        return;
+    const char *parts[2] = { c->rhs, c->lhs };
+    for (int pi = 0; pi < 2; ++pi) {
+        const char *p = parts[pi];
+        while (p && *p) {
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && p[2]) {
+                uint64_t v = 0;
+                int digits = 0;
+                p += 2;
+                while (*p) {
+                    int d = -1;
+                    if (*p >= '0' && *p <= '9') d = *p - '0';
+                    else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+                    else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+                    if (d < 0) break;
+                    if (digits < 16) v = (v << 4) | (uint64_t)d;
+                    digits++;
+                    p++;
+                }
+                if (digits >= 4 && digits <= 16) {
+                    char tmp[16];
+                    size_t len = 0;
+                    if (dec_imm_ascii(v, tmp, sizeof tmp, &len)) {
+                        dec_append_quoted(line, tmp, len);
+                        return;
+                    }
+                }
+                continue;
+            }
+            p++;
+        }
+    }
+}
+
+static void dec_annotate_strings(Buf *line, const cs_insn *ci)
+{
+    if (!ci->detail)
+        return;
+    const cs_x86 *x = &ci->detail->x86;
+    for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+        uint64_t cand = dec_op_candidate(&x->operands[oi], ci);
+        char tmp[128];
+        size_t len = 0;
+        if (cand && dec_string_at_va(cand, tmp, sizeof tmp, &len)) {
+            dec_append_quoted(line, tmp, len);
+            return;
+        }
+    }
+    for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+        const cs_x86_op *op = &x->operands[oi];
+        if (op->type != X86_OP_IMM)
+            continue;
+        char tmp[16];
+        size_t len = 0;
+        if (dec_imm_ascii((uint64_t)op->imm, tmp, sizeof tmp, &len)) {
+            dec_append_quoted(line, tmp, len);
+            return;
+        }
+    }
+}
+
 static void dec_render_op(Buf *b, const cs_x86_op *op, const cs_insn *insn, int address_only)
 {
     if (op->type == X86_OP_REG) {
@@ -369,11 +511,17 @@ static int dec_build_cond(const DCond *c, const char *mn, Buf *b)
    single-string helper above, this mirrors the lightweight text state in a
    form that is easy to audit. */
 
+static size_t dec_page_start;
+
 static int dec_emit_stmt(Buf *out, uint64_t va, const Buf *text,
                          int *first_line, size_t *nlines, size_t max_lines)
 {
-    if (*nlines >= max_lines)
+    size_t idx = *nlines;
+    if (idx >= max_lines)
         return 0;
+    (*nlines)++;
+    if (idx < dec_page_start)
+        return 1;
     if (!*first_line)
         buf_ch(out, ',');
     *first_line = 0;
@@ -383,7 +531,6 @@ static int dec_emit_stmt(Buf *out, uint64_t va, const Buf *text,
     buf_key(out, "text", &f);
     buf_json_str(out, text->data, text->len);
     buf_ch(out, '}');
-    (*nlines)++;
     return 1;
 }
 
@@ -435,8 +582,12 @@ static void dec_put_name(Buf *b, uint64_t target)
     while (n > 0) buf_ch(b, tmp[--n]);
 }
 
-static int emit_decompile_query(Buf *out, uint64_t va)
+static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
+    if (line_limit == 0) line_limit = 8192;
+    if (line_limit > 8192 || line_start > (1ull << 24)
+        || line_start > UINT64_MAX - line_limit)
+        return AN_ERR_ARGS;
     memset(dec_alias_name, 0, sizeof dec_alias_name);
     memset(dec_alias_struct, 0, sizeof dec_alias_struct);
     dec_ret_type[0] = 0;
@@ -453,7 +604,8 @@ static int emit_decompile_query(Buf *out, uint64_t va)
         fcopy.end = cfg.computed_end;
     if (cfg.nblocks > 1)
         qsort(cfg.blocks, cfg.nblocks, sizeof *cfg.blocks, rblock_compare);
-    const size_t max_lines = 8192;
+    const size_t max_lines = (size_t)(line_start + line_limit);
+    dec_page_start = (size_t)line_start;
     size_t nlines = 0;
     int truncated = 0;
     int first_line = 1;
@@ -461,6 +613,8 @@ static int emit_decompile_query(Buf *out, uint64_t va)
         cfg_free(&cfg);
         return AN_ERR_OOM;
     }
+    uint8_t arg_pointer[6] = {0, 0, 0, 0, 0, 0};
+    static const int arg_canon[6] = { 5, 4, 3, 2, 8, 9 };
     for (size_t ii = 0; ii < cfg.ninsns; ++ii) {
         const RInsn *ri = &cfg.insns[ii];
         const uint8_t *cp = ri->bytes;
@@ -473,14 +627,18 @@ static int emit_decompile_query(Buf *out, uint64_t va)
         const cs_x86 *x = &G.cfg_insn->detail->x86;
         for (uint8_t oi = 0; oi < x->op_count; ++oi) {
             const cs_x86_op *op = &x->operands[oi];
-            if (op->type == X86_OP_MEM && op->mem.base != X86_REG_INVALID
-                && op->mem.index == X86_REG_INVALID && op->mem.disp != 0) {
+            if (op->type == X86_OP_MEM && op->mem.base != X86_REG_INVALID) {
                 int bi = reg_canon_idx(op->mem.base);
-                int ok = (bi == 6 && op->mem.disp < 0)
-                      || (bi == 7 && op->mem.disp > -0x1001 && op->mem.disp < 0x1001);
-                if (ok) {
-                    int64_t off = op->mem.disp < 0 ? -op->mem.disp : op->mem.disp;
-                    dec_local_add(off, op->size);
+                for (int ai = 0; ai < 6; ++ai) {
+                    if (bi == arg_canon[ai]) { arg_pointer[ai] = 1; break; }
+                }
+                if (op->mem.index == X86_REG_INVALID && op->mem.disp != 0) {
+                    int ok = (bi == 6 && op->mem.disp < 0)
+                          || (bi == 7 && op->mem.disp > -0x1001 && op->mem.disp < 0x1001);
+                    if (ok) {
+                        int64_t off = op->mem.disp < 0 ? -op->mem.disp : op->mem.disp;
+                        dec_local_add(off, op->size);
+                    }
                 }
             }
         }
@@ -490,6 +648,8 @@ static int emit_decompile_query(Buf *out, uint64_t va)
     buf_ch(out, '{');
     int first = 1;
     buf_dec_field(out, "schema_version", 1, &first);
+    buf_dec_field(out, "line_start", line_start, &first);
+    buf_dec_field(out, "line_limit", line_limit, &first);
     buf_hex_field(out, "addr", fcopy.addr, &first);
     uint64_t end = fcopy.end > cfg.computed_end ? fcopy.end : cfg.computed_end;
     if (end) {
@@ -558,7 +718,16 @@ static int emit_decompile_query(Buf *out, uint64_t va)
             buf_put(&sig, fcopy.name, fcopy.name_len);
         else
             dec_put_name(&sig, fcopy.addr);
-        buf_lit(&sig, "(u64 rdi, u64 rsi, u64 rdx, u64 rcx, u64 r8, u64 r9)");
+        buf_ch(&sig, '(');
+        static const char *const arg_names[6] = {
+            "rdi", "rsi", "rdx", "rcx", "r8", "r9"
+        };
+        for (int ai = 0; ai < 6; ++ai) {
+            if (ai) buf_lit(&sig, ", ");
+            buf_lit(&sig, arg_pointer[ai] ? "void* " : "u64 ");
+            buf_lit(&sig, arg_names[ai]);
+        }
+        buf_ch(&sig, ')');
     }
     buf_json_str(out, sig.data, sig.len);
     free(sig.data);
@@ -630,10 +799,12 @@ static int emit_decompile_query(Buf *out, uint64_t va)
             buf_reset(&line);
 
             if (!strcmp(mn, "nop") || !strcmp(mn, "endbr64") || !strcmp(mn, "endbr32")
-                || !strcmp(mn, "nopw") || !strcmp(mn, "nopl") || !strcmp(mn, "data16")) {
+                || !strcmp(mn, "nopw") || !strcmp(mn, "nopl") || !strcmp(mn, "data16")
+                || !strcmp(mn, "vzeroupper")) {
                 continue;
             }
-            if (!strncmp(mn, "mov", 3) && strcmp(mn, "movzx") && strcmp(mn, "movsx")
+            if ((!strncmp(mn, "mov", 3) || !strncmp(mn, "vmov", 4))
+                && strcmp(mn, "movzx") && strcmp(mn, "movsx")
                 && strcmp(mn, "movsxd")) {
                 if (nop >= 2) {
                     buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
@@ -650,6 +821,17 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                 buf_lit(&line, " = ");
                 buf_put(&line, tmp2.data, tmp2.len);
                 buf_ch(&line, ';');
+            } else if (!strcmp(mn, "shrx") && nop >= 3) {
+                buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
+                buf_reset(&tmp2); dec_render_op(&tmp2, &x->operands[1], ci, 0);
+                Buf t3 = {0}; dec_render_op(&t3, &x->operands[2], ci, 0);
+                buf_put(&line, tmp1.data, tmp1.len);
+                buf_lit(&line, " = (u64)(");
+                buf_put(&line, tmp2.data, tmp2.len);
+                buf_lit(&line, ") >> (");
+                buf_put(&line, t3.data, t3.len);
+                buf_lit(&line, ");");
+                free(t3.data);
             } else if ((!strcmp(mn, "movzx") || !strcmp(mn, "movsx") || !strcmp(mn, "movsxd")) && nop >= 2) {
                 buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
                 buf_reset(&tmp2); dec_render_op(&tmp2, &x->operands[1], ci, 0);
@@ -968,6 +1150,17 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                 buf_lit(&line, ") : (");
                 buf_put(&line, tmp1.data, tmp1.len);
                 buf_lit(&line, ");");
+            } else if ((!strcmp(mn, "vpxor") || !strcmp(mn, "vxorps")
+                        || !strcmp(mn, "vxorpd") || !strcmp(mn, "pxor")
+                        || !strcmp(mn, "xorps") || !strcmp(mn, "xorpd")) && nop >= 3
+                       && x->operands[0].type == X86_OP_REG
+                       && x->operands[1].type == X86_OP_REG
+                       && x->operands[2].type == X86_OP_REG
+                       && x->operands[0].reg == x->operands[1].reg
+                       && x->operands[0].reg == x->operands[2].reg) {
+                buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
+                buf_put(&line, tmp1.data, tmp1.len);
+                buf_lit(&line, " = 0;");
             } else if (!strcmp(mn, "syscall") || !strcmp(mn, "sysenter") || !strcmp(mn, "int")) {
                 buf_lit(&line, "syscall;");
                 cond.valid = 0;
@@ -995,6 +1188,8 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                 /* Instruction was elided but may still have affected flags. */
                 continue;
             }
+            dec_annotate_strings(&line, ci);
+            dec_annotate_cond(&line, &cond);
             if (!dec_emit_stmt(out, ri->va, &line, &first_line, &nlines, max_lines)) {
                 truncated = 1;
                 break;
@@ -1019,6 +1214,14 @@ static int emit_decompile_query(Buf *out, uint64_t va)
         }
     }
     buf_ch(out, ']');
+    uint64_t emitted = nlines > line_start ? (uint64_t)(nlines - (size_t)line_start) : 0;
+    if (emitted > line_limit)
+        emitted = line_limit;
+    buf_dec_field(out, "lines_emitted", emitted, &first);
+    if (truncated)
+        buf_dec_field(out, "next_line", line_start + emitted, &first);
+    else
+        buf_dec_field(out, "total_lines", (uint64_t)nlines, &first);
     buf_key(out, "stop_reason", &first);
     if (truncated)
         buf_json_cstr(out, "line_limit", 10);
@@ -1037,3 +1240,57 @@ static int emit_decompile_query(Buf *out, uint64_t va)
     return AN_OK;
 }
 
+
+/* Bulk paginated decompilation over the sorted function table. Each item is a
+   normal decompile object capped at line_limit; use its next_line with the
+   single-function decompile query to continue very large functions. */
+static int emit_decompile_all_query(Buf *out, uint64_t cursor, uint64_t limit,
+                                    uint64_t line_limit)
+{
+    if (limit == 0) limit = 8;
+    if (limit > 64) limit = 64;
+    if (line_limit == 0) line_limit = 128;
+    if (line_limit > 2048)
+        return AN_ERR_ARGS;
+    ensure_functions_expanded();
+    size_t idx = 0;
+    if (cursor) {
+        size_t lo = 0, hi = G.nfuncs;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (G.funcs[mid].addr < cursor) lo = mid + 1;
+            else hi = mid;
+        }
+        idx = lo;
+    }
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "cursor", cursor, &first);
+    buf_dec_field(out, "line_limit", line_limit, &first);
+    buf_key(out, "items", &first);
+    buf_ch(out, '[');
+    uint64_t emitted = 0;
+    while (idx < G.nfuncs && emitted < limit) {
+        Buf item = {0};
+        int rc = emit_decompile_query(&item, G.funcs[idx].addr, 0, line_limit);
+        if (rc == AN_OK && !item.failed && item.len > 0) {
+            if (emitted) buf_ch(out, ',');
+            buf_put(out, item.data, item.len);
+            emitted++;
+        }
+        free(item.data);
+        idx++;
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "count", emitted, &first);
+    int has_more = idx < G.nfuncs;
+    if (has_more) {
+        buf_key(out, "next_cursor", &first);
+        buf_hex_str(out, G.funcs[idx].addr);
+    }
+    buf_key(out, "stop_reason", &first);
+    buf_json_cstr(out, has_more ? "page_limit" : "end", has_more ? 10 : 3);
+    buf_ch(out, '}');
+    return AN_OK;
+}
