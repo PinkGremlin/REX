@@ -1,39 +1,97 @@
-# REX
+<h1 align="center">REX</h1>
 
-REX is a headless binary analysis platform for AI agents. It is being built in
-Blood for Linux x86-64 ELF. REX returns the evidence and the agent decides what to
-inspect next.
+<p align="center"><strong>Headless binary analysis for AI agents.</strong></p>
 
-## Status
+<p align="center">
+  <a href="https://github.com/PinkGremlin/REX/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PinkGremlin/REX/actions/workflows/ci.yml/badge.svg?branch=master"></a>
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-5b4b8a?style=flat-square"></a>
+  <img alt="Linux x86-64" src="https://img.shields.io/badge/platform-Linux%20x86--64-2f6f44?style=flat-square">
+  <img alt="CLI and MCP" src="https://img.shields.io/badge/interface-CLI%20%2B%20MCP-0b5cad?style=flat-square">
+  <img alt="Pre-1.0" src="https://img.shields.io/badge/status-pre--1.0-c46a00?style=flat-square">
+</p>
 
-`rex inspect` reads the 64-byte header of a local little-endian x86-64 ELF
-image and returns JSON. The same query is available over MCP. It does not
-execute the file or read its program and section tables.
+REX gives coding agents a compact, evidence-producing engine for inspecting
+Linux x86-64 ELF binaries. The agent chooses what to investigate; REX performs
+the parsing, mapping, decoding and cross-reference work and returns structured,
+bounded results instead of dumping an entire binary into context.
 
-Address mapping and bounded disassembly are the next parts of the first
-milestone.
+REX is written in [Blood](https://github.com/anomalyco/blood) with small native
+C helpers for Capstone bindings and hot SIMD scanning paths. Static analysis
+never executes the input.
 
-Later milestones add function and cross-reference navigation, decompilation
-linked to machine instructions, runtime inspection, and binary comparison with
-patches written to a separate copy.
+## Contents
 
-## MCP server
+- [Highlights](#highlights)
+- [Quick start](#quick-start)
+- [MCP integration](#mcp-integration)
+- [Commands](#commands)
+- [Output contract](#output-contract)
+- [Architecture](#architecture)
+- [Performance](#performance)
+- [Testing](#testing)
+- [Security](#security)
+- [Contributing](#contributing)
+- [Scope and limits](#scope-and-limits)
 
-The same REX executable runs as a local MCP server with `rex mcp`. Any
-harness that supports MCP over stdio can launch it directly. No adapter,
-network port, or separately managed daemon is required.
+## Highlights
 
-After building `build/rex`, register it with OpenCode from the repository root:
+| Capability | What REX returns |
+|---|---|
+| ELF inspection | Type, architecture, entry point and header metadata |
+| Address mapping | Virtual address ↔ file offset, with zero-fill, unmapped and ambiguous distinctions |
+| Disassembly | Intel-syntax instructions with address, file offset, original bytes and operands |
+| Sections and symbols | Paginated sections, symbols, defined functions and dynamic imports |
+| Strings | Printable ASCII runs with offsets, preview truncation and boundary information |
+| Cross-references | Direct operand references from executable segments, classified by reference form |
+| Agent interface | One binary serving both a CLI and a stdio MCP server |
+| Fast build | Statically linked executable with vendored Capstone archive |
+
+Every public analysis query is available through both the CLI and MCP, using the
+same engine and result model.
+
+## Quick start
+
+Requirements:
+
+- Linux x86-64
+- [Blood v0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
+- Clang 16 or newer
+- Git
+
+Capstone 5.0.9 headers and the x86 static archive are vendored in
+`vendor/capstone/`; a system Capstone installation is not required.
+
+```sh
+blood check
+blood lint
+blood test --engine native
+tools/build-static.sh
+./build/rex --version
+```
+
+`tools/build-static.sh` produces a statically linked `build/rex`. The default
+`blood build --release -o build/rex` produces a dynamically linked glibc
+binary and still links Capstone statically from the vendored archive.
+
+Static linking removes dynamic-loader startup work. The tradeoff is a larger
+binary and the need to rebuild after glibc security updates.
+
+## MCP integration
+
+Start the local stdio server directly:
+
+```sh
+./build/rex mcp
+```
+
+Register it with OpenCode from the repository root:
 
 ```sh
 opencode mcp add rex -- ./build/rex mcp
 opencode mcp list
 ```
 
-The command writes to the checkout's ignored `opencode.json`. Once `rex` is
-connected, pass an absolute path to a local ELF file to the `inspect` tool.
-
-Example for a harness that uses an `mcpServers` configuration:
+Or use a standard local-server configuration:
 
 ```json
 {
@@ -46,32 +104,189 @@ Example for a harness that uses an `mcpServers` configuration:
 }
 ```
 
-Each analysis feature is built against one engine and ships through both
-interfaces. The CLI and MCP must return matching evidence for the same query.
-The integration test checks this for MCP `2025-11-25` and `2026-07-28`.
+The server supports the `2025-11-25` initialize handshake and `2026-07-28`
+discovery. Large results are sent once as `structuredContent` and streamed
+directly to stdout; small results also include a text fallback. Protocol stdout
+is reserved for MCP messages and diagnostics go to stderr.
 
-## Development
+| MCP tool | Purpose |
+|---|---|
+| `inspect` | Read the ELF header |
+| `map_address` | Map an ELF virtual address to file bytes |
+| `map_file_offset` | Map a file offset to its ELF virtual address |
+| `disassemble` | Decode a bounded x86-64 instruction range |
+| `browse_elf` | Page sections, symbols, functions, imports or strings |
+| `find_xrefs` | Find direct operand references in executable segments |
 
-Use Blood v0.0.23 and Clang 16 or newer. The official Blood release is at
-https://github.com/anomalyco/blood/releases/tag/v0.0.23.
-
-Build and test from the repository root:
+## Commands
 
 ```sh
-blood pkg lock
-mkdir -p build
-blood check
-blood lint
-blood build -o build/rex
-./build/rex inspect ./build/rex --json
+# Header
+./build/rex inspect ./program --json
+
+# Address and file-offset mapping
+./build/rex map ./program --va 0x401000 --json
+./build/rex map ./program --offset 0x3e4 --json
+
+# Bounded disassembly (Intel syntax)
+./build/rex disasm ./program --va 0x401000 --count 32 --json
+
+# Paginated catalog views
+./build/rex sections ./program --limit 16
+./build/rex symbols ./program --limit 16
+./build/rex functions ./program --limit 16
+./build/rex imports ./program --limit 16
+./build/rex strings ./program --limit 16
+
+# Continue a page with the returned cursor
+./build/rex symbols ./program --limit 16 --cursor 0x300000000
+
+# Exact symbol lookup
+./build/rex functions ./program --name main
+
+# Direct operand references to an ELF virtual address
+./build/rex xrefs ./program --va 0x310030 --limit 64
+```
+
+Use `--json` for explicit JSON output on commands that accept it; REX's JSON is
+always compact. `--va` and `--offset` take `0x`-prefixed hexadecimal values.
+Page limits are bounded; endpoints return `stop_reason` and an optional
+`next_cursor`.
+
+## Output contract
+
+- Addresses, offsets, sizes and spans are hexadecimal strings (`"0x..."`) so
+  JSON clients retain all 64 bits.
+- List responses contain `items`, `stop_reason` and, when more records remain,
+  `next_cursor`. Treat cursors as opaque values returned by REX.
+- Compact output omits default values: `false` boolean flags, `name_encoding`
+  when it is `"utf8"`, `length` on an untruncated string preview, and a separate
+  symbol `va` when it duplicates `value`. Non-UTF-8 ELF names are hex-encoded
+  and carry `"name_encoding":"hex"`.
+- Defined symbols in allocated sections use `value` as their virtual address.
+  Undefined dynamic imports keep their unresolved value and section `0`.
+- Errors use structured `{ "code", "message" }` objects. In the CLI they are
+  written to stderr; MCP tool failures set `isError` with the same JSON in the
+  text content.
+- A bounded result is not a claim that the entire binary was analyzed.
+  `stop_reason` distinguishes `end`, `page_limit`, `scan_limit`, mapping
+  limits, and undecodable input.
+
+## Architecture
+
+```text
+src/main.blood              CLI parser and output
+src/elf/image.blood         ELF validation, PT_LOAD mapping, query dispatch
+src/elf/catalog.blood       Sections and Blood-page symbol/string scanners
+src/analysis/disasm.blood   Bounded Capstone disassembly
+src/analysis/xrefs.blood    Executable-segment cross-reference scanner
+src/serialize.blood         Compact JSON serializers and escaping
+src/mcp/server.blood        Stdio JSON-RPC MCP server and tool dispatch
+src/native/x86.c            Capstone binding, decode and xref scan
+src/native/strings.c        SIMD string scanner and JSON row emitter
+src/native/symbols.c        Symbol-table scanner and JSON row emitter
+src/tests/elf_tests.blood   Native Blood tests (unit + CLI/MCP integration)
+tools/static-cc.sh          Clang wrapper that adds -static at link time
+tools/build-static.sh       Reproducible static release build
+vendor/capstone/            Pinned Capstone 5.0.9 x86 archive, headers, license
+bench/run.py                Comparative benchmark harness
+bench/profile.py            perf record/stat driver for MCP traversals
+```
+
+The Blood implementation is the reference path. The native C fast paths must
+match its output byte-for-byte; parity tests cover strings, escaping, window
+crossings, symbols, functions, imports, pagination and name filters.
+
+Bulk `strings` and symbol pages use SIMD/native scanners that write compact JSON
+directly into bounded buffers. Bounded queries read only the header, table or
+range needed; no whole-binary index is built for `inspect`, `map`, `disasm` or
+a single page.
+
+## Performance
+
+Measured on the i5-12500H development host with OS page cache warm. Full MCP
+traversal includes process startup, JSON transfer and client parsing; exact
+numbers are environment-dependent and are recorded locally in
+`bench/results/report.md` (ignored by Git).
+
+| Workload | REX | GNU binutils | LLVM |
+|---|---:|---:|---:|
+| `inspect` own binary | 0.78 ms | 4.06 ms (`readelf`) | 6.44 ms (`llvm-readelf`) |
+| `inspect` `/usr/bin/perf` | 0.37 ms | 2.98 ms | 6.31 ms |
+| 128-instruction entry disassembly | 0.88 ms | 4.32 ms (`objdump`) | 9.67 ms |
+| Full sections, `libLLVM.so` | 0.94 ms | 6.36 ms | 8.00 ms |
+| Full symbols, `libLLVM.so` | 79.7 ms | 126.8 ms | 154.4 ms |
+| Full imports, `libLLVM.so` | 2.44 ms | 11.77 ms (`nm`) | — |
+| Full strings, `libLLVM.so` | 560 ms | 1,040 ms (`strings`) | 373 ms (`llvm-strings`) |
+| First 16 symbols, `perf` | 0.56 ms | 15.05 ms full table | — |
+
+REX is faster than GNU binutils on full sections, functions, imports, and
+large-file symbols and strings in these runs. GNU `readelf` remains slightly
+faster on `perf` symbols (14.3 ms vs 16.9 ms), and LLVM's text-only string
+formatter is faster on raw strings. Remaining differences come from client JSON
+parsing and output granularity.
+
+Run the comparison harness and profiler yourself:
+
+```sh
+python3 bench/run.py --runs 3
+blood build --release --symbols -o build/rex-profile
+python3 bench/profile.py --target /usr/lib/libLLVM.so.23.1 --view strings --view symbols --limit 4096
+```
+
+`bench/profile.py` wraps `rex mcp` in `perf record` and `perf stat` and saves
+symbol-level samples and hardware counters under `bench/results/`. On hosts
+where stack sampling is restricted, it falls back to `cycles:u` symbol
+sampling.
+
+## Testing
+
+The repository has no external test runner dependency; tests are native Blood
+tests:
+
+```sh
 blood test --engine native
 ```
 
-The native Blood tests launch `build/rex` to check the CLI and MCP. The
-writerless-pipe test uses the system `mkfifo` command.
+`src/tests/elf_tests.blood` covers malformed and truncated inputs, mapping
+boundaries, overlapping segments, disassembly stop reasons, symbol-table
+origins, string window crossings, compact output parity, xref operand kinds,
+and CLI/MCP agreement on both supported protocol revisions. The writerless-pipe
+test requires `mkfifo`.
 
-## Performance goals
+The GitHub Actions workflow in `.github/workflows/ci.yml` installs the pinned
+Blood toolchain on Ubuntu, runs `blood check` and `blood lint`, builds the
+static executable, runs the native tests, smoke-tests `inspect` and `strings`,
+and uploads the binary artifact. Tags named `v*` attach the static binary to a
+GitHub release.
 
-Measure time to the first useful answer separately from whole-binary analysis.
-The whole-binary target is under 60 seconds for a defined workload at documented
-analysis coverage. No REX benchmarks have been published yet.
+## Security
+
+Report vulnerabilities privately through GitHub's Private Vulnerability
+Reporting:
+
+https://github.com/PinkGremlin/REX/security/advisories/new
+
+Do not include vulnerability details in a public issue or pull request. See
+[SECURITY.md](SECURITY.md) for the full policy, scope and disclosure process.
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, repository layout, review
+checklist, benchmark expectations and the finish gates. Keep changes bounded,
+preserve evidence and uncertainty in results, and keep CLI/MCP parity intact.
+
+## Scope and limits
+
+REX is pre-1.0 and currently focuses on read-only static analysis of
+little-endian Linux x86-64 ELF images. Static analysis never executes the
+input.
+
+`find_xrefs` is a linear operand sweep: constants that happen to equal the
+target may appear, and embedded data can desynchronize a sweep; an undecodable
+instruction is reported as `stop_reason: "undecodable"`. Disassembly start
+addresses are caller-provided decode starts, not proof of function boundaries.
+
+Not yet implemented: decompilation, runtime debugging, binary comparison and
+copy-only patching. Those are planned after the static navigation surface is
+finished.
