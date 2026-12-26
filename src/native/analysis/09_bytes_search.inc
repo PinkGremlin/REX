@@ -141,11 +141,14 @@ static int emit_bytes_query(Buf *out, uint64_t addr, uint64_t length, uint64_t m
     buf_ch(out, '"');
     buf_key(out, "ascii", &first);
     buf_ch(out, '"');
-    buf_reserve(out, (size_t)n + 2);
+    buf_reserve(out, (size_t)n * 2 + 2);
     if (!out->failed) {
         for (uint64_t i = 0; i < n; ++i) {
             uint8_t b = G.map[off + i];
-            out->data[out->len++] = (b >= 32 && b <= 126) ? b : '.';
+            uint8_t c = (b >= 32 && b <= 126) ? b : '.';
+            if (c == '"' || c == '\\')
+                out->data[out->len++] = '\\';
+            out->data[out->len++] = c;
         }
     }
     buf_ch(out, '"');

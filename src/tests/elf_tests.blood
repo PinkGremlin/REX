@@ -1429,6 +1429,27 @@ test "wstrings and raw substring search work on non-ELF files" {
 }
 
 @tag("integration")
+test "read_bytes and bytes escape JSON ascii field" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-bytes-escape")?
+        defer dir.close_quiet()
+        let path = dir.join("escape.elf")?
+        let image = catalog_elf()
+        let dst = image.slice_mut(0x100, 0x104)
+        dst[0] = 34
+        dst[1] = 92
+        dst[2] = 65
+        dst[3] = 10
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move image))?
+        let out = run_rex(["bytes", path.clone(), "--va", "0x400000", "--length", "4"])?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let j = std.json.Cursor.new(out.stdout)
+        assert j.field("hex")?.as_str()? == "225c410a"
+        assert j.field("ascii")?.as_str()? == "\"\\A."
+    }
+}
+
+@tag("integration")
 test "MCP raw search before ELF queries keeps server state valid" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-mcp-raw-first")?

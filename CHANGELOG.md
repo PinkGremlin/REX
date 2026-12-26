@@ -88,6 +88,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   dereferenced a null program-header table; transitioning from raw to ELF now
   resets lazy state and `load_phdrs` ignores unparsed images. Added a
   regression test.
+- Fixed `bytes`/`read_bytes` emitting invalid JSON when the ASCII dump contained
+  `"` or `\`, which made MCP clients reject or stall on responses covering such
+  bytes. The ASCII field now escapes both characters; added a regression test.
 
 ### Performance
 
