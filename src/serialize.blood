@@ -3,6 +3,7 @@ namespace rex
 pub struct EncodedAnswer {
     pub ok: bool
     pub json: str
+    pub native: u64 = 0
 }
 
 pub fn push_hex_digits(mut out: std.bytes.Bytes, n: u64) {
@@ -405,6 +406,7 @@ pub fn encode_answer(move answer: ElfAnswer) -> EncodedAnswer {
         .Strings(value) => EncodedAnswer { ok: true, json: encode_strings(value) },
         .Xrefs(value) => EncodedAnswer { ok: true, json: encode_xrefs(value) },
         .JsonReady { json } => EncodedAnswer { ok: true, json },
+        .NativeJson { len } => EncodedAnswer { ok: true, json: "", native: len },
         .Failed(error) => EncodedAnswer { ok: false, json: encode_rejected(error) },
     }
 }

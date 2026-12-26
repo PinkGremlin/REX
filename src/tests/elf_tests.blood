@@ -731,6 +731,116 @@ test "fast C symbol JSON matches the Blood page serializer" {
     }
 }
 
+test "fast C sections JSON matches the Blood page serializer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X86Decoder } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fast-sections")?
+        defer dir.close_quiet()
+        let path = dir.join("fast-sections.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        for cursor in [0u64, 1, 5] {
+            for limit in [1u64, 2, 16] {
+                let typed = match read_elf(path, .Browse(Browse {
+                    view: .Sections, cursor, limit, name: "",
+                })) {
+                    .Sections(page) => encode_sections(page),
+                    _ => "",
+                }
+                let fast = match read_elf(path, .SectionsJson { cursor, limit, name: "" }) {
+                    .JsonReady { json } => json,
+                    _ => "",
+                }
+                assert !typed.is_empty() && typed == fast
+            }
+        }
+        let weird = catalog_elf()
+        weird.put_u32_le(0x501, 0x00ff00fe)
+        weird.put_u32_le(0x680 + 64 + 64, 1)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move weird))?
+        let typed = match read_elf(path, .Browse(Browse {
+            view: .Sections, cursor: 0, limit: 16, name: "",
+        })) {
+            .Sections(page) => encode_sections(page),
+            _ => "",
+        }
+        let fast = match read_elf(path, .SectionsJson { cursor: 0, limit: 16, name: "" }) {
+            .JsonReady { json } => json,
+            _ => "",
+        }
+        assert typed == fast
+    }
+}
+
+test "fast C strings JSON matches the reference on mixed binary data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X86Decoder } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fast-strings-mixed")?
+        defer dir.close_quiet()
+        let path = dir.join("mixed.bin")?
+        let blob = std.bytes.Bytes.with_capacity(131072)
+        for _ in 0..200 { blob.push_byte(0) }
+        for i in 0..200u64 {
+            if i == 12 || i == 100 { blob.push_byte(0x22) } else { blob.push_byte(0x61 + (i % 26).to_u8()) }
+        }
+        blob.push_byte(0)
+        blob.push_byte(0x7f)
+        let state: u64 = 0x1234567
+        for _ in 0..9000 {
+            state = (state * 1103515245 + 12345) & 0x7fffffff
+            let run: u64 = (state >> 16) % 38
+            let ch: u8 = 32 + ((state >> 24) % 95).to_u8()
+            for k in 0..run {
+                if (k % 19) == 5 { blob.push_byte(0x22) }
+                else if (k % 23) == 7 { blob.push_byte(0x5c) }
+                else { blob.push_byte(ch) }
+            }
+            blob.push_byte(0)
+            if (state & 7) == 0 { blob.push_byte(0x7f) }
+        }
+        let total = blob.len()
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move blob))?
+        let cursors = [0u64, 63, 64, 65, 1000, total - 10]
+        for cursor in cursors {
+            for limit in [1u64, 4, 64, 4096] {
+                let typed = match read_elf(path, .Browse(Browse {
+                    view: .Strings, cursor, limit, name: "",
+                })) {
+                    .Strings(page) => encode_strings(page),
+                    _ => "",
+                }
+                let fast = match read_elf(path, .StringsJson { cursor, limit }) {
+                    .JsonReady { json } => json,
+                    _ => "",
+                }
+                assert !typed.is_empty() && typed == fast
+            }
+        }
+    }
+}
+
+test "fast C disassembly JSON matches the Blood serializer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X86Decoder } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fast-disasm")?
+        defer dir.close_quiet()
+        let path = dir.join("code.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(code_image()))?
+        for va in [0x40000bu64, 0x40001e] {
+            for count in [1u64, 3, 32] {
+                let typed = match read_elf(path, .Disassemble { va, count }) {
+                    .Disassembled(listing) => encode_answer(.Disassembled(listing)).json,
+                    _ => "",
+                }
+                let fast = match read_elf(path, .DisassembleJson { va, count }) {
+                    .JsonReady { json } => json,
+                    _ => "",
+                }
+                assert !typed.is_empty() && typed == fast
+            }
+        }
+        expect_rejection(read_elf(path, .DisassembleJson { va: 0x400020, count: 1 }), "zero_fill")
+        expect_rejection(read_elf(path, .DisassembleJson { va: 0x400030, count: 1 }), "unmapped")
+        expect_rejection(read_elf(path, .DisassembleJson { va: 0x400000, count: 129 }), "invalid_count")
+    }
+}
+
 test "strings spanning the scan window stay intact and tiny runs are ignored" {
     provide { std.sys.MemFs, X86Decoder } {
         let path = "/blob.bin"

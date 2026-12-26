@@ -185,9 +185,11 @@ src/analysis/disasm.blood   Bounded Capstone disassembly
 src/analysis/xrefs.blood    Executable-segment cross-reference scanner
 src/serialize.blood         Compact JSON serializers and escaping
 src/mcp/server.blood        Stdio JSON-RPC MCP server and tool dispatch
-src/native/x86.c            Capstone binding, decode and xref scan
+src/native/rex_common.h     Shared SIMD, JSON, mapping-cache and UTF-8 helpers
+src/native/x86.c            Capstone decode, disassembly and xref fast paths
 src/native/strings.c        SIMD string scanner and JSON row emitter
 src/native/symbols.c        Symbol-table scanner and JSON row emitter
+src/native/elf.c            Inspect/sections fast paths, native output and MCP I/O
 src/tests/elf_tests.blood   Native Blood tests (unit + CLI/MCP integration)
 tools/static-cc.sh          Clang wrapper that adds -static at link time
 tools/build-static.sh       Reproducible static release build
@@ -198,35 +200,44 @@ bench/profile.py            perf record/stat driver for MCP traversals
 
 The Blood implementation is the reference path. The native C fast paths must
 match its output byte-for-byte; parity tests cover strings, escaping, window
-crossings, symbols, functions, imports, pagination and name filters.
+crossings, symbols, functions, imports, sections, disassembly, pagination and
+name filters.
 
-Bulk `strings` and symbol pages use SIMD/native scanners that write compact JSON
-directly into bounded buffers. Bounded queries read only the header, table or
-range needed; no whole-binary index is built for `inspect`, `map`, `disasm` or
-a single page.
+Bulk `strings`, symbol, section, inspect and disassembly queries use native
+fast paths that keep file mappings cached, write compact JSON directly into
+bounded buffers, and filter short printable runs with bit operations before
+emitting rows. Traversal pages are prefetched while the client parses the
+previous page, and large MCP responses stream the native buffer without an
+extra allocation, UTF-8 validation pass, or copy. Bounded queries read only
+the header, table or range needed; no whole-binary index is built for
+`inspect`, `map`, `disasm` or a single page.
 
 ## Performance
 
-Measured on the i5-12500H development host with OS page cache warm. Full MCP
-traversal includes process startup, JSON transfer and client parsing; exact
-numbers are environment-dependent and are recorded locally in
-`bench/results/report.md` (ignored by Git).
+Measured on the i5-12500H development host with OS page cache warm, pinned to a
+performance core. Full MCP traversal includes process startup, JSON transfer
+and client parsing; exact numbers are environment-dependent and are recorded
+locally in `bench/results/report.md` (ignored by Git).
 
 | Workload | REX | GNU binutils | LLVM |
 |---|---:|---:|---:|
-| `inspect` own binary | 0.78 ms | 4.06 ms (`readelf`) | 6.44 ms (`llvm-readelf`) |
-| `inspect` `/usr/bin/perf` | 0.37 ms | 2.98 ms | 6.31 ms |
-| 128-instruction entry disassembly | 0.88 ms | 4.32 ms (`objdump`) | 9.67 ms |
-| Full sections, `libLLVM.so` | 0.94 ms | 6.36 ms | 8.00 ms |
-| Full symbols, `libLLVM.so` | 79.7 ms | 126.8 ms | 154.4 ms |
-| Full imports, `libLLVM.so` | 2.44 ms | 11.77 ms (`nm`) | — |
-| Full strings, `libLLVM.so` | 560 ms | 1,040 ms (`strings`) | 373 ms (`llvm-strings`) |
-| First 16 symbols, `perf` | 0.56 ms | 15.05 ms full table | — |
+| `inspect` own binary | 0.25 ms | 3.04 ms (`readelf`) | 5.76 ms (`llvm-readelf`) |
+| `inspect` `/usr/bin/perf` | 0.24 ms | 2.93 ms | 5.58 ms |
+| 128-instruction entry disassembly | 0.43 ms | 3.67 ms (`objdump`) | 9.16 ms (`llvm-objdump`) |
+| Full sections, `libLLVM.so` | 0.71 ms | 7.14 ms | 8.70 ms |
+| Full symbols, `libLLVM.so` | 111 ms | 157 ms | 250 ms |
+| Full imports, `libLLVM.so` | 1.60 ms | 14.8 ms (`nm`) | — |
+| Full strings, `libLLVM.so` | 375 ms | 1,308 ms (`strings`) | 462 ms (`llvm-strings`) |
+| First 16 symbols, `perf` | 0.26 ms | 16.0 ms full table | — |
 
-REX is faster than GNU binutils on full sections, functions, imports, and
-large-file symbols and strings in these runs. GNU `readelf` remains slightly
-faster on `perf` symbols (14.3 ms vs 16.9 ms), and LLVM's text-only string
-formatter is faster on raw strings. Remaining differences come from client JSON
+Paired interleaved runs against the `v0.1.0` binary on the same host showed
+1.08-1.17x faster CLI first answers, 1.9x faster `libLLVM.so` string traversal,
+1.23x faster `libLLVM.so` symbols, 1.51x faster imports, 1.13x faster
+functions, and 1.05-1.39x faster `ls`/`perf` traversals. REX is faster than GNU
+binutils on full sections, functions, imports, and large-file symbols and
+strings in these runs. GNU `readelf` is close on `perf` symbols, GNU `strings`
+is close on `perf` strings, and LLVM's text-only string formatter remains
+faster on raw strings. Remaining differences come mostly from client JSON
 parsing and output granularity.
 
 Run the comparison harness and profiler yourself:

@@ -310,7 +310,7 @@ priv fn symbol_row(kind: u32, sec: u64, index: u64, info: u8, ty: u8,
 }
 
 priv const STRING_CHUNK: u64 = 65536
-priv const STRING_SCAN_BUDGET: u64 = 1048576
+priv const STRING_SCAN_BUDGET: u64 = 4194304
 priv const STRING_PREVIEW: u64 = 160
 // A string spanning a chunk boundary is finished even when that overshoots the
 // scan budget. The cap prevents a file of printable bytes from unbounded work.
@@ -482,33 +482,50 @@ priv fn strings_page(fd: std.os.Fd, size: u64, q: Browse) -> ElfAnswer needs { s
     }
 }
 
-pub fn symbols_page_json(path: str, size: u64, view: View, cursor: u64, limit: u64, name: str)
+pub fn symbols_page_json(path: str, view: View, cursor: u64, limit: u64, name: str)
     -> Result<str, Rejected> needs { X86Decoder } {
+    if limit == 0 || limit > PAGE_MAX || name.len() > 256 || view == .Sections || view == .Strings {
+        return .Err(Rejected { code: "invalid_query", message: "invalid symbol page query" })
+    }
     let cap = limit * 256 + 4096
     let out = Vec.filled<u8>(cap, 0)
     let stats = Vec.filled<u64>(5, 0)
-    let path_bytes = std.bytes.of_str(path)
-    let name_bytes = std.bytes.of_str(name)
     let view_code: u64 = match view {
         .Functions => 1,
         .Imports => 2,
         _ => 0,
     }
-    let rc = X86Decoder.scan_symbols_json(path_bytes.view_of(), size, view_code, cursor, limit,
-        name_bytes.view_of(), mut out.items.slice_mut(0, cap), mut stats.items.slice_mut(0, 5))
+    let rc = X86Decoder.scan_symbols_json(path, view_code, cursor, limit,
+        name, mut out.items.slice_mut(0, cap), mut stats.items.slice_mut(0, 5))
     if rc < 0 {
         let code = match stats.items[3] {
             1 => "file_io_failed",
             2 => "invalid_cursor",
             3 => "invalid_symbols",
             4 => "invalid_name",
+            5 => "symbol_scan_failed",
+            6 => "invalid_query",
+            7 => "not_regular_file",
+            8 => "truncated_header",
+            9 => "not_elf",
+            10 => "unsupported_elf",
+            11 => "invalid_header",
+            12 => "unsupported_elf",
             _ => "symbol_scan_failed",
         }
         let message = match stats.items[3] {
-            1 => "could not reopen input",
+            1 => "could not open or close input",
             2 => "symbol cursor is outside the table",
             3 => "invalid ELF64 symbol table",
             4 => "invalid symbol name",
+            5 => "symbol output exceeded its bounded buffer",
+            6 => "invalid symbol page query",
+            7 => "expected a regular file",
+            8 => "expected 64 bytes for the ELF64 header",
+            9 => "ELF magic bytes are missing",
+            10 => "expected little-endian x86-64 ELF",
+            11 => "unexpected ELF version or header size",
+            12 => "expected ET_EXEC or ET_DYN",
             _ => "symbol output exceeded its bounded buffer",
         }
         return .Err(Rejected { code: code.clone(), message: message.clone() })
@@ -518,27 +535,30 @@ pub fn symbols_page_json(path: str, size: u64, view: View, cursor: u64, limit: u
     .Ok(std.Vec.into_str(move out) ?? "")
 }
 
-pub fn strings_page_json(path: str, size: u64, cursor: u64, limit: u64) -> Result<str, Rejected>
+pub fn strings_page_json(path: str, cursor: u64, limit: u64) -> Result<str, Rejected>
     needs { X86Decoder } {
     // 160 bytes/row fits ordinary records; a long preview can fill the buffer
     // early and the C scanner then returns page_limit with a resume cursor.
     let cap = limit * 160 + 1024
     let out = Vec.filled<u8>(cap, 0)
     let stats = Vec.filled<u64>(5, 0)
-    let path_bytes = std.bytes.of_str(path)
-    let rc = X86Decoder.scan_strings_json(path_bytes.view_of(), size, cursor, limit,
+    let rc = X86Decoder.scan_strings_json(path, cursor, limit,
         mut out.items.slice_mut(0, cap), mut stats.items.slice_mut(0, 5))
     if rc < 0 {
         let code = match stats.items[3] {
             1 => "file_io_failed",
             2 => "invalid_cursor",
             3 => "short_read",
+            5 => "not_regular_file",
+            6 => "invalid_query",
             _ => "string_scan_failed",
         }
         let message = match stats.items[3] {
-            1 => "could not reopen input",
+            1 => "could not open or close input",
             2 => "string scan offset is past EOF",
             3 => "short read during string scan",
+            5 => "expected a regular file",
+            6 => "strings accepts limit 1..4096 and no name filter",
             _ => "string output exceeded its bounded buffer",
         }
         return .Err(Rejected { code: code.clone(), message: message.clone() })
@@ -546,4 +566,270 @@ pub fn strings_page_json(path: str, size: u64, cursor: u64, limit: u64) -> Resul
     let used = stats.items[4]
     out.truncate(used)
     .Ok(std.Vec.into_str(move out) ?? "")
+}
+
+pub fn sections_page_json(path: str, cursor: u64, limit: u64, name: str)
+    -> Result<str, Rejected> needs { X86Decoder } {
+    if limit == 0 || limit > PAGE_MAX || name.len() > NAME_PREVIEW {
+        return .Err(Rejected { code: "invalid_query", message: "limit must be 1..4096 and name at most 256 bytes" })
+    }
+    if !name.is_empty() {
+        return .Err(Rejected { code: "invalid_query", message: "name filtering applies to symbols, functions, and imports" })
+    }
+    let cap = limit * 1860 + 1024
+    let out = Vec.filled<u8>(cap, 0)
+    let stats = Vec.filled<u64>(6, 0)
+    let rc = X86Decoder.scan_sections_json(path, cursor, limit,
+        mut out.items.slice_mut(0, cap), mut stats.items.slice_mut(0, 6))
+    if rc < 0 {
+        let err = stats.items[3]
+        let detail = stats.items[5]
+        let code = match err {
+            1 => "file_io_failed",
+            2 => "invalid_cursor",
+            3 => "invalid_sections",
+            4 => "invalid_section",
+            5 if detail == 3 => "short_read",
+            5 => "invalid_name",
+            6 => "unsupported_sections",
+            8 => "not_regular_file",
+            9 => "truncated_header",
+            10 => "not_elf",
+            11 => "unsupported_elf",
+            12 => "invalid_header",
+            13 => "unsupported_elf",
+            _ => "sections_scan_failed",
+        }
+        let message = match err {
+            1 => "could not open or close input",
+            2 => "section index outside table",
+            3 if detail == 2 => "invalid section-name string table",
+            3 => "invalid ELF64 section-header table",
+            4 => "section outside file",
+            5 if detail == 1 => "string index outside its table",
+            5 if detail == 2 => "unterminated ELF name",
+            5 if detail == 3 => "short ELF string table",
+            5 => "invalid section name",
+            6 if detail == 2 => "extended section-name index is not supported",
+            6 => "extended section numbering is not supported",
+            8 => "expected a regular file",
+            9 => "expected 64 bytes for the ELF64 header",
+            10 => "ELF magic bytes are missing",
+            11 => "expected little-endian x86-64 ELF",
+            12 => "unexpected ELF version or header size",
+            13 => "expected ET_EXEC or ET_DYN",
+            _ => "section output exceeded its bounded buffer",
+        }
+        return .Err(Rejected { code: code.clone(), message: message.clone() })
+    }
+    let used = stats.items[4]
+    out.truncate(used)
+    .Ok(std.Vec.into_str(move out) ?? "")
+}
+
+priv fn strings_scan_error(err: u64) -> Rejected {
+    let code = match err {
+        1 => "file_io_failed",
+        2 => "invalid_cursor",
+        3 => "short_read",
+        5 => "not_regular_file",
+        6 => "invalid_query",
+        _ => "string_scan_failed",
+    }
+    let message = match err {
+        1 => "could not open or close input",
+        2 => "string scan offset is past EOF",
+        3 => "short read during string scan",
+        5 => "expected a regular file",
+        6 => "strings accepts limit 1..4096 and no name filter",
+        _ => "string output exceeded its bounded buffer",
+    }
+    Rejected { code: code.clone(), message: message.clone() }
+}
+
+priv fn symbols_scan_error(err: u64) -> Rejected {
+    let code = match err {
+        1 => "file_io_failed",
+        2 => "invalid_cursor",
+        3 => "invalid_symbols",
+        4 => "invalid_name",
+        5 => "symbol_scan_failed",
+        6 => "invalid_query",
+        7 => "not_regular_file",
+        8 => "truncated_header",
+        9 => "not_elf",
+        10 => "unsupported_elf",
+        11 => "invalid_header",
+        12 => "unsupported_elf",
+        _ => "symbol_scan_failed",
+    }
+    let message = match err {
+        1 => "could not open or close input",
+        2 => "symbol cursor is outside the table",
+        3 => "invalid ELF64 symbol table",
+        4 => "invalid symbol name",
+        5 => "symbol output exceeded its bounded buffer",
+        6 => "invalid symbol page query",
+        7 => "expected a regular file",
+        8 => "expected 64 bytes for the ELF64 header",
+        9 => "ELF magic bytes are missing",
+        10 => "expected little-endian x86-64 ELF",
+        11 => "unexpected ELF version or header size",
+        12 => "expected ET_EXEC or ET_DYN",
+        _ => "symbol output exceeded its bounded buffer",
+    }
+    Rejected { code: code.clone(), message: message.clone() }
+}
+
+priv fn sections_scan_error(err: u64, detail: u64) -> Rejected {
+    let code = match err {
+        1 => "file_io_failed",
+        2 => "invalid_cursor",
+        3 => "invalid_sections",
+        4 => "invalid_section",
+        5 if detail == 3 => "short_read",
+        5 => "invalid_name",
+        6 => "unsupported_sections",
+        8 => "not_regular_file",
+        9 => "truncated_header",
+        10 => "not_elf",
+        11 => "unsupported_elf",
+        12 => "invalid_header",
+        13 => "unsupported_elf",
+        _ => "sections_scan_failed",
+    }
+    let message = match err {
+        1 => "could not open or close input",
+        2 => "section index outside table",
+        3 if detail == 2 => "invalid section-name string table",
+        3 => "invalid ELF64 section-header table",
+        4 => "section outside file",
+        5 if detail == 1 => "string index outside its table",
+        5 if detail == 2 => "unterminated ELF name",
+        5 if detail == 3 => "short ELF string table",
+        5 => "invalid section name",
+        6 if detail == 2 => "extended section-name index is not supported",
+        6 => "extended section numbering is not supported",
+        8 => "expected a regular file",
+        9 => "expected 64 bytes for the ELF64 header",
+        10 => "ELF magic bytes are missing",
+        11 => "expected little-endian x86-64 ELF",
+        12 => "unexpected ELF version or header size",
+        13 => "expected ET_EXEC or ET_DYN",
+        _ => "section output exceeded its bounded buffer",
+    }
+    Rejected { code: code.clone(), message: message.clone() }
+}
+
+pub fn strings_native_len(path: str, cursor: u64, limit: u64) -> Result<u64, Rejected> needs { X86Decoder } {
+    if limit == 0 || limit > PAGE_MAX {
+        return .Err(Rejected { code: "invalid_query", message: "strings accepts limit 1..4096 and no name filter" })
+    }
+    let stats = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = X86Decoder.scan_strings_json(path, cursor, limit,
+        mut empty.items.slice_mut(0, 0), mut stats)
+    if rc < 0 { return .Err(strings_scan_error(stats[3])) }
+    .Ok(stats[4])
+}
+
+pub fn symbols_native_len(path: str, view: View, cursor: u64, limit: u64, name: str)
+    -> Result<u64, Rejected> needs { X86Decoder } {
+    if limit == 0 || limit > PAGE_MAX || name.len() > 256 || view == .Sections || view == .Strings {
+        return .Err(Rejected { code: "invalid_query", message: "invalid symbol page query" })
+    }
+    let stats = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let view_code: u64 = match view {
+        .Functions => 1,
+        .Imports => 2,
+        _ => 0,
+    }
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = X86Decoder.scan_symbols_json(path, view_code, cursor, limit,
+        name, mut empty.items.slice_mut(0, 0), mut stats)
+    if rc < 0 { return .Err(symbols_scan_error(stats[3])) }
+    .Ok(stats[4])
+}
+
+pub fn sections_native_len(path: str, cursor: u64, limit: u64, name: str)
+    -> Result<u64, Rejected> needs { X86Decoder } {
+    if limit == 0 || limit > PAGE_MAX || name.len() > NAME_PREVIEW {
+        return .Err(Rejected { code: "invalid_query", message: "limit must be 1..4096 and name at most 256 bytes" })
+    }
+    if !name.is_empty() {
+        return .Err(Rejected { code: "invalid_query", message: "name filtering applies to symbols, functions, and imports" })
+    }
+    let stats = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = X86Decoder.scan_sections_json(path, cursor, limit,
+        mut empty.items.slice_mut(0, 0), mut stats)
+    if rc < 0 { return .Err(sections_scan_error(stats[3], stats[5])) }
+    .Ok(stats[4])
+}
+
+pub fn native_copy_text(len: u64) -> str needs { X86Decoder } {
+    let out = Vec.filled<u8>(len, 0)
+    let rc = X86Decoder.native_copy(mut out.items.slice_mut(0, len))
+    if rc < 0 { return "" }
+    std.Vec.into_str(move out) ?? ""
+}
+
+priv fn invalid_path_bytes(path: [u8]) -> bool {
+    path.len() == 0 || std.bytes.find_byte(path, 0, path.len(), 0) < path.len()
+}
+
+pub fn strings_native_len_bytes(path: [u8], cursor: u64, limit: u64) -> Result<u64, Rejected>
+    needs { X86Decoder } {
+    if invalid_path_bytes(path) {
+        return .Err(Rejected { code: "invalid_path", message: "expected a nonempty file path without NUL bytes" })
+    }
+    if limit == 0 || limit > PAGE_MAX {
+        return .Err(Rejected { code: "invalid_query", message: "strings accepts limit 1..4096 and no name filter" })
+    }
+    let stats = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = X86Decoder.scan_strings_json(path, cursor, limit,
+        mut empty.items.slice_mut(0, 0), mut stats)
+    if rc < 0 { return .Err(strings_scan_error(stats[3])) }
+    .Ok(stats[4])
+}
+
+pub fn symbols_native_len_bytes(path: [u8], view: View, cursor: u64, limit: u64, name: str)
+    -> Result<u64, Rejected> needs { X86Decoder } {
+    if invalid_path_bytes(path) {
+        return .Err(Rejected { code: "invalid_path", message: "expected a nonempty file path without NUL bytes" })
+    }
+    if limit == 0 || limit > PAGE_MAX || name.len() > 256 || view == .Sections || view == .Strings {
+        return .Err(Rejected { code: "invalid_query", message: "invalid symbol page query" })
+    }
+    let stats = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let view_code: u64 = match view {
+        .Functions => 1,
+        .Imports => 2,
+        _ => 0,
+    }
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = X86Decoder.scan_symbols_json(path, view_code, cursor, limit,
+        name, mut empty.items.slice_mut(0, 0), mut stats)
+    if rc < 0 { return .Err(symbols_scan_error(stats[3])) }
+    .Ok(stats[4])
+}
+
+pub fn sections_native_len_bytes(path: [u8], cursor: u64, limit: u64, name: str)
+    -> Result<u64, Rejected> needs { X86Decoder } {
+    if invalid_path_bytes(path) {
+        return .Err(Rejected { code: "invalid_path", message: "expected a nonempty file path without NUL bytes" })
+    }
+    if limit == 0 || limit > PAGE_MAX || name.len() > NAME_PREVIEW {
+        return .Err(Rejected { code: "invalid_query", message: "limit must be 1..4096 and name at most 256 bytes" })
+    }
+    if !name.is_empty() {
+        return .Err(Rejected { code: "invalid_query", message: "name filtering applies to symbols, functions, and imports" })
+    }
+    let stats = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = X86Decoder.scan_sections_json(path, cursor, limit,
+        mut empty.items.slice_mut(0, 0), mut stats)
+    if rc < 0 { return .Err(sections_scan_error(stats[3], stats[5])) }
+    .Ok(stats[4])
 }

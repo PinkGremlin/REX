@@ -9,10 +9,19 @@ pub extern service X86Decoder {
     fn decode(code: [u8], va: u64, mut rows: [u8], count: u64) -> i32 = "rex_decode_x86_64";
     fn find_refs(code: [u8], limit: u64, va: u64, target: u64, max_refs: u64,
                  mut rows: [u8], mut stats: [u64]) -> i32 = "rex_find_xrefs";
-    fn scan_strings_json(path: [u8], size: u64, cursor: u64, limit: u64,
+    fn scan_strings_json(path: [u8], cursor: u64, limit: u64,
                          mut out: [u8], mut stats: [u64]) -> i32 = "rex_scan_strings_json";
-    fn scan_symbols_json(path: [u8], size: u64, view: u64, cursor: u64, limit: u64,
+    fn scan_symbols_json(path: [u8], view: u64, cursor: u64, limit: u64,
                          name: [u8], mut out: [u8], mut stats: [u64]) -> i32 = "rex_scan_symbols_json";
+    fn scan_sections_json(path: [u8], cursor: u64, limit: u64,
+                          mut out: [u8], mut stats: [u64]) -> i32 = "rex_scan_sections_json";
+    fn inspect_json(path: [u8], mut out: [u8]) -> i32 = "rex_inspect_json";
+    fn disassemble_json(path: [u8], va: u64, count: u64, mut out: [u8]) -> i32 = "rex_disassemble_json";
+    fn prefetch_tick() -> () = "rex_prefetch_tick";
+    fn native_copy(mut out: [u8]) -> i32 = "rex_native_copy";
+    fn native_write() -> i32 = "rex_native_write";
+    fn native_write_escaped() -> i32 = "rex_native_write_escaped";
+    fn mcp_read_line(mut out: [u8]) -> i32 = "rex_mcp_read_line";
 }
 
 @derive(std.Json)
