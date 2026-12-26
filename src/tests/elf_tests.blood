@@ -1,0 +1,769 @@
+namespace rex
+
+priv const CHILD_TIMEOUT: u64 = 5_000_000_000
+
+priv fn fixture_header() -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.with_capacity(64)
+    header.push_bytes([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    header.push_u16_le(2)
+    header.push_u16_le(62)
+    header.push_u32_le(1)
+    // An entry this large must still round-trip through JSON without losing bits.
+    header.push_u64_le(0x123456789abcdef0)
+    header.push_u64_le(0)
+    header.push_u64_le(0)
+    header.push_u32_le(0)
+    header.push_u16_le(64)
+    header.push_u16_le(56)
+    header.push_u16_le(0)
+    header.push_u16_le(64)
+    header.push_u16_le(0)
+    header.push_u16_le(0)
+    move header
+}
+
+priv fn run_rex(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = CHILD_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "CLI reads the ELF header" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-header")?
+        defer dir.close_quiet()
+        let path = dir.join("header.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(fixture_header()))?
+        let out = run_rex(["inspect", path.clone(), "--json"])?
+        assert out.status == .Code(0)
+        assert out.stderr.is_empty()
+        let header = std.json.Cursor.new(out.stdout)
+        assert header.field("schema_version")?.as_u64()? == 1
+        assert header.field("format")?.as_str()? == "ELF64"
+        assert header.field("arch")?.as_str()? == "x86_64"
+        assert header.field("byte_order")?.as_str()? == "little"
+        assert header.field("elf_type")?.as_str()? == "ET_EXEC"
+        assert header.field("entry_va")?.as_str()? == "0x123456789abcdef0"
+        assert header.field("header_bytes")?.as_u64()? == 64
+    }
+}
+
+@tag("integration")
+test "CLI rejects truncated files and writerless pipes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-bad-input")?
+        defer dir.close_quiet()
+        let short = dir.join("short.elf")?
+        let pipe = dir.join("pipe")?
+        let header = fixture_header()
+        header.truncate(32)
+        std.sys.Fs.write(short, std.bytes.Bytes.into_vec(move header))?
+        let mkfifo = std.sys.command("mkfifo")
+        mkfifo.args = [pipe.clone()]
+        mkfifo.timeout_ns = CHILD_TIMEOUT
+        assert std.sys.Process.run_status(mkfifo)?.status == .Code(0)
+
+        let truncated = run_rex(["inspect", short.clone()])?
+        assert truncated.status == .Code(1)
+        assert truncated.stdout.is_empty()
+        assert std.json.Cursor.new(truncated.stderr).field("code")?.as_str()? == "truncated_header"
+        let nonfile = run_rex(["inspect", pipe.clone()])?
+        assert nonfile.status == .Code(1)
+        assert nonfile.stdout.is_empty()
+        assert std.json.Cursor.new(nonfile.stderr).field("code")?.as_str()? == "not_regular_file"
+    }
+}
+
+priv fn frame(id: u64, method: str, fields: str, modern: bool) -> str {
+    let name = std.json.encode(method)
+    let meta = if modern {
+        r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+    } else { "" }
+    let separator = if modern && !fields.is_empty() { "," } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":$name,\"params\":{${meta}${separator}${fields}}}\n"
+}
+
+priv fn inspect_frame(id: u64, path: str, modern: bool) -> str {
+    let arg = std.json.encode(path)
+    frame(id, "tools/call", "\"name\":\"inspect\",\"arguments\":{\"path\":$arg}", modern)
+}
+
+priv fn mcp_exchange(wire: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = ["mcp"]
+    cmd.timeout_ns = CHILD_TIMEOUT
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    try { child.write_all(wire)? } catch {
+        std.sys.IoError { kind, .. } => { child.abort(); fail std.sys.io(kind, "rex mcp") },
+    }
+    child.close()?
+}
+
+priv fn has_inspect(result: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let tools = result.field("tools")?
+    while tools.next_elem()? is .Some(tool) {
+        if tool.field("name")?.as_str()? == "inspect" { return true }
+    }
+    false
+}
+
+priv fn check_mcp(modern: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("rex-mcp")?
+    defer dir.close_quiet()
+    let path = dir.join("header.elf")?
+    let short = dir.join("short.elf")?
+    let header = fixture_header()
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(fixture_header()))?
+    header.truncate(32)
+    std.sys.Fs.write(short, std.bytes.Bytes.into_vec(move header))?
+    let cli = run_rex(["inspect", path.clone()])?
+    assert cli.status == .Code(0)
+
+    let wire = if modern {
+        frame(1, "server/discover", "", true)
+    } else {
+        let init = r#""protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"rex-test","version":"1"}"#
+        let hello = frame(1, "initialize", init, false)
+        hello.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        move hello
+    }
+    wire.push(frame(2, "tools/list", "", modern))
+    wire.push(inspect_frame(3, path, modern))
+    wire.push(inspect_frame(4, short, modern))
+    let out = mcp_exchange(wire)?
+    assert out.status == .Code(0)
+    assert out.stderr.is_empty()
+    let seen: u64 = 0
+    for line in out.stdout.lines() {
+        if line.is_empty() { continue }
+        let reply = std.json.Cursor.new(line)
+        let result = reply.field("result")?
+        let id = reply.field("id")?.as_u64()?
+        match id {
+            1 => (),
+            2 => { assert has_inspect(result)? },
+            3 => {
+                assert std.text.from_utf8_slice(result.field("structuredContent")?.raw())? == cli.stdout.trim()
+                assert result.field("content")?.index(0)?.field("text")?.as_str()? == cli.stdout.trim()
+            },
+            4 => {
+                assert result.field("isError")?.as_bool()?
+                let text = result.field("content")?.index(0)?.field("text")?.as_str()?
+                assert std.json.Cursor.new(text).field("code")?.as_str()? == "truncated_header"
+            },
+            _ => { assert false },
+        }
+        seen = seen | (1 << id)
+    }
+    assert seen == 30
+}
+
+@tag("integration")
+test "MCP inspect matches the CLI after initialize" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        check_mcp(false)?
+    }
+}
+
+@tag("integration")
+test "MCP inspect matches the CLI after server discovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        check_mcp(true)?
+    }
+}
+
+
+priv fn push_load(mut image: std.bytes.Bytes, off: u64, va: u64, filesz: u64, memsz: u64) {
+    image.push_u32_le(1)
+    image.push_u32_le(4)
+    image.push_u64_le(off)
+    image.push_u64_le(va)
+    image.push_u64_le(0)
+    image.push_u64_le(filesz)
+    image.push_u64_le(memsz)
+    image.push_u64_le(1)
+}
+
+priv fn code_image() -> std.bytes.Bytes {
+    let image = image_with_loads(0x110)
+    // nop; mov rax, rbx; ret, ending exactly at the next mapping boundary.
+    image.put_u32_le(0x10b, 0xd8894890)
+    image.put_u16_le(0x10f, 0x90c3)
+    image.put_u16_le(0x11e, 0x0f90)
+    move image
+}
+
+test "disassembly stops before zero fill and preserves a truncated instruction" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/code.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(code_image()))?
+        let tail = read_elf(path, .Disassemble { va: 0x40001e, count: 4 })
+        match tail {
+            .Disassembled(listing) => {
+                assert listing.stop_reason == "undecodable_or_truncated"
+                assert listing.instructions.len() == 1
+                assert listing.instructions[0].bytes == "90"
+                assert listing.next_va == 0x40001f
+            },
+            _ => { assert false },
+        }
+        expect_rejection(read_elf(path, .Disassemble { va: 0x400020, count: 1 }), "zero_fill")
+        expect_rejection(read_elf(path, .Disassemble { va: 0x400030, count: 1 }), "unmapped")
+        expect_rejection(read_elf(path, .Disassemble { va: 0x400000, count: 129 }), "invalid_count")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(image_with_loads(0x130)))?
+        expect_rejection(read_elf(path, .Disassemble { va: 0x400010, count: 1 }), "ambiguous")
+    }
+}
+
+@tag("integration")
+test "CLI and MCP disassemble the same file bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-disasm")?
+        defer dir.close_quiet()
+        let path = dir.join("code.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(code_image()))?
+        let cli = run_rex(["disasm", path.clone(), "--va", "0x40000b"])?
+        assert cli.status == .Code(0)
+        let listing = std.json.Cursor.new(cli.stdout)
+        assert listing.field("stop_reason")?.as_str()? == "file_backed_limit"
+        assert listing.field("next_va")?.as_str()? == "0x400010"
+        let insns = listing.field("instructions")?
+        assert insns.index(0)?.field("mnemonic")?.as_str()? == "nop"
+        let mov = insns.index(1)?
+        assert mov.field("va")?.as_str()? == "0x40000c"
+        assert mov.field("file_offset")?.as_str()? == "0x10c"
+        assert mov.field("mnemonic")?.as_str()? == "mov"
+        assert mov.field("operands")?.as_str()? == "rax, rbx"
+        assert mov.field("bytes")?.as_str()? == "4889d8"
+        assert insns.index(2)?.field("mnemonic")?.as_str()? == "ret"
+
+        let one = run_rex(["disasm", path.clone(), "--va", "0x40000b", "--count", "1"])?
+        assert one.status == .Code(0)
+        let limited = std.json.Cursor.new(one.stdout)
+        assert limited.field("stop_reason")?.as_str()? == "count_limit"
+        assert limited.field("next_va")?.as_str()? == "0x40000c"
+
+        let encoded = std.json.encode(path)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"disassemble\",\"arguments\":{\"path\":$encoded,\"va\":\"0x40000b\"}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0)
+        let found = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            if reply.field("id")?.as_u64()? != 2 { continue }
+            let result = reply.field("result")?
+            assert std.text.from_utf8_slice(result.field("structuredContent")?.raw())? == cli.stdout.trim()
+            assert result.field("content")?.index(0)?.field("text")?.as_str()? == cli.stdout.trim()
+            found = true
+        }
+        assert found
+    }
+}
+
+priv fn image_with_loads(second_offset: u64) -> std.bytes.Bytes {
+    let image = fixture_header()
+    image.put_u64_le(32, 64)
+    image.put_u16_le(56, 2)
+    push_load(mut image, 0x100, 0x400000, 0x20, 0x30)
+    push_load(mut image, second_offset, 0x400010, 0x10, 0x10)
+    while image.len() < 0x150 { image.push_byte(0) }
+    move image
+}
+
+priv fn expect_mapping(answer: ElfAnswer, kind: str, off: Option<u64>, span: Option<u64>) needs { std.r#test.Asserts } {
+    match answer {
+        .Mapped(m) => {
+            assert m.kind == kind
+            assert m.file_offset == off
+            assert m.span_bytes == span
+        },
+        _ => { assert false },
+    }
+}
+
+priv fn expect_rejection(answer: ElfAnswer, code: str) needs { std.r#test.Asserts } {
+    match answer {
+        .Failed(error) => { assert error.code == code },
+        _ => { assert false },
+    }
+}
+
+test "mapping distinguishes file bytes, zero-fill, and segment boundaries" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/image.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(image_with_loads(0x110)))?
+        expect_mapping(read_elf(path, .Map(0x400008)), "file_backed", .Some(0x108), .Some(0x8))
+        expect_mapping(read_elf(path, .Map(0x40001f)), "file_backed", .Some(0x11f), .Some(0x1))
+        expect_mapping(read_elf(path, .Map(0x400020)), "zero_fill", .None, .Some(0x10))
+        expect_mapping(read_elf(path, .Map(0x400030)), "unmapped", .None, .None)
+    }
+}
+
+test "overlapping segments only conflict when they disagree about the bytes" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/overlap.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(image_with_loads(0x110)))?
+        expect_mapping(read_elf(path, .Map(0x400010)), "file_backed", .Some(0x110), .Some(0x10))
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(image_with_loads(0x130)))?
+        expect_mapping(read_elf(path, .Map(0x400010)), "ambiguous", .None, .None)
+    }
+}
+
+test "mapping rejects program headers outside the file and overflowing loads" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/broken.elf"
+        let short = image_with_loads(0x110)
+        short.truncate(120)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move short))?
+        expect_rejection(read_elf(path, .Map(0x400000)), "invalid_program_headers")
+
+        let overflow = image_with_loads(0x110)
+        overflow.put_u64_le(64 + 16, std.u64.MAX - 1)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move overflow))?
+        expect_rejection(read_elf(path, .Map(0x400000)), "invalid_load_segment")
+
+        let past_eof = image_with_loads(0x110)
+        past_eof.put_u64_le(64 + 8, 0x140)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move past_eof))?
+        expect_rejection(read_elf(path, .Map(0x400000)), "invalid_load_segment")
+    }
+}
+
+@tag("integration")
+test "MCP address mapping matches the CLI" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-map")?
+        defer dir.close_quiet()
+        let path = dir.join("load.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(image_with_loads(0x110)))?
+        let cli = run_rex(["map", path.clone(), "--va", "0x400010", "--json"])?
+        assert cli.status == .Code(0)
+        assert cli.stderr.is_empty()
+        let mapping = std.json.Cursor.new(cli.stdout)
+        assert mapping.field("kind")?.as_str()? == "file_backed"
+        assert mapping.field("file_offset")?.as_str()? == "0x110"
+        let bad = run_rex(["map", path.clone(), "--va", "0x10000000000000000"])?
+        assert bad.status == .Code(2)
+        assert std.json.Cursor.new(bad.stderr).field("code")?.as_str()? == "invalid_address"
+
+        let encoded = std.json.encode(path)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"map_address\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400010\"}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0)
+        assert out.stderr.is_empty()
+        let found = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            if reply.field("id")?.as_u64()? != 2 { continue }
+            let result = reply.field("result")?
+            assert std.text.from_utf8_slice(result.field("structuredContent")?.raw())? == cli.stdout.trim()
+            assert result.field("content")?.index(0)?.field("text")?.as_str()? == cli.stdout.trim()
+            found = true
+        }
+        assert found
+    }
+}
+
+priv fn put_ascii(mut image: std.bytes.Bytes, at: u64, text: str) {
+    let dst = image.slice_mut(at, at + text.len())
+    for i in 0..text.len() { dst[i] = text.byte(i) }
+}
+
+priv fn put_section(mut image: std.bytes.Bytes, shoff: u64, index: u64, name: u32,
+                    kind: u32, flags: u64, addr: u64, off: u64, len: u64,
+                    link: u32, info: u32, align: u64, entry: u64) {
+    let at = shoff + index * 64
+    image.put_u32_le(at, name)
+    image.put_u32_le(at + 4, kind)
+    image.put_u64_le(at + 8, flags)
+    image.put_u64_le(at + 16, addr)
+    image.put_u64_le(at + 24, off)
+    image.put_u64_le(at + 32, len)
+    image.put_u32_le(at + 40, link)
+    image.put_u32_le(at + 44, info)
+    image.put_u64_le(at + 48, align)
+    image.put_u64_le(at + 56, entry)
+}
+
+priv fn put_symbol(mut image: std.bytes.Bytes, at: u64, name: u32,
+                   info: u8, section: u16, value: u64, size: u64) {
+    image.put_u32_le(at, name)
+    image.put_u32_le(at + 4, info.to_u32() | (section.to_u32() << 16))
+    image.put_u64_le(at + 8, value)
+    image.put_u64_le(at + 16, size)
+}
+
+// Code, section names and both symbol tables are placed at distinct offsets
+// outside the load spans, so catalog queries cannot accidentally consume code.
+priv fn catalog_elf() -> std.bytes.Bytes {
+    let image = image_with_loads(0x110)
+    while image.len() < 0x800 { image.push_byte(0) }
+    image.put_u64_le(40, 0x680)
+    image.put_u16_le(58, 64)
+    image.put_u16_le(60, 6)
+    image.put_u16_le(62, 1)
+    // String-table offsets: "", .shstrtab, .symtab, .dynsym, .symstr, .text.
+    put_ascii(mut image, 0x501, ".shstrtab")
+    put_ascii(mut image, 0x50b, ".symtab")
+    put_ascii(mut image, 0x513, ".dynsym")
+    put_ascii(mut image, 0x51b, ".symstr")
+    put_ascii(mut image, 0x523, ".text")
+    put_ascii(mut image, 0x581, "main")
+    put_ascii(mut image, 0x586, "helper")
+    put_ascii(mut image, 0x58d, "puts")
+    put_symbol(mut image, 0x618, 1, 0x12, 5, 0x400000, 8)
+    put_symbol(mut image, 0x630, 6, 0x12, 5, 0x400008, 4)
+    put_symbol(mut image, 0x668, 13, 0x12, 0, 0, 0)
+    put_section(mut image, 0x680, 1, 1, 3, 0, 0, 0x500, 41, 0, 0, 1, 0)
+    put_section(mut image, 0x680, 2, 11, 2, 0, 0, 0x600, 72, 4, 1, 8, 24)
+    put_section(mut image, 0x680, 3, 19, 11, 2, 0x401000, 0x650, 48, 4, 1, 8, 24)
+    put_section(mut image, 0x680, 4, 27, 3, 0, 0, 0x580, 18, 0, 0, 1, 0)
+    put_section(mut image, 0x680, 5, 35, 1, 6, 0x400000, 0x100, 16, 0, 0, 16, 0)
+    move image
+}
+
+priv fn catalog_at(path: str, view: View, cursor: u64, limit: u64, name: str) -> ElfAnswer needs { std.sys.Fs, X86Decoder } {
+    read_elf(path, .Browse(Browse { view, cursor, limit, name: name.clone() }))
+}
+
+test "sections report names, flags, and readable spans" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/table.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        match catalog_at(path, .Sections, 0, 16, "") {
+            .Sections(page) => {
+                assert page.items.len() == 6
+                assert page.items[0].name == ""
+                assert page.items[1].name == ".shstrtab"
+                assert page.items[5].name == ".text"
+                assert page.items[5].section_type == 1
+                assert page.items[5].flags == 0x6
+                assert page.items[5].va == .Some(0x400000)
+                assert page.items[5].file_offset == .Some(0x100)
+                assert page.next_cursor == .None
+            },
+            _ => { assert false },
+        }
+        // A file without section headers is still usable for LOAD metadata.
+        let no_table = "/bare.elf"
+        std.sys.Fs.write(no_table, std.bytes.Bytes.into_vec(code_image()))?
+        match catalog_at(no_table, .Sections, 0, 16, "") {
+            .Sections(page) => { assert page.stop_reason == "no_section_table" },
+            _ => { assert false },
+        }
+    }
+}
+
+test "symbol pages keep origin tables and transparently traverse both tables" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/table.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        match catalog_at(path, .Symbols, 0, 2, "") {
+            .Symbols(page) => {
+                assert page.items.len() == 2
+                assert page.items[0].name == "main"
+                assert page.items[0].table == "symtab"
+                assert page.items[0].va == .Some(0x400000)
+                assert page.items[1].name == "helper"
+                assert page.next_cursor == .Some(0x300000000)
+            },
+            _ => { assert false },
+        }
+        match catalog_at(path, .Symbols, 0x300000000, 2, "") {
+            .Symbols(page) => {
+                assert page.items.len() == 1
+                assert page.items[0].name == "puts"
+                assert page.items[0].table == "dynsym"
+                assert page.items[0].section == 0
+                assert page.items[0].va == .None
+                assert page.next_cursor == .None
+            },
+            _ => { assert false },
+        }
+        match catalog_at(path, .Imports, 0, 16, "") {
+            .Symbols(page) => {
+                assert page.items.len() == 1
+                assert page.items[0].name == "puts"
+            },
+            _ => { assert false },
+        }
+        match catalog_at(path, .Functions, 0, 16, "helper") {
+            .Symbols(page) => {
+                assert page.items.len() == 1
+                assert page.items[0].index == 2
+                assert page.items[0].va == .Some(0x400008)
+            },
+            _ => { assert false },
+        }
+        match catalog_at(path, .Symbols, 0, 16, "missing") {
+            .Symbols(page) => {
+                assert page.items.len() == 0
+                assert page.stop_reason == "no_match"
+            },
+            _ => { assert false },
+        }
+    }
+}
+
+@tag("integration")
+test "CLI and MCP browse_elf agree on a filtered symbol page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-browse")?
+        defer dir.close_quiet()
+        let path = dir.join("table.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        let cli = run_rex(["functions", path.clone(), "--name", "helper"])?
+        assert cli.status == .Code(0)
+        assert cli.stderr.is_empty()
+        let encoded = std.json.encode(path)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"browse_elf\",\"arguments\":{\"path\":$encoded,\"view\":\"functions\",\"name\":\"helper\"}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0)
+        let found = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            if reply.field("id")?.as_u64()? != 2 { continue }
+            let result = reply.field("result")?
+            assert std.text.from_utf8_slice(result.field("structuredContent")?.raw())? == cli.stdout.trim()
+            found = true
+        }
+        assert found
+    }
+}
+
+priv fn xref_elf() -> std.bytes.Bytes {
+    let image = image_with_loads(0x110)
+    // Make the first PT_LOAD executable (PF_R | PF_X).
+    image.put_u32_le(64 + 4, 5)
+    let code = [
+        0x48u8, 0x8d, 0x05, 0x0d, 0x00, 0x00, 0x00, // lea rax, [rip + 0xd] -> 0x400014
+        0xb8, 0x14, 0x00, 0x40, 0x00,             // mov eax, 0x400014
+        0x8b, 0x04, 0x25, 0x14, 0x00, 0x40, 0x00, // mov eax, [0x400014]
+        0xc3,                                     // ret
+    ]
+    let dst = image.slice_mut(0x100, 0x100 + code.len())
+    for i in 0..code.len() { dst[i] = code[i] }
+    move image
+}
+
+test "file offsets map back to virtual addresses and report conflicts" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/reverse.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(image_with_loads(0x110)))?
+        match read_elf(path, .MapOffset { offset: 0x108 }) {
+            .OffsetMapped(value) => {
+                assert value.kind == "file_backed"
+                assert value.va == .Some(0x400008)
+                assert value.span_bytes == .Some(0x8)
+            },
+            _ => { assert false },
+        }
+        match read_elf(path, .MapOffset { offset: 0x118 }) {
+            .OffsetMapped(value) => {
+                assert value.kind == "file_backed"
+                assert value.va == .Some(0x400018)
+            },
+            _ => { assert false },
+        }
+        match read_elf(path, .MapOffset { offset: 0x130 }) {
+            .OffsetMapped(value) => { assert value.kind == "unmapped" },
+            _ => { assert false },
+        }
+        let split = image_with_loads(0x110)
+        split.put_u64_le(64 + 56 + 16, 0x500000)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move split))?
+        match read_elf(path, .MapOffset { offset: 0x118 }) {
+            .OffsetMapped(value) => { assert value.kind == "ambiguous" },
+            _ => { assert false },
+        }
+    }
+}
+
+test "xrefs distinguish rip-relative, immediate, and absolute memory operands" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/xrefs.elf"
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(xref_elf()))?
+        match read_elf(path, .Xrefs { target: 0x400014, limit: 16 }) {
+            .Xrefs(result) => {
+                assert result.stop_reason == "complete"
+                assert result.scanned_bytes == 0x20
+                assert result.references.len() == 3
+                assert result.references[0].va == 0x400000
+                assert result.references[0].reference_kind == "rip_relative"
+                assert result.references[0].mnemonic == "lea"
+                assert result.references[0].operands == "rax, [rip + 0xd]"
+                assert result.references[1].va == 0x400007
+                assert result.references[1].reference_kind == "immediate"
+                assert result.references[2].va == 0x40000c
+                assert result.references[2].reference_kind == "absolute_memory"
+            },
+            _ => { assert false },
+        }
+        match read_elf(path, .Xrefs { target: 0x400014, limit: 1 }) {
+            .Xrefs(result) => {
+                assert result.stop_reason == "count_limit"
+                assert result.references.len() == 1
+            },
+            _ => { assert false },
+        }
+    }
+}
+
+@tag("integration")
+test "CLI and MCP find_xrefs agree on the same scan" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-xrefs")?
+        defer dir.close_quiet()
+        let path = dir.join("xrefs.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(xref_elf()))?
+        let cli = run_rex(["xrefs", path.clone(), "--va", "0x400014"])?
+        assert cli.status == .Code(0)
+        assert cli.stderr.is_empty()
+        let encoded = std.json.encode(path)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"find_xrefs\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400014\"}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0)
+        let found = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            if reply.field("id")?.as_u64()? != 2 { continue }
+            let result = reply.field("result")?
+            assert std.text.from_utf8_slice(result.field("structuredContent")?.raw())? == cli.stdout.trim()
+            found = true
+        }
+        assert found
+    }
+}
+
+test "fast C strings JSON matches the Blood page serializer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X86Decoder } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fast-strings")?
+        defer dir.close_quiet()
+        let path = dir.join("fast-strings.bin")?
+        let blob = std.bytes.Bytes.with_capacity(65580)
+        for _ in 0..65530 { blob.push_byte(0) }
+        let chars = [0x61u8, 0x62, 0x22, 0x5c, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+                     0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74]
+        for i in 0..chars.len() { blob.push_byte(chars[i]) }
+        blob.push_byte(0)
+        blob.push_byte(0x7f)
+        blob.push_byte(0x61)
+        blob.push_byte(0x62)
+        blob.push_byte(0x63)
+        blob.push_byte(0)
+        for b in [0x78u8, 0x79, 0x7a, 0x77] { blob.push_byte(b) }
+        blob.push_byte(0)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move blob))?
+        let cursors = [0u64, 0xfffa, 0x1000f, 0x10012]
+        for c in cursors {
+            for limit in [1u64, 4u64, 16u64] {
+                let typed = match read_elf(path, .Browse(Browse {
+                    view: .Strings, cursor: c, limit, name: "",
+                })) {
+                    .Strings(page) => encode_strings(page),
+                    _ => "",
+                }
+                let fast = match read_elf(path, .StringsJson { cursor: c, limit }) {
+                    .JsonReady { json } => json,
+                    _ => "",
+                }
+                assert typed == fast
+            }
+        }
+    }
+}
+
+test "fast C symbol JSON matches the Blood page serializer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X86Decoder } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fast-symbols")?
+        defer dir.close_quiet()
+        let path = dir.join("fast-symbols.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        let views: [View] = [View.Symbols, View.Functions, View.Imports]
+        let cursors = [0u64, 0x300000000]
+        let names = ["", "main", "helper", "puts", "missing"]
+        for view in views {
+            for cursor in cursors {
+                for limit in [1u64, 2u64, 16u64] {
+                    let want = names[0]
+                    let typed = match read_elf(path, .Browse(Browse {
+                        view, cursor, limit, name: want.clone(),
+                    })) {
+                        .Symbols(page) => encode_symbols(page),
+                        _ => "",
+                    }
+                    let fast = match read_elf(path, .SymbolsJson {
+                        view, cursor, limit, name: want.clone(),
+                    }) {
+                        .JsonReady { json } => json,
+                        _ => "",
+                    }
+                    assert typed == fast
+                }
+            }
+        }
+        for name in names {
+            let typed = match read_elf(path, .Browse(Browse {
+                view: .Symbols, cursor: 0, limit: 16, name: name.clone(),
+            })) {
+                .Symbols(page) => encode_symbols(page),
+                _ => "",
+            }
+            let fast = match read_elf(path, .SymbolsJson {
+                view: .Symbols, cursor: 0, limit: 16, name: name.clone(),
+            }) {
+                .JsonReady { json } => json,
+                _ => "",
+            }
+            assert typed == fast
+        }
+    }
+}
+
+test "strings spanning the scan window stay intact and tiny runs are ignored" {
+    provide { std.sys.MemFs, X86Decoder } {
+        let path = "/blob.bin"
+        let blob = std.bytes.Bytes.with_capacity(65565)
+        for _ in 0..65530 { blob.push_byte(0) }
+        for b in 0..20 { blob.push_byte(0x61u8 + b.to_u8()) }
+        blob.push_byte(0)
+        blob.push_byte(0x7f)
+        blob.push_byte(0x61)
+        blob.push_byte(0x62)
+        blob.push_byte(0x63)
+        blob.push_byte(0)
+        for b in 0..4 { blob.push_byte(0x70u8 + b.to_u8()) }
+        blob.push_byte(0)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move blob))?
+        // The first string starts two bytes before the end of the 64 KiB window.
+        match catalog_at(path, .Strings, 0, 1, "") {
+            .Strings(page) => {
+                assert page.items.len() == 1
+                assert page.items[0].file_offset == 0xfffa
+                assert page.items[0].text == "abcdefghijklmnopqrst"
+                assert page.items[0].length == 20
+                assert page.next_cursor == .Some(0x1000f)
+            },
+            _ => { assert false },
+        }
+        match catalog_at(path, .Strings, 0x1000f, 1, "") {
+            .Strings(page) => {
+                assert page.items.len() == 1
+                assert page.items[0].text == "pqrs"
+                assert page.items[0].file_offset == 0x10014
+            },
+            _ => { assert false },
+        }
+    }
+}
