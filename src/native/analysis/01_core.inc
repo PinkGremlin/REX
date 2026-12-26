@@ -480,6 +480,7 @@ enum {
     FUNC_SRC_PLT = 16,
     FUNC_SRC_CALL = 32,
     FUNC_SRC_ADDR = 64,
+    FUNC_SRC_GAP = 128,
 };
 
 typedef struct {
@@ -545,6 +546,8 @@ typedef struct {
     size_t nfuncs, capfuncs;
     int funcs_loaded;
     int funcs_expanded;
+    int base_func_count_set;
+    size_t base_func_count;
     uint64_t *call_starts;
     size_t ncall_starts, capcall_starts;
     int call_starts_loaded;
@@ -626,6 +629,8 @@ static void analysis_reset_indexes(void)
     G.capfuncs = 0;
     G.funcs_loaded = 0;
     G.funcs_expanded = 0;
+    G.base_func_count_set = 0;
+    G.base_func_count = 0;
     free(G.call_starts);
     G.call_starts = NULL;
     G.ncall_starts = 0;

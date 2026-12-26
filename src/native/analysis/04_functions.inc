@@ -181,7 +181,8 @@ typedef struct {
 static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap,
                                            int add_funcs, AnalyzeStats *stats);
 static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
-                                         AnalyzeStats *stats);
+                                         AnalyzeStats *stats, const uint64_t *extra,
+                                         size_t nextra);
 
 static void ensure_funcs_loaded(void)
 {
@@ -205,6 +206,10 @@ static void ensure_funcs_loaded(void)
     }
     if (G.e_entry)
         func_add(&arr, &n, &cap, G.e_entry, 0, NULL, 0, FUNC_SRC_ENTRY, 0, 0);
+    const RexSec *ia = find_section_name(".init_array");
+    if (ia) collect_array_functions(&arr, &n, &cap, ia->addr, ia->size, FUNC_SRC_INIT_ARRAY);
+    const RexSec *fa = find_section_name(".fini_array");
+    if (fa) collect_array_functions(&arr, &n, &cap, fa->addr, fa->size, FUNC_SRC_INIT_ARRAY);
     if (G.dyn.loaded) {
         collect_array_functions(&arr, &n, &cap, G.dyn.init_array,
                                 G.dyn.init_arraysz, FUNC_SRC_INIT_ARRAY);
@@ -216,11 +221,6 @@ static void ensure_funcs_loaded(void)
             func_add(&arr, &n, &cap, G.dyn.init, 0, NULL, 0, FUNC_SRC_INIT_ARRAY, 0, 0);
         if (G.dyn.fini)
             func_add(&arr, &n, &cap, G.dyn.fini, 0, NULL, 0, FUNC_SRC_INIT_ARRAY, 0, 0);
-    } else {
-        const RexSec *ia = find_section_name(".init_array");
-        if (ia) collect_array_functions(&arr, &n, &cap, ia->addr, ia->size, FUNC_SRC_INIT_ARRAY);
-        const RexSec *fa = find_section_name(".fini_array");
-        if (fa) collect_array_functions(&arr, &n, &cap, fa->addr, fa->size, FUNC_SRC_INIT_ARRAY);
     }
     for (size_t i = 0; i < G.nplts; ++i) {
         func_add(&arr, &n, &cap, G.plts[i].stub, G.plts[i].end,
@@ -238,7 +238,7 @@ static void ensure_funcs_loaded(void)
             }
         }
         if (!has_func_seed) {
-            discover_functions_recursive(&arr, &n, &cap, NULL);
+            discover_functions_recursive(&arr, &n, &cap, NULL, NULL, 0);
             discover_call_functions_from_entry(&arr, &n, &cap);
         }
     }
@@ -682,6 +682,27 @@ static int analyze_is_code_va(uint64_t va)
     return is_exec_va(va);
 }
 
+static int plausible_func_start(uint64_t va)
+{
+    if (!va || !analyze_is_code_va(va))
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(va, &off, &avail) || avail < 3)
+        return 0;
+    const uint8_t *p = G.map + off;
+    if (avail >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e && p[3] == 0xfa)
+        return 1; /* endbr64 */
+    if (p[0] == 0x55)
+        return 1; /* push rbp */
+    if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0xe5)
+        return 1; /* mov rbp, rsp */
+    if (p[0] == 0x48 && (p[1] == 0x83 || p[1] == 0x81) && p[2] == 0xec)
+        return 1; /* sub rsp, imm */
+    if (p[0] == 0x41 && p[1] >= 0x54 && p[1] <= 0x57)
+        return 1; /* push r12-r15 */
+    return 0;
+}
+
 static void analyze_add_start(uint64_t **starts, size_t *n, size_t *cap, uint64_t va)
 {
     if (!analyze_is_code_va(va))
@@ -872,8 +893,9 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
             if (ci->size >= 4 && ci->bytes[0] == 0xf3 && ci->bytes[1] == 0x0f
                 && ci->bytes[2] == 0x1e && ci->bytes[3] == 0xfa) {
                 analyze_add_start(&starts, &nstarts, &capstarts, insn_va);
-                if (collect_starts)
-                    call_starts_add(insn_va);
+                /* Internal IBT landing pads also use endbr64; they are not
+                   reliable function-start boundaries. Only direct call targets
+                   go into the boundary set. */
             }
             if (stats->scanned_bytes >= budget) {
                 stats->scan_limited = 1;
@@ -935,7 +957,8 @@ static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
 }
 
 static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
-                                         AnalyzeStats *stats)
+                                         AnalyzeStats *stats, const uint64_t *extra,
+                                         size_t nextra)
 {
     AnalyzeStats local;
     memset(&local, 0, sizeof local);
@@ -955,25 +978,42 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
         if (analyze_is_code_va(_v) && func_addr_set_add(&seen, _v) && qn < FUNC_QMAX) \
             queue[qn++] = _v; \
     } while (0)
-    if (G.e_entry) RECUR_PUSH(G.e_entry);
-    if (G.dyn.loaded) {
-        uint64_t arrays[3] = { G.dyn.init_array, G.dyn.fini_array, G.dyn.preinit_array };
-        uint64_t sizes[3] = { G.dyn.init_arraysz, G.dyn.fini_arraysz, G.dyn.preinit_arraysz };
-        for (int ai = 0; ai < 3; ++ai) {
-            for (uint64_t off = 0; off + 8 <= sizes[ai]; off += 8) {
-                uint64_t ptr = 0;
-                if (!read_u64_va(arrays[ai] + off, &ptr)) break;
-                RECUR_PUSH(ptr);
+    if (extra) {
+        for (size_t i = 0; i < nextra && qn < FUNC_QMAX; ++i)
+            RECUR_PUSH(extra[i]);
+    } else {
+        if (G.e_entry) RECUR_PUSH(G.e_entry);
+        if (G.dyn.loaded) {
+            uint64_t arrays[3] = { G.dyn.init_array, G.dyn.fini_array, G.dyn.preinit_array };
+            uint64_t sizes[3] = { G.dyn.init_arraysz, G.dyn.fini_arraysz, G.dyn.preinit_arraysz };
+            for (int ai = 0; ai < 3; ++ai) {
+                for (uint64_t off = 0; off + 8 <= sizes[ai]; off += 8) {
+                    uint64_t ptr = 0;
+                    if (!read_u64_va(arrays[ai] + off, &ptr)) break;
+                    RECUR_PUSH(ptr);
+                }
             }
+            if (G.dyn.init) RECUR_PUSH(G.dyn.init);
+            if (G.dyn.fini) RECUR_PUSH(G.dyn.fini);
         }
-        if (G.dyn.init) RECUR_PUSH(G.dyn.init);
-        if (G.dyn.fini) RECUR_PUSH(G.dyn.fini);
-    }
-    for (size_t i = 0; i < G.nplts; ++i)
-        RECUR_PUSH(G.plts[i].stub);
-    for (size_t i = 0; i < *n && qn < FUNC_QMAX; ++i) {
-        if ((*arr)[i].source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
-            RECUR_PUSH((*arr)[i].addr);
+        for (size_t i = 0; i < G.nplts; ++i)
+            RECUR_PUSH(G.plts[i].stub);
+        /* Seed every direct-call target found by the linear executable sweep.
+           This covers functions living in cold/unreachable-from-entry partitions
+           whose callers are only reachable through tables or other late-discovery
+           paths, and keeps discovery deterministic regardless of query order. */
+        for (size_t i = 0; i < G.ncall_starts && qn < FUNC_QMAX; ++i) {
+            uint64_t cs = G.call_starts[i];
+            uint64_t es = 0, ee = 0;
+            if (eh_lookup(cs, &es, &ee) && es != cs)
+                continue; /* call target inside an FDE is a local landing pad */
+            RECUR_PUSH(cs);
+            func_add(arr, n, cap, cs, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+        }
+        for (size_t i = 0; i < *n && qn < FUNC_QMAX; ++i) {
+            if ((*arr)[i].source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
+                RECUR_PUSH((*arr)[i].addr);
+        }
     }
     const uint64_t byte_budget = 16ull * 1024 * 1024;
     uint64_t decoded = 0;
@@ -997,6 +1037,8 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
         for (size_t ci = 0; ci < cfg.ncalls; ++ci) {
             const RCall *c = &cfg.calls[ci];
             if (c->direct && c->target && analyze_is_code_va(c->target)) {
+                if (c->tail && !plausible_func_start(c->target))
+                    continue; /* tail jump into a cold block, not a new function */
                 if (func_addr_set_add(&seen, c->target) && qn < FUNC_QMAX) {
                     queue[qn++] = c->target;
                     func_add(arr, n, cap, c->target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
@@ -1033,6 +1075,8 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
                     uint64_t es = 0, ee = 0;
                     if (eh_lookup(target, &es, &ee) && es != target)
                         continue; /* internal label/code pointer inside a known FDE */
+                    if (!plausible_func_start(target))
+                        continue; /* constants and local code labels are not starts */
                     stats->immediate_targets++;
                     if (func_addr_set_add(&seen, target) && qn < FUNC_QMAX) {
                         queue[qn++] = target;
@@ -1050,16 +1094,161 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
     free(queue);
 }
 
+static int gap_scan_first_code(uint64_t ga, uint64_t gb, uint64_t *out)
+{
+    if (ga >= gb)
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(ga, &off, &avail) || !avail)
+        return 0;
+    if (avail > gb - ga)
+        avail = gb - ga;
+    const uint8_t *ptr = G.map + off;
+    size_t left = (size_t)avail;
+    uint64_t va = ga;
+    if (!cfg_ensure_handle())
+        return 0;
+    while (left > 0) {
+        uint8_t b = ptr[0];
+        if (b == 0 || b == 0x90 || b == 0xcc) {
+            ptr++; left--; va++;
+            continue;
+        }
+        uint64_t cur = va;
+        if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &va, G.cfg_insn))
+            return 0;
+        const cs_insn *ci = G.cfg_insn;
+        if (!strcmp(ci->mnemonic, "nop") || !strcmp(ci->mnemonic, "int3"))
+            continue;
+        if (out) *out = cur;
+        return 1;
+    }
+    return 0;
+}
+
+static int gap_scan_collect(uint64_t *seeds, size_t *nseeds, size_t cap)
+{
+    load_sections();
+    load_phdrs();
+    if (!G.sec_valid || !G.secs || !G.funcs)
+        return 0;
+    size_t added = 0;
+    for (size_t si = 0; si < G.shnum; ++si) {
+        const RexSec *sec = &G.secs[si];
+        if (!(sec->flags & 4) || !(sec->flags & 2) || sec->type == 8
+            || sec->size == 0 || sec->off > G.size || sec->size > G.size - sec->off)
+            continue;
+        uint64_t pos = sec->addr;
+        if (pos > UINT64_MAX - sec->size)
+            continue;
+        uint64_t end = sec->addr + sec->size;
+        for (size_t fi = 0; fi <= G.nfuncs; ++fi) {
+            uint64_t next = end;
+            if (fi < G.nfuncs) {
+                const RexFunc *f = &G.funcs[fi];
+                if (f->addr <= pos) {
+                    if (f->end > pos) pos = f->end;
+                    continue;
+                }
+                if (f->addr < end) next = f->addr;
+                else fi = G.nfuncs; /* break after gap to section end */
+            }
+            if (next > pos) {
+                uint64_t cand = 0;
+                if (gap_scan_first_code(pos, next, &cand)) {
+                    int dup = 0;
+                    for (size_t k = 0; k < *nseeds; ++k)
+                        if (seeds[k] == cand) { dup = 1; break; }
+                    if (!dup && *nseeds < cap)
+                        seeds[(*nseeds)++] = cand;
+                    added++;
+                }
+            }
+            if (fi >= G.nfuncs) break;
+            if (G.funcs && fi < G.nfuncs) {
+                const RexFunc *f = &G.funcs[fi];
+                if (f->end > pos) pos = f->end;
+                if (pos >= end) break;
+            }
+        }
+    }
+    return (int)added;
+}
+
+static int bytes_are_padding(uint64_t va, uint64_t len)
+{
+    if (!len || len > 4096)
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(va, &off, &avail) || avail < len || !cfg_ensure_handle())
+        return 0;
+    const uint8_t *ptr = G.map + off;
+    size_t left = (size_t)len;
+    uint64_t cur = va;
+    while (left > 0) {
+        if (*ptr == 0 || *ptr == 0x90 || *ptr == 0xcc) {
+            ptr++; left--; cur++;
+            continue;
+        }
+        if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &cur, G.cfg_insn))
+            return 0;
+        const cs_insn *ci = G.cfg_insn;
+        if (strcmp(ci->mnemonic, "nop") && strcmp(ci->mnemonic, "int3"))
+            return 0;
+    }
+    return 1;
+}
+
+static void absorb_padding_gaps(void)
+{
+    if (!G.funcs || G.nfuncs < 2)
+        return;
+    for (size_t i = 0; i + 1 < G.nfuncs; ++i) {
+        RexFunc *f = &G.funcs[i];
+        uint64_t next = G.funcs[i + 1].addr;
+        if (f->end > 0 && next > f->end && next - f->end <= 4096
+            && is_exec_va(f->end) && is_exec_va(next - 1)
+            && bytes_are_padding(f->end, next - f->end))
+            f->end = next;
+    }
+}
+
+static void expand_gap_functions(AnalyzeStats *stats)
+{
+    uint64_t *seeds = malloc(1024 * sizeof *seeds);
+    if (!seeds)
+        return;
+    for (int round = 0; round < 32; ++round) {
+        size_t ns = 0;
+        int found = gap_scan_collect(seeds, &ns, 1024);
+        if (!found || ns == 0)
+            break;
+        for (size_t i = 0; i < ns; ++i)
+            func_add(&G.funcs, &G.nfuncs, &G.capfuncs, seeds[i], 0, NULL, 0,
+                     FUNC_SRC_GAP, 0, 0);
+        discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, stats,
+                                     seeds, ns);
+        merge_functions(G.funcs, G.nfuncs);
+    }
+    free(seeds);
+    absorb_padding_gaps();
+}
+
 static void ensure_functions_expanded(void)
 {
     if (G.funcs_expanded)
         return;
     ensure_funcs_loaded();
+    if (!G.base_func_count_set) {
+        G.base_func_count = G.nfuncs;
+        G.base_func_count_set = 1;
+    }
     AnalyzeStats st;
     memset(&st, 0, sizeof st);
-    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st);
+    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st, NULL, 0);
     if (G.funcs && G.nfuncs)
         merge_functions(G.funcs, G.nfuncs);
+    expand_gap_functions(&st);
     G.funcs_expanded = 1;
 }
 

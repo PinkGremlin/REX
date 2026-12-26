@@ -286,6 +286,20 @@ static void jt_step(const cs_insn *ci, JTReg regs[16], int reg_bound[16],
         const cs_x86_op *src = &x->operands[1];
         JTReg nr;
         memset(&nr, 0, sizeof nr);
+        if (src->type == X86_OP_MEM && src->mem.index == X86_REG_INVALID) {
+            /* Switch on an unsigned byte/word often arrives via movzx without
+               an explicit cmp bound; the source load width itself bounds the
+               jump-table index. */
+            if (!strcmp(mn, "movzx") || !strcmp(mn, "movsx")) {
+                if (src->size == 1) reg_bound[di] = 256;
+                else if (src->size == 2) reg_bound[di] = 65536;
+                else reg_bound[di] = 0;
+            } else {
+                reg_bound[di] = 0;
+            }
+            regs[di] = nr;
+            return;
+        }
         if (src->type == X86_OP_IMM) {
             nr.kind = 1;
             nr.addr = (uint64_t)src->imm;
@@ -318,6 +332,19 @@ static void jt_step(const cs_insn *ci, JTReg regs[16], int reg_bound[16],
         regs[di] = nr;
         return;
     }
+    if (!strcmp(mn, "and") && x->op_count >= 2
+        && x->operands[0].type == X86_OP_REG
+        && x->operands[1].type == X86_OP_IMM) {
+        int di = reg_canon_idx(x->operands[0].reg);
+        if (di >= 0) {
+            memset(&regs[di], 0, sizeof regs[di]);
+            if (x->operands[1].imm >= 0 && x->operands[1].imm <= 255)
+                reg_bound[di] = (int)x->operands[1].imm + 1;
+            else
+                reg_bound[di] = 0;
+        }
+        return;
+    }
     if (!strcmp(mn, "add") && x->op_count >= 2
         && x->operands[0].type == X86_OP_REG) {
         int di = reg_canon_idx(x->operands[0].reg);
@@ -338,9 +365,16 @@ static void jt_step(const cs_insn *ci, JTReg regs[16], int reg_bound[16],
         return;
     }
     if (!strcmp(mn, "call") || !strcmp(mn, "syscall")) {
-        memset(regs, 0, 16 * sizeof *regs);
-        memset(reg_bound, 0, 16 * sizeof *reg_bound);
+        /* Calls clobber caller-saved registers but preserve rbx, rbp, rsp and
+           r12-r15, which commonly hold jump-table bases across cold blocks. */
+        for (int ri = 0; ri < 16; ++ri) {
+            if (ri == 1 || ri == 6 || ri == 7 || ri >= 12)
+                continue;
+            memset(&regs[ri], 0, sizeof regs[ri]);
+            reg_bound[ri] = 0;
+        }
         *lastcmp_reg = -1;
+        *lastcmp_val = 0;
         return;
     }
     if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG) {
@@ -457,8 +491,10 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
         bound = (int)lastcmp_val + 1;
     else if (bound == 0 && lastcmp_reg == index_reg && lastcmp_val >= 0 && lastcmp_val <= 255)
         bound = (int)lastcmp_val + 1;
-    if (bound <= 0 || bound > 256)
+    if (bound > 256)
         return 0;
+    if (bound <= 0)
+        bound = 256; /* probe contiguous table entries until a target leaves the function */
     uint32_t count = (uint32_t)bound;
     uint64_t targets[256];
     uint64_t cases[256];
@@ -475,7 +511,7 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
             entry = (uint64_t)(int64_t)(int32_t)(uint32_t)entry;
         uint64_t target = has_add ? add_base + entry : entry;
         if (target < start || (hard_end && target >= hard_end) || !is_exec_va(target))
-            continue;
+            break;
         cases[i] = target;
         ncases = i + 1;
         int dup = 0;
@@ -571,6 +607,218 @@ static int cfg_target_in_function(uint64_t start, uint64_t end, uint64_t target)
     return 1;
 }
 
+typedef struct {
+    JTReg regs[16];
+    int bound[16];
+    int lastcmp_reg;
+    int64_t lastcmp_val;
+} JTState;
+
+static int jt_reg_same(const JTReg *a, const JTReg *b)
+{
+    return a->kind == b->kind && a->entry_size == b->entry_size
+        && a->scale == b->scale && a->sign_extend == b->sign_extend
+        && a->index_reg == b->index_reg && a->bound == b->bound
+        && a->addr == b->addr && a->add_base == b->add_base;
+}
+
+static int jt_state_same(const JTState *a, const JTState *b)
+{
+    for (int i = 0; i < 16; ++i) {
+        if (a->bound[i] != b->bound[i] || !jt_reg_same(&a->regs[i], &b->regs[i]))
+            return 0;
+    }
+    return a->lastcmp_reg == b->lastcmp_reg
+        && a->lastcmp_val == b->lastcmp_val;
+}
+
+static void jt_state_join(JTState *dst, const JTState *src)
+{
+    for (int i = 0; i < 16; ++i) {
+        if (dst->bound[i] != src->bound[i])
+            dst->bound[i] = 0;
+        if (!jt_reg_same(&dst->regs[i], &src->regs[i]))
+            memset(&dst->regs[i], 0, sizeof dst->regs[i]);
+    }
+    if (dst->lastcmp_reg != src->lastcmp_reg || dst->lastcmp_val != src->lastcmp_val) {
+        dst->lastcmp_reg = -1;
+        dst->lastcmp_val = 0;
+    }
+}
+
+static void cfg_jt_simulate_block(const CFG *cfg, const RBlock *block,
+                                  const JTState *in, JTState *out, WorkList *wl,
+                                  uint64_t start, uint64_t hard_end,
+                                  int resolve, int *resolved_out)
+{
+    *out = *in;
+    for (uint32_t ii = 0; ii < block->insn_count; ++ii) {
+        const RInsn *ri = &cfg->insns[block->first_insn + ii];
+        const uint8_t *cp = ri->bytes;
+        size_t clen = ri->size;
+        uint64_t a = ri->va;
+        if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+            continue;
+        const cs_insn *ci = G.cfg_insn;
+        jt_step(ci, out->regs, out->bound, &out->lastcmp_reg, &out->lastcmp_val);
+        if (!resolve || wl == NULL || !ci->detail)
+            continue;
+        if (!insn_is_unconditional_jmp(ci) || ci->detail->x86.op_count < 1)
+            continue;
+        const cs_x86_op *op = &ci->detail->x86.operands[0];
+        if (op->type == X86_OP_IMM)
+            continue;
+        int exists = 0;
+        for (size_t j = 0; j < cfg->njtables; ++j) {
+            if (cfg->jtables[j].site == ri->va) { exists = 1; break; }
+        }
+        if (exists)
+            continue;
+        if (cfg_try_jumptable((CFG *)cfg, ci, (RBlock *)block, out->regs,
+                              out->bound, out->lastcmp_reg, out->lastcmp_val,
+                              wl, start, hard_end)) {
+            if (resolved_out) (*resolved_out)++;
+            for (size_t j = 0; j < cfg->njtables; ++j) {
+                if (cfg->jtables[j].site == ri->va) {
+                    ((RBlock *)block)->unresolved_indirect = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static int cfg_resolve_jumptables(CFG *cfg, WorkList *wl, uint64_t start, uint64_t hard_end)
+{
+    size_t n = cfg->nblocks;
+    if (n == 0 || n > AN_MAX_CFG_BLOCKS + 1)
+        return 0;
+    typedef struct { uint64_t start; int idx; } BlkRef;
+    BlkRef *refs = malloc(n * sizeof *refs);
+    JTState *in = calloc(n, sizeof *in);
+    JTState *out = calloc(n, sizeof *out);
+    uint8_t *have = calloc(n, 1);
+    uint8_t *queued = calloc(n, 1);
+    int *queue = malloc(n * sizeof *queue);
+    if (!refs || !in || !out || !have || !queued || !queue) {
+        free(refs); free(in); free(out); free(have); free(queued); free(queue);
+        return 0;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        refs[i].start = cfg->blocks[i].start;
+        refs[i].idx = (int)i;
+    }
+    /* insertion sort is fine for the modest block counts here */
+    for (size_t i = 1; i < n; ++i) {
+        BlkRef key = refs[i];
+        size_t j = i;
+        while (j > 0 && refs[j - 1].start > key.start) {
+            refs[j] = refs[j - 1];
+            j--;
+        }
+        refs[j] = key;
+    }
+    #define BLK_FIND(VA, OUT) do { \
+        uint64_t _va = (VA); int _lo = 0, _hi = (int)n - 1, _res = -1; \
+        while (_lo <= _hi) { \
+            int _mid = _lo + ((_hi - _lo) >> 1); \
+            if (refs[_mid].start == _va) { _res = refs[_mid].idx; break; } \
+            if (refs[_mid].start < _va) _lo = _mid + 1; else _hi = _mid - 1; \
+        } \
+        (OUT) = _res; \
+    } while (0)
+    int entry = -1;
+    BLK_FIND(start, entry);
+    if (entry < 0)
+        entry = 0;
+    size_t qn = 0, qhead = 0;
+    queued[entry] = 1;
+    queue[qn++] = entry;
+    size_t pops = 0;
+    const size_t max_pops = n * 64 + 4096;
+    while (qhead < qn && pops < max_pops) {
+        int b = queue[qhead++];
+        size_t qi = (size_t)(qhead % (qn ? qn : 1));
+        queued[b] = 0;
+        pops++;
+        cfg_jt_simulate_block(cfg, &cfg->blocks[b], &in[b], &out[b], NULL, start, hard_end, 0, NULL);
+        /* propagate to normal internal successors */
+        const RBlock *blk = &cfg->blocks[b];
+        for (uint8_t e = 0; e < blk->succ_count; ++e) {
+            if (blk->succ_kind[e] == 4) continue;
+            int s = -1;
+            BLK_FIND(blk->succ_va[e], s);
+            if (s < 0) continue;
+            int changed = 0;
+            if (!have[s]) {
+                in[s] = out[b];
+                have[s] = 1;
+                changed = 1;
+            } else {
+                JTState merged = in[s];
+                jt_state_join(&merged, &out[b]);
+                if (!jt_state_same(&merged, &in[s])) {
+                    in[s] = merged;
+                    changed = 1;
+                }
+            }
+            if (changed && !queued[s]) {
+                if (qn == n) {
+                    /* queue can revisit; compact if it grows */
+                    qhead = 0; qn = 0;
+                    for (size_t z = 0; z < n; ++z) queued[z] = 0;
+                    /* re-enqueue all blocks that have state; conservatively */
+                    for (size_t z = 0; z < n; ++z)
+                        if (have[z]) { queue[qn++] = (int)z; queued[z] = 1; }
+                }
+                queued[s] = 1;
+                if (qn < n) queue[qn++] = s;
+                else { /* fallback: re-seed later */ }
+            }
+        }
+        /* propagate through already recovered jump tables */
+        for (size_t j = 0; j < cfg->njtables; ++j) {
+            if (cfg->jtables[j].from != blk->start) continue;
+            for (uint32_t k = 0; k < cfg->jtables[j].count; ++k) {
+                int s = -1;
+                BLK_FIND(cfg->jtables[j].targets[k], s);
+                if (s < 0) continue;
+                int changed = 0;
+                if (!have[s]) { in[s] = out[b]; have[s] = 1; changed = 1; }
+                else {
+                    JTState merged = in[s];
+                    jt_state_join(&merged, &out[b]);
+                    if (!jt_state_same(&merged, &in[s])) { in[s] = merged; changed = 1; }
+                }
+                if (changed && !queued[s]) {
+                    if (qn == n) {
+                        qhead = 0; qn = 0;
+                        for (size_t z = 0; z < n; ++z) queued[z] = 0;
+                        for (size_t z = 0; z < n; ++z)
+                            if (have[z]) { queue[qn++] = (int)z; queued[z] = 1; }
+                    }
+                    queued[s] = 1;
+                    if (qn < n) queue[qn++] = s;
+                }
+            }
+        }
+    }
+    int resolved = 0;
+    for (size_t b = 0; b < n; ++b) {
+        if (!have[b]) continue;
+        JTState outb;
+        cfg_jt_simulate_block(cfg, &cfg->blocks[b], &in[b], &outb, wl, start, hard_end, 1, &resolved);
+    }
+    cfg->has_unresolved_jump = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (cfg->blocks[i].unresolved_indirect)
+            cfg->has_unresolved_jump = 1;
+    }
+    #undef BLK_FIND
+    free(refs); free(in); free(out); free(have); free(queued); free(queue);
+    return resolved;
+}
+
 static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
 {
     memset(cfg, 0, sizeof *cfg);
@@ -596,6 +844,8 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
     if (!wl_push(&wl, start))
         return 0;
     size_t wi = 0;
+    int jt_rounds = 0;
+    for (;;) {
     while (wi < wl.count && !cfg->stop) {
         uint64_t bstart = wl.items[wi++];
         if (cfg_block_index(cfg, bstart) >= 0)
@@ -786,6 +1036,15 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
         if (b->insn_count == 0) {
             cfg->nblocks--;
         }
+    }
+    if (cfg->stop || !cfg->has_unresolved_jump || jt_rounds >= 8)
+        break;
+    size_t before_tables = cfg->njtables;
+    size_t before_wl = wl.count;
+    cfg_resolve_jumptables(cfg, &wl, start, hard_end);
+    jt_rounds++;
+    if (cfg->njtables == before_tables && wl.count == before_wl)
+        break;
     }
     free(wl.items);
     if (cfg->stop == 0) {

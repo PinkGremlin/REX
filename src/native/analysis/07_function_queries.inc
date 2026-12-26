@@ -11,6 +11,7 @@ static void emit_sources(Buf *out, uint16_t source, int *first)
         { FUNC_SRC_PLT, "plt" },
         { FUNC_SRC_CALL, "call" },
         { FUNC_SRC_ADDR, "address" },
+        { FUNC_SRC_GAP, "gap" },
     };
     for (size_t i = 0; i < sizeof srcs / sizeof srcs[0]; ++i) {
         if (!(source & srcs[i].bit))
@@ -683,9 +684,10 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
     if (discover && !G.funcs_expanded) {
         AnalyzeStats tmp;
         memset(&tmp, 0, sizeof tmp);
-        discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &tmp);
+        discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &tmp, NULL, 0);
         if (G.funcs && G.nfuncs)
             merge_functions(G.funcs, G.nfuncs);
+        expand_gap_functions(&tmp);
         G.funcs_expanded = 1;
     }
     buf_lit(out, "{\"schema_version\":1,\"items\":[");

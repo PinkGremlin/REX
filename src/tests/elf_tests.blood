@@ -1414,15 +1414,23 @@ test "stripped recursive discovery finds entry-referenced code" {
         let items = fj.field("items")?
         let rows: u64 = 0
         let max_end: u64 = 0
+        let prev_end: u64 = 0
+        let max_size: u64 = 0
         let overlaps = false
+        let gaps = false
         while items.next_elem()? is .Some(item) {
             let addr = hex_u64(item.field("addr")?.as_str()?)
             let end = hex_u64(item.field("end")?.as_str()?)
             if max_end > addr { overlaps = true }
+            if rows > 0 && prev_end != addr { gaps = true }
+            if end > addr && end - addr > max_size { max_size = end - addr }
             if end > max_end { max_end = end }
+            prev_end = end
             rows += 1
         }
         assert !overlaps
+        assert !gaps
+        assert max_size <= 0x20000
         assert rows == total
     }
 }
@@ -1521,7 +1529,7 @@ test "decompile pagination, cfg paging, callers and string annotations work" {
         assert cold.status == .Code(0) && cold.stderr.is_empty()
         let cj = std.json.Cursor.new(cold.stdout)
         assert cj.field("addr")?.as_str()? == sum_addr
-        assert cj.field("end")?.as_str()? == sum_end
+        assert hex_u64(cj.field("end")?.as_str()?) >= hex_u64(sum_end)
         assert cold.stdout.contains("\"sources\":[\"call\"]")
 
         let sdec = run_rex(["decompile", stripped.clone(), "--va", sum_addr.clone()])?

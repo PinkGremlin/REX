@@ -1,16 +1,21 @@
 static int emit_analyze_query(Buf *out)
 {
     ensure_funcs_loaded();
+    if (!G.base_func_count_set) {
+        G.base_func_count = G.nfuncs;
+        G.base_func_count_set = 1;
+    }
     AnalyzeStats st;
     memset(&st, 0, sizeof st);
-    size_t before = G.nfuncs;
     discover_call_functions_linear(NULL, NULL, NULL, 0, &st);
     st.immediate_targets = 0;
-    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st);
+    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st, NULL, 0);
     if (G.funcs && G.nfuncs)
         merge_functions(G.funcs, G.nfuncs);
+    expand_gap_functions(&st);
     G.funcs_expanded = 1;
-    uint64_t discovered = G.nfuncs > before ? (uint64_t)(G.nfuncs - before) : 0;
+    uint64_t discovered = G.nfuncs > G.base_func_count
+        ? (uint64_t)(G.nfuncs - G.base_func_count) : 0;
     buf_ch(out, '{');
     int first = 1;
     buf_dec_field(out, "schema_version", 1, &first);
