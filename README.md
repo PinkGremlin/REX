@@ -275,31 +275,42 @@ locally in `bench/results/report.md` (ignored by Git).
 
 | Workload | REX | GNU binutils | LLVM |
 |---|---:|---:|---:|
-| `inspect` own binary | 0.25 ms | 3.04 ms (`readelf`) | 5.76 ms (`llvm-readelf`) |
-| `inspect` `/usr/bin/perf` | 0.24 ms | 2.93 ms | 5.58 ms |
-| 128-instruction entry disassembly | 0.43 ms | 3.67 ms (`objdump`) | 9.16 ms (`llvm-objdump`) |
-| Full sections, `libLLVM.so` | 0.71 ms | 7.14 ms | 8.70 ms |
-| Full symbols, `libLLVM.so` | 111 ms | 157 ms | 250 ms |
-| Full imports, `libLLVM.so` | 1.60 ms | 14.8 ms (`nm`) | — |
-| Full strings, `libLLVM.so` | 375 ms | 1,308 ms (`strings`) | 462 ms (`llvm-strings`) |
-| First 16 symbols, `perf` | 0.26 ms | 16.0 ms full table | — |
+| `inspect` own binary | 0.22 ms | 2.55 ms (`readelf`) | 4.34 ms (`llvm-readelf`) |
+| `inspect` `/usr/bin/perf` | 0.22 ms | 2.51 ms | 4.48 ms |
+| 128-instruction entry disassembly | 0.39 ms | 3.37 ms (`objdump`) | 7.95 ms (`llvm-objdump`) |
+| Full sections, `libLLVM.so` | 0.61 ms | 3.98 ms | 5.76 ms |
+| Full symbols, `libLLVM.so` | 67.4 ms | 128.8 ms | 198.6 ms |
+| Full imports, `libLLVM.so` | 1.07 ms | 11.2 ms (`nm`) | — |
+| Full strings, `libLLVM.so` | 314 ms | 1,021 ms (`strings`) | 385 ms (`llvm-strings`) |
+| First 16 symbols, `perf` | 0.30 ms | 14.8 ms full table | 45.9 ms full table |
 
-Static-analysis first pages preserve the same bounded approach: on the
-development host, pinned with `taskset`, `funcs /usr/bin/perf --limit 16`
-returns in about 0.6 ms, `func`/`cfg` for a `perf` function in about
-0.6-0.65 ms, and the first `funcs` page on `libLLVM.so` in about 1.0 ms.
-`decompile` and `refs` are bounded by function size, line caps, result limits
-and the 64 MiB pointer-scan budget.
+These are the current pinned results from `python3 bench/run.py --runs 3` on
+commit `4518307` (medians, warm page cache). Static-analysis first pages
+preserve the same bounded approach: on the same host, `funcs /usr/bin/perf
+--limit 16` returns in about 0.6 ms, `func`/`cfg` for a `perf` function in
+about 0.58-0.65 ms, and the first `funcs` page on `libLLVM.so` in about
+1.0 ms. `decompile` and `refs` are bounded by function size, line caps, result
+limits and the 64 MiB pointer-scan budget.
 
-Paired interleaved runs against the `v0.1.0` binary on the same host showed
-1.08-1.17x faster CLI first answers, 1.9x faster `libLLVM.so` string traversal,
-1.23x faster `libLLVM.so` symbols, 1.51x faster imports, 1.13x faster
-functions, and 1.05-1.39x faster `ls`/`perf` traversals. REX is faster than GNU
-binutils on full sections, functions, imports, and large-file symbols and
-strings in these runs. GNU `readelf` is close on `perf` symbols, GNU `strings`
-is close on `perf` strings, and LLVM's text-only string formatter remains
-faster on raw strings. Remaining differences come mostly from client JSON
-parsing and output granularity.
+| Static `funcs` path | Before optimization | Current | Gain |
+|---|---:|---:|---:|
+| `funcs --limit 16`, `/usr/bin/perf` (engine time) | ~1.11 ms | ~0.29 ms | ~3.8x |
+| `funcs --limit 16`, `libLLVM.so` (engine time) | ~2.0 ms | ~0.69 ms | ~2.9x |
+| PLT stub collection, `perf` | ~200 µs | ~10-25 µs | ~8-20x |
+
+The `funcs` fast path was verified for exact row parity with the complete
+function-table path on `/usr/bin/perf` (7,771 rows) and `libLLVM.so.23.1`
+(132,783 rows).
+
+Earlier paired interleaved runs against the `v0.1.0` binary (commit `c5630cb`)
+showed 1.08-1.17x faster CLI first answers, 1.9x faster `libLLVM.so` string
+traversal, 1.23x faster `libLLVM.so` symbols, 1.51x faster imports, 1.13x
+faster functions, and 1.05-1.39x faster `ls`/`perf` traversals. In the current
+benchmark run REX is faster than GNU binutils and LLVM on the measured full
+traversals, except that LLVM remains faster on raw `perf` strings (31.5 ms vs
+70.3 ms) and GNU `readelf` is close on `perf` symbols (16.7 ms vs 15.6 ms).
+Remaining differences come mostly from client JSON parsing and output
+granularity.
 
 Run the comparison harness and profiler yourself:
 
