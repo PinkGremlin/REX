@@ -49,11 +49,19 @@ jobs:
           ./build/rex inspect ./build/rex | jq -e '.format == "ELF64" and .arch == "x86_64"'
           ./build/rex strings ./build/rex --limit 4 | jq -e '.items | length > 0'
 
+      - name: Package release artifact
+        run: |
+          mkdir -p dist
+          cp build/rex dist/rex
+          chmod +x dist/rex
+          (cd dist && sha256sum rex > SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
       - name: Upload static binary
         uses: actions/upload-artifact@v4
         with:
           name: rex-linux-x86_64
-          path: build/rex
+          path: dist
           if-no-files-found: error
 
   release:
@@ -64,17 +72,30 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout release notes
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download static binary
         uses: actions/download-artifact@v4
         with:
           name: rex-linux-x86_64
           path: dist
 
-      - name: Publish release asset
+      - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -lh dist/rex
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes
-          gh release upload "$TAG" dist/rex --clobber
+          ls -lh dist/rex dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          notes="docs/releases/${TAG}.md"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ -f "$notes" ]; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "REX ${TAG#v}" --notes-file "$notes"
+            else
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "REX ${TAG#v}" --generate-notes
+            fi
+          fi
+          gh release upload "$TAG" dist/rex dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
