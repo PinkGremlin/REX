@@ -369,15 +369,35 @@ typedef struct {
 } RexRange;
 
 typedef struct {
+    uint64_t low;
+    uint64_t high;
+    const uint8_t *expr;
+    size_t expr_len;
+    uint64_t addr;
+    uint8_t has_expr;
+    uint8_t has_addr;
+} RexDwarfLoc;
+
+typedef struct {
     const uint8_t *name;
     size_t name_len;
+    uint64_t die_off;
     uint64_t type_off;
     uint64_t offset_bits;
     int64_t const_value;
+    const uint8_t *loc;
+    size_t loc_len;
+    uint64_t loc_addr;
+    uint64_t origin_off;
+    RexDwarfLoc *locs;
+    size_t nlocs, caplocs;
     uint8_t has_type;
     uint8_t has_offset;
     uint8_t has_const;
     uint8_t is_enumerator;
+    uint8_t has_loc;
+    uint8_t has_loc_addr;
+    uint8_t has_origin;
 } RexDwarfMember;
 
 typedef struct {
@@ -415,6 +435,8 @@ typedef struct {
     uint8_t has_parent;
     RexRange *ranges;
     size_t nranges, capranges;
+    RexDwarfLoc *locs;
+    size_t nlocs, caplocs;
     RexDwarfMember *members;
     size_t nmembers, capmembers;
 } RexDwarfType;
@@ -575,8 +597,11 @@ static void analysis_reset_indexes(void)
     G.lines_loaded = 0;
     G.lines_valid = 0;
     for (size_t i = 0; i < G.ndtypes; ++i) {
+        for (size_t mi = 0; mi < G.dtypes[i].nmembers; ++mi)
+            free(G.dtypes[i].members[mi].locs);
         free(G.dtypes[i].members);
         free(G.dtypes[i].ranges);
+        free(G.dtypes[i].locs);
     }
     free(G.dtypes);
     G.dtypes = NULL;

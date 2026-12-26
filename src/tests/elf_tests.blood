@@ -1118,6 +1118,18 @@ test "demangle, vtables, stripped RTTI and signatures work" {
         let rust = run_rex(["demangle", "_ZN4core3fmt9Formatter3pad17h0123456789abcdefE"])?
         assert rust.status == .Code(0) && rust.stderr.is_empty()
         assert std.json.Cursor.new(rust.stdout).field("output")?.as_str()? == "core::fmt::Formatter::pad"
+        let rv0 = run_rex(["demangle", "_RNvMCs912Fx06nczk_7rustlibNtB2_3Foo3bar"])?
+        assert rv0.status == .Code(0) && rv0.stderr.is_empty()
+        assert std.json.Cursor.new(rv0.stdout).field("output")?.as_str()? == "<rustlib::Foo>::bar"
+        let rv0deep = run_rex(["demangle", "_RNvNtNtCskADBYZwJmSU_4core9panicking11panic_const24panic_const_add_overflow"])?
+        assert rv0deep.status == .Code(0) && rv0deep.stderr.is_empty()
+        assert std.json.Cursor.new(rv0deep.stdout).field("output")?.as_str()? == "core::panicking::panic_const::panic_const_add_overflow"
+        let go1 = run_rex(["demangle", "main·foo"])?
+        assert go1.status == .Code(0) && go1.stderr.is_empty()
+        assert std.json.Cursor.new(go1.stdout).field("output")?.as_str()? == "main.foo"
+        let go2 = run_rex(["demangle", "pkg.foo%2ebar.abi0"])?
+        assert go2.status == .Code(0) && go2.stderr.is_empty()
+        assert std.json.Cursor.new(go2.stdout).field("output")?.as_str()? == "pkg.foo.bar"
 
         let dir = std.r#test.TempDir.with_prefix("rex-cpp")?
         defer dir.close_quiet()
@@ -1177,9 +1189,11 @@ test "demangle, vtables, stripped RTTI and signatures work" {
 
         let mk = run_rex(["sig", "make", bin.clone(), "--out", db.clone(), "--limit", "64"])?
         assert mk.status == .Code(0) && mk.stderr.is_empty()
+        assert mk.stdout.contains("\"format\":\"flirt-bytes\"")
         assert std.json.Cursor.new(mk.stdout).field("signatures")?.as_u64()? >= 4
         let mt = run_rex(["sig", "match", bin.clone(), "--db", db.clone(), "--limit", "64"])?
         assert mt.status == .Code(0) && mt.stderr.is_empty()
+        assert mt.stdout.contains("??")
         let mj = std.json.Cursor.new(mt.stdout)
         let matched = mj.field("items")?
         assert matched.index(0)?.field("matched_name")?.as_str()? != ""
@@ -1263,6 +1277,110 @@ test "external debuglink, inline DIEs and stack locals work" {
 }
 
 @tag("integration")
+test "DWARF location lists and inline variable locations reconstruct" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-loclists")?
+        defer dir.close_quiet()
+        let src = dir.join("locs.c")?
+        let bin = dir.join("locs")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("static inline __attribute__((always_inline)) int helper(int x) {\n")
+        source.push_str("    volatile int y = x * 3 + 1;\n    return y;\n}\n")
+        source.push_str("__attribute__((noinline)) int caller(int x) { int a = helper(x); return a; }\n")
+        source.push_str("__attribute__((noinline)) int work(int n) {\n")
+        source.push_str("    int sum = 0;\n    for (int i = 0; i < n; ++i) sum += i * 3 + 1;\n    return sum;\n}\n")
+        source.push_str("int main(int argc, char **argv) { return caller(argc) + work(argc); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", "-g", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let dw = run_rex(["dwarf", bin.clone(), "--name", "sum"])?
+        assert dw.status == .Code(0) && dw.stderr.is_empty()
+        let dj = std.json.Cursor.new(dw.stdout)
+        let types = dj.field("types")?
+        let found_sum = false
+        while types.next_elem()? is .Some(ty) {
+            if ty.field("kind")?.as_str()? != "variable" { continue }
+            if ty.field("name")?.as_str()? != "sum" { continue }
+            let locs = ty.field("locations")?
+            let first = locs.index(0)?
+            assert first.field("low")?.as_str()?.starts_with("0x")
+            assert first.field("high")?.as_str()?.starts_with("0x")
+            assert first.field("location_kind")?.as_str()? != ""
+            assert first.field("location")?.as_str()? != ""
+            found_sum = true
+        }
+        assert found_sum
+
+        let fnq = run_rex(["funcs", bin.clone(), "--name", "caller"])?
+        assert fnq.status == .Code(0) && fnq.stderr.is_empty()
+        let addr = std.json.Cursor.new(fnq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let inl = run_rex(["inline", bin.clone(), "--va", addr])?
+        assert inl.status == .Code(0) && inl.stderr.is_empty()
+        let ij = std.json.Cursor.new(inl.stdout)
+        assert ij.field("found")?.as_bool()? == true
+        let frame = ij.field("frames")?.index(0)?
+        assert frame.field("name")?.as_str()? == "helper"
+        assert frame.field("call_line")?.as_u64()? > 0
+        let params = frame.field("params")?
+        assert params.index(0)?.field("name")?.as_str()? == "x"
+        assert params.index(0)?.field("in_scope")?.as_bool()? == true
+        let vars = frame.field("variables")?
+        let found_y = false
+        while vars.next_elem()? is .Some(v) {
+            if v.field("name")?.as_str()? != "y" { continue }
+            assert v.field("type")?.as_str()?.contains("int")
+            assert v.field("in_scope")?.as_bool()? == true
+            assert v.field("location_kind")?.as_str()? != ""
+            assert v.field("location")?.as_str()? != ""
+            found_y = true
+        }
+        assert found_y
+    }
+}
+
+@tag("integration")
+test "Go metadata and escaped symbol names are summarized" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-go")?
+        defer dir.close_quiet()
+        let src = dir.join("main.go")?
+        let bin = dir.join("gobin")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("package main\nfunc Add(a, b int) int { return a + b }\nfunc main() { _ = Add(1, 2) }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("go")
+        cc.args = ["build", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let built: Option<std.sys.Output> = try {
+            let out = std.sys.Process.run_status(cc)?
+            .Some(out)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match built {
+            .Some(out) => {
+                if out.status == .Code(0) {
+                    let sm = run_rex(["summary", bin])?
+                    assert sm.status == .Code(0) && sm.stderr.is_empty()
+                    assert sm.stdout.contains("\"go\":{")
+                    let sj = std.json.Cursor.new(sm.stdout)
+                    let go = sj.field("go")?
+                    assert go.field("present")?.as_bool()? == true
+                    assert go.field("build_id")?.as_str()? != ""
+                    assert go.field("version")?.as_str()?.starts_with("go1.")
+                    assert go.field("pclntab_size")?.as_str()?.starts_with("0x")
+                    assert go.field("module_info")?.as_str()?.contains("path")
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+@tag("integration")
 test "wstrings and raw substring search work on non-ELF files" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-wstrings")?
@@ -1325,6 +1443,7 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"vtables\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"demangle\",\"arguments\":{\"name\":\"_ZN3Foo3barEi\"}",
             "\"name\":\"signatures\",\"arguments\":{\"path\":$encoded,\"mode\":\"make\",\"limit\":4}",
+            "\"name\":\"inline\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
         ]
         for i in 0..calls.len() {
             wire.push(frame(3 + i, "tools/call", calls[i], true))
@@ -1352,6 +1471,7 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("wstrings")
                 assert list.contains("vtables")
                 assert list.contains("demangle")
+                assert list.contains("inline")
                 seen_tools = true
             } else if id >= 3 {
                 let result = reply.field("result")?

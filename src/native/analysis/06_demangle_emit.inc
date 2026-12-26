@@ -470,10 +470,498 @@ static int dem_parse_type(DemCtx *d, int depth)
     return 0;
 }
 
+typedef struct {
+    const uint8_t *s;
+    size_t len;
+    size_t pos;
+    Buf *out;
+    int depth;
+} RvCtx;
+
+static int rv_peek(RvCtx *c)
+{
+    return c->pos < c->len ? c->s[c->pos] : -1;
+}
+
+static int rv_eat(RvCtx *c, int ch)
+{
+    if (rv_peek(c) == ch) { c->pos++; return 1; }
+    return 0;
+}
+
+static int rv_digit10(RvCtx *c)
+{
+    int ch = rv_peek(c);
+    if (ch < '0' || ch > '9') return -1;
+    c->pos++;
+    return ch - '0';
+}
+
+static int rv_digit62(RvCtx *c)
+{
+    int ch = rv_peek(c);
+    if (ch >= '0' && ch <= '9') { c->pos++; return ch - '0'; }
+    if (ch >= 'a' && ch <= 'z') { c->pos++; return 10 + ch - 'a'; }
+    if (ch >= 'A' && ch <= 'Z') { c->pos++; return 36 + ch - 'A'; }
+    return -1;
+}
+
+static int rv_integer62(RvCtx *c, uint64_t *out)
+{
+    if (rv_eat(c, '_')) { *out = 0; return 1; }
+    uint64_t x = 0;
+    for (;;) {
+        if (rv_eat(c, '_')) break;
+        int d = rv_digit62(c);
+        if (d < 0) return 0;
+        if (x > (UINT64_MAX - (uint64_t)d) / 62) return 0;
+        x = x * 62 + (uint64_t)d;
+    }
+    *out = x + 1;
+    return 1;
+}
+
+static int rv_disambiguator(RvCtx *c, uint64_t *out)
+{
+    if (!rv_eat(c, 's')) { if (out) *out = 0; return 1; }
+    uint64_t v = 0;
+    if (!rv_integer62(c, &v)) return 0;
+    if (out) *out = v + 1;
+    return 1;
+}
+
+static int rv_ident(RvCtx *c, const uint8_t **text, size_t *len)
+{
+    int puny = rv_eat(c, 'u');
+    int d = rv_digit10(c);
+    if (d < 0) return 0;
+    uint64_t n = (uint64_t)d;
+    while (rv_peek(c) >= '0' && rv_peek(c) <= '9') {
+        n = n * 10 + (uint64_t)rv_digit10(c);
+        if (n > c->len) return 0;
+    }
+    rv_eat(c, '_');
+    if (n > c->len - c->pos) return 0;
+    *text = c->s + c->pos;
+    *len = (size_t)n;
+    c->pos += (size_t)n;
+    if (puny) {
+        /* Return ASCII prefix before the final '_' when present. */
+        for (size_t i = *len; i > 0; --i) {
+            if ((*text)[i - 1] == '_') { *len = i - 1; break; }
+        }
+    }
+    return 1;
+}
+
+static int rv_print_type(RvCtx *c);
+static int rv_print_path(RvCtx *c, int in_value);
+
+static int rv_const(RvCtx *c)
+{
+    int tag = rv_peek(c);
+    if (tag < 0) return 0;
+    c->pos++;
+    if (tag == 'p') { buf_ch(c->out, '_'); return 1; }
+    if (tag == 'b') {
+        uint64_t v = 0;
+        int any = 0;
+        while (rv_peek(c) >= '0' && rv_peek(c) <= '9' || (rv_peek(c) >= 'a' && rv_peek(c) <= 'f')) {
+            int h = rv_peek(c);
+            int d = h <= '9' ? h - '0' : h - 'a' + 10;
+            c->pos++; any = 1;
+            if (v <= UINT64_MAX / 16) v = v * 16 + (uint64_t)d;
+        }
+        if (!any || !rv_eat(c, '_')) return 0;
+        buf_lit(c->out, v == 0 ? "false" : "true");
+        return 1;
+    }
+    if ((tag >= 'a' && tag <= 'y') || tag == 'h' || tag == 't' || tag == 'm' || tag == 'y' || tag == 'o') {
+        int neg = (tag >= 'a' && tag <= 'n') && rv_eat(c, 'n');
+        uint64_t v = 0;
+        int any = 0;
+        for (;;) {
+            int ch = rv_peek(c);
+            if (ch == '_') { c->pos++; break; }
+            int d;
+            if (ch >= '0' && ch <= '9') d = ch - '0';
+            else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+            else return 0;
+            c->pos++; any = 1;
+            if (v <= UINT64_MAX / 16) v = v * 16 + (uint64_t)d;
+        }
+        if (!any) return 0;
+        if (neg) buf_ch(c->out, '-');
+        buf_dec(c->out, v);
+        return 1;
+    }
+    return 0;
+}
+
+static int rv_generic_arg(RvCtx *c)
+{
+    if (rv_eat(c, 'L')) {
+        uint64_t v = 0;
+        if (!rv_integer62(c, &v)) return 0;
+        buf_lit(c->out, "'_");
+        return 1;
+    }
+    if (rv_eat(c, 'K'))
+        return rv_const(c);
+    return rv_print_type(c);
+}
+
+static int rv_backref_pos(RvCtx *c, size_t *pos)
+{
+    if (!rv_eat(c, 'B')) return 0;
+    size_t at = c->pos;
+    uint64_t idx = 0;
+    if (!rv_integer62(c, &idx)) return 0;
+    if (idx >= at || idx >= c->len) return 0;
+    *pos = (size_t)idx;
+    return 1;
+}
+
+static int rv_print_generics(RvCtx *c)
+{
+    buf_ch(c->out, '<');
+    int count = 0;
+    while (rv_peek(c) != 'E' && rv_peek(c) >= 0) {
+        if (count++) buf_lit(c->out, ", ");
+        if (!rv_generic_arg(c)) return 0;
+    }
+    if (!rv_eat(c, 'E')) return 0;
+    buf_ch(c->out, '>');
+    return 1;
+}
+
+static int rv_print_path_inner(RvCtx *c, int in_value)
+{
+    if (++c->depth > 64) return 0;
+    int tag = rv_peek(c);
+    if (tag < 0) return 0;
+    c->pos++;
+    int ok = 0;
+    if (tag == 'C') {
+        if (!rv_disambiguator(c, NULL)) goto out;
+        const uint8_t *id = NULL; size_t il = 0;
+        if (!rv_ident(c, &id, &il)) goto out;
+        buf_put(c->out, id, il);
+        ok = 1;
+    } else if (tag == 'N') {
+        int ns = rv_peek(c);
+        if (ns < 0) goto out;
+        c->pos++;
+        if (!((ns >= 'A' && ns <= 'Z') || (ns >= 'a' && ns <= 'z'))) goto out;
+        if (!rv_print_path_inner(c, in_value)) goto out;
+        uint64_t dis = 0;
+        if (!rv_disambiguator(c, &dis)) goto out;
+        const uint8_t *id = NULL; size_t il = 0;
+        if (!rv_ident(c, &id, &il)) goto out;
+        if (ns >= 'A' && ns <= 'Z') {
+            buf_lit(c->out, "::{");
+            if (ns == 'C') buf_lit(c->out, "closure");
+            else if (ns == 'S') buf_lit(c->out, "shim");
+            else { buf_ch(c->out, (char)ns); }
+            if (il) { buf_ch(c->out, ':'); buf_put(c->out, id, il); }
+            buf_ch(c->out, '#'); buf_dec(c->out, dis >= 10 ? dis - 10 : dis);
+            buf_ch(c->out, '}');
+        } else if (il) {
+            buf_lit(c->out, "::");
+            buf_put(c->out, id, il);
+        }
+        ok = 1;
+    } else if (tag == 'M' || tag == 'X' || tag == 'Y') {
+        if (tag != 'Y') {
+            if (!rv_disambiguator(c, NULL)) goto out;
+            size_t mark = c->out->len;
+            if (!rv_print_path_inner(c, 0)) goto out;
+            c->out->len = mark;
+        }
+        buf_ch(c->out, '<');
+        if (!rv_print_type(c)) goto out;
+        if (tag != 'M') {
+            buf_lit(c->out, " as ");
+            if (!rv_print_path_inner(c, 0)) goto out;
+        }
+        buf_ch(c->out, '>');
+        ok = 1;
+    } else if (tag == 'I') {
+        if (!rv_print_path_inner(c, in_value)) goto out;
+        if (in_value) buf_lit(c->out, "::");
+        if (!rv_print_generics(c)) goto out;
+        ok = 1;
+    } else if (tag == 'B') {
+        c->pos--;
+        size_t at = 0;
+        if (!rv_backref_pos(c, &at)) goto out;
+        size_t save = c->pos;
+        c->pos = at;
+        ok = rv_print_path_inner(c, in_value);
+        c->pos = save;
+    }
+out:
+    c->depth--;
+    return ok;
+}
+
+static int rv_print_path(RvCtx *c, int in_value)
+{
+    return rv_print_path_inner(c, in_value);
+}
+
+static const char *rv_basic_type(int tag)
+{
+    switch (tag) {
+    case 'b': return "bool";
+    case 'c': return "char";
+    case 'e': return "str";
+    case 'u': return "()";
+    case 'a': return "i8";
+    case 's': return "i16";
+    case 'l': return "i32";
+    case 'x': return "i64";
+    case 'n': return "i128";
+    case 'i': return "isize";
+    case 'h': return "u8";
+    case 't': return "u16";
+    case 'm': return "u32";
+    case 'y': return "u64";
+    case 'o': return "u128";
+    case 'j': return "usize";
+    case 'f': return "f32";
+    case 'd': return "f64";
+    case 'z': return "!";
+    case 'p': return "_";
+    case 'v': return "...";
+    default: return NULL;
+    }
+}
+
+static int rv_print_type_inner(RvCtx *c)
+{
+    if (++c->depth > 64) return 0;
+    int tag = rv_peek(c);
+    if (tag < 0) { c->depth--; return 0; }
+    if (tag == 'w') { c->pos++; tag = rv_peek(c); if (tag < 0) { c->depth--; return 0; } }
+    const char *basic = rv_basic_type(tag);
+    if (basic) {
+        c->pos++;
+        buf_lit(c->out, basic);
+        c->depth--;
+        return 1;
+    }
+    int ok = 0;
+    if (tag == 'R' || tag == 'Q' || tag == 'P' || tag == 'O') {
+        c->pos++;
+        if (tag == 'R' || tag == 'Q') {
+            buf_ch(c->out, '&');
+            if (rv_eat(c, 'L')) {
+                uint64_t lt = 0;
+                if (!rv_integer62(c, &lt)) goto out;
+                if (lt) buf_lit(c->out, "'_ ");
+            }
+            if (tag == 'Q') buf_lit(c->out, "mut ");
+        } else {
+            buf_ch(c->out, '*');
+            buf_lit(c->out, tag == 'P' ? "const " : "mut ");
+        }
+        if (!rv_print_type_inner(c)) goto out;
+        ok = 1;
+    } else if (tag == 'A' || tag == 'S') {
+        c->pos++;
+        buf_ch(c->out, '[');
+        if (!rv_print_type_inner(c)) goto out;
+        if (tag == 'A') { buf_lit(c->out, "; "); if (!rv_const(c)) goto out; }
+        buf_ch(c->out, ']');
+        ok = 1;
+    } else if (tag == 'T') {
+        c->pos++;
+        buf_ch(c->out, '(');
+        int count = 0;
+        while (rv_peek(c) != 'E' && rv_peek(c) >= 0) {
+            if (count++) buf_lit(c->out, ", ");
+            if (!rv_print_type_inner(c)) goto out;
+        }
+        if (!rv_eat(c, 'E')) goto out;
+        if (count == 1) buf_ch(c->out, ',');
+        buf_ch(c->out, ')');
+        ok = 1;
+    } else if (tag == 'F') {
+        c->pos++;
+        int is_unsafe = rv_eat(c, 'U');
+        int has_abi = 0;
+        const uint8_t *abi = NULL; size_t abil = 0;
+        if (rv_eat(c, 'K')) {
+            if (rv_eat(c, 'C')) { has_abi = 1; abi = (const uint8_t *)"C"; abil = 1; }
+            else if (!rv_ident(c, &abi, &abil)) goto out;
+            has_abi = 1;
+        }
+        if (is_unsafe) buf_lit(c->out, "unsafe ");
+        if (has_abi) {
+            buf_lit(c->out, "extern \"");
+            buf_put(c->out, abi, abil);
+            buf_lit(c->out, "\" ");
+        }
+        buf_lit(c->out, "fn(");
+        int count = 0;
+        while (rv_peek(c) != 'E' && rv_peek(c) >= 0) {
+            if (count++) buf_lit(c->out, ", ");
+            if (!rv_print_type_inner(c)) goto out;
+        }
+        if (!rv_eat(c, 'E')) goto out;
+        buf_ch(c->out, ')');
+        if (!rv_eat(c, 'u')) {
+            buf_lit(c->out, " -> ");
+            if (!rv_print_type_inner(c)) goto out;
+        }
+        ok = 1;
+    } else if (tag == 'B') {
+        size_t at = 0;
+        if (!rv_backref_pos(c, &at)) goto out;
+        size_t save = c->pos;
+        c->pos = at;
+        ok = rv_print_type_inner(c);
+        c->pos = save;
+    } else if (tag == 'D') {
+        c->pos++;
+        buf_lit(c->out, "dyn ");
+        int count = 0;
+        while (rv_peek(c) != 'E' && rv_peek(c) >= 0) {
+            if (count++) buf_lit(c->out, " + ");
+            if (!rv_print_path_inner(c, 0)) goto out;
+            while (rv_eat(c, 'p')) {
+                const uint8_t *id = NULL; size_t il = 0;
+                if (!rv_ident(c, &id, &il)) goto out;
+                buf_lit(c->out, "<"); buf_put(c->out, id, il); buf_lit(c->out, " = ");
+                if (!rv_print_type_inner(c)) goto out;
+                buf_ch(c->out, '>');
+            }
+        }
+        if (!rv_eat(c, 'E')) goto out;
+        if (rv_eat(c, 'L')) {
+            uint64_t lt = 0;
+            if (!rv_integer62(c, &lt)) goto out;
+        }
+        ok = 1;
+    } else if ((tag >= 'A' && tag <= 'Z') || tag == 'B') {
+        /* Path-encoded types (N/C/M/X/Y/I...). */
+        ok = rv_print_path_inner(c, 0);
+    }
+out:
+    c->depth--;
+    return ok;
+}
+
+static int rv_print_type(RvCtx *c)
+{
+    return rv_print_type_inner(c);
+}
+
+static int rust_v0_demangle(const uint8_t *src, size_t len, Buf *out)
+{
+    const uint8_t *inner = NULL;
+    size_t ilen = 0;
+    if (len > 2 && src[0] == '_' && src[1] == 'R') {
+        inner = src + 2; ilen = len - 2;
+    } else if (len > 3 && src[0] == '_' && src[1] == '_' && src[2] == 'R') {
+        inner = src + 3; ilen = len - 3;
+    } else {
+        return 0;
+    }
+    if (ilen == 0 || inner[0] < 'A' || inner[0] > 'Z')
+        return 0;
+    for (size_t i = 0; i < ilen; ++i)
+        if (inner[i] & 0x80) return 0;
+    RvCtx c = { .s = inner, .len = ilen, .pos = 0, .out = out, .depth = 0 };
+    size_t mark = out->len;
+    if (!rv_print_path_inner(&c, 1) || out->len == mark) {
+        out->len = mark;
+        return 0;
+    }
+    /* Optional instantiating crate path. */
+    if (c.pos < c.len && c.s[c.pos] >= 'A' && c.s[c.pos] <= 'Z') {
+        size_t before_crate = out->len;
+        if (rv_print_path_inner(&c, 0)) {
+            /* rustc-demangle does not print the instantiating crate. */
+            out->len = before_crate;
+        } else {
+            out->len = mark;
+            return 0;
+        }
+    }
+    while (c.pos < c.len && c.s[c.pos] != '.') {
+        if (!rv_generic_arg(&c)) break;
+    }
+    if (c.pos < c.len && c.s[c.pos] == '.') {
+        /* Vendor suffix: keep readable punctuation, drop raw escapes. */
+        for (size_t i = c.pos; i < c.len; ++i) {
+            uint8_t ch = c.s[i];
+            if (ch >= 32 && ch < 127) buf_ch(out, (char)ch);
+        }
+    }
+    return out->len > mark;
+}
+
+static int go_normalize_symbol(const uint8_t *src, size_t len, Buf *out)
+{
+    int changed = 0;
+    for (size_t i = 0; i < len; ) {
+        if (i + 1 < len && src[i] == 0xc2 && src[i + 1] == 0xb7) {
+            buf_ch(out, '.');
+            i += 2;
+            changed = 1;
+        } else if (i + 2 < len && src[i] == '%' ) {
+            int h1 = src[i + 1], h2 = src[i + 2];
+            int v1 = (h1 >= '0' && h1 <= '9') ? h1 - '0' :
+                     (h1 >= 'a' && h1 <= 'f') ? h1 - 'a' + 10 :
+                     (h1 >= 'A' && h1 <= 'F') ? h1 - 'A' + 10 : -1;
+            int v2 = (h2 >= '0' && h2 <= '9') ? h2 - '0' :
+                     (h2 >= 'a' && h2 <= 'f') ? h2 - 'a' + 10 :
+                     (h2 >= 'A' && h2 <= 'F') ? h2 - 'A' + 10 : -1;
+            if (v1 >= 0 && v2 >= 0) {
+                buf_ch(out, (char)((v1 << 4) | v2));
+                i += 3;
+                changed = 1;
+            } else {
+                buf_ch(out, src[i++]);
+            }
+        } else {
+            buf_ch(out, src[i++]);
+        }
+    }
+    static const char abi0[] = ".abi0";
+    static const char abiint[] = ".abiinternal";
+    if (out->len > sizeof abiint - 1
+        && memcmp(out->data + out->len - (sizeof abiint - 1), abiint, sizeof abiint - 1) == 0) {
+        out->len -= sizeof abiint - 1;
+        changed = 1;
+    } else if (out->len > sizeof abi0 - 1
+        && memcmp(out->data + out->len - (sizeof abi0 - 1), abi0, sizeof abi0 - 1) == 0) {
+        out->len -= sizeof abi0 - 1;
+        changed = 1;
+    }
+    return changed;
+}
+
 static int demangle_symbol(const uint8_t *src, size_t len, Buf *out)
 {
-    if (!src || len < 3 || src[0] != '_')
+    if (!src || len == 0)
         return 0;
+    if (len >= 2 && src[0] == '_' && src[1] == 'R')
+        return rust_v0_demangle(src, len, out);
+    if (len >= 3 && src[0] == '_' && src[1] == '_' && src[2] == 'R')
+        return rust_v0_demangle(src, len, out);
+    if (!(len >= 3 && src[0] == '_' && (src[1] == 'Z' || src[1] == 'R'))) {
+        Buf g = {0};
+        if (go_normalize_symbol(src, len, &g)) {
+            buf_put(out, g.data, g.len);
+            free(g.data);
+            return 1;
+        }
+        free(g.data);
+        return 0;
+    }
     int is_rust = 0;
     if (len >= 3 && src[1] == 'Z' && src[2] == 'N') {
         /* Both C++ nested names and legacy Rust names use this prefix. */
@@ -489,10 +977,8 @@ static int demangle_symbol(const uint8_t *src, size_t len, Buf *out)
     }
     if (!(src[1] == 'Z' || (is_rust && src[1] == 'R')))
         return 0;
-    if (src[1] == 'R') {
-        /* Rust v0 mangling: expose a readable but conservative form. */
-        return 0;
-    }
+    if (src[1] == 'R')
+        return rust_v0_demangle(src, len, out);
     DemCtx d;
     memset(&d, 0, sizeof d);
     d.s = src;
@@ -558,8 +1044,20 @@ static int demangle_symbol(const uint8_t *src, size_t len, Buf *out)
 
 static void emit_demangled_field(Buf *out, const uint8_t *name, size_t name_len, int *first)
 {
-    if (!name || name_len < 3 || name[0] != '_'
-        || !(name[1] == 'Z' || name[1] == 'R'))
+    if (!name || name_len < 3)
+        return;
+    int interesting = (name[0] == '_' && (name[1] == 'Z' || name[1] == 'R'))
+        || (name_len >= 2 && name[0] == '_' && name[1] == '_');
+    if (!interesting) {
+        for (size_t i = 0; i < name_len; ++i) {
+            if (name[i] == '%' || name[i] == 0xc2
+                || (name_len - i >= 4 && memcmp(name + i, ".abi", 4) == 0)) {
+                interesting = 1;
+                break;
+            }
+        }
+    }
+    if (!interesting)
         return;
     Buf dm = {0};
     if (!demangle_symbol(name, name_len, &dm)) {

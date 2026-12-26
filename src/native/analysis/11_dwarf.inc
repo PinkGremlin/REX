@@ -41,6 +41,7 @@ typedef struct {
     uint64_t str_offsets_base;
     uint64_t addr_base;
     uint64_t rnglists_base;
+    uint64_t loclists_base;
     uint64_t base_addr;
     uint64_t max_addr;
     unsigned offset_size;
@@ -456,6 +457,247 @@ static int dwarf_ranges_parse_at(const DInfoCtx *ctx, const RexDwarfType *t,
     return any;
 }
 
+static void dwarf_loc_push(RexDwarfLoc **arr, size_t *n, size_t *cap, uint64_t low,
+                           uint64_t high, const uint8_t *expr, size_t expr_len,
+                           int has_expr, uint64_t addr, int has_addr)
+{
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 4;
+        RexDwarfLoc *next = realloc(*arr, nc * sizeof *next);
+        if (!next)
+            return;
+        *arr = next;
+        *cap = nc;
+    }
+    RexDwarfLoc *slot = &(*arr)[(*n)++];
+    memset(slot, 0, sizeof *slot);
+    slot->low = low;
+    slot->high = high;
+    slot->expr = expr;
+    slot->expr_len = expr_len;
+    slot->addr = addr;
+    slot->has_expr = (uint8_t)(has_expr || expr_len > 0);
+    slot->has_addr = (uint8_t)has_addr;
+}
+
+typedef void (*DwarfLocSink)(void *ctx, uint64_t low, uint64_t high,
+                             const uint8_t *expr, size_t expr_len,
+                             int has_expr, uint64_t addr, int has_addr);
+
+static void loc_sink_type(void *ctx, uint64_t low, uint64_t high,
+                          const uint8_t *expr, size_t expr_len,
+                          int has_expr, uint64_t addr, int has_addr)
+{
+    RexDwarfType *t = ctx;
+    dwarf_loc_push(&t->locs, &t->nlocs, &t->caplocs, low, high,
+                   expr, expr_len, has_expr, addr, has_addr);
+}
+
+static void loc_sink_member(void *ctx, uint64_t low, uint64_t high,
+                            const uint8_t *expr, size_t expr_len,
+                            int has_expr, uint64_t addr, int has_addr)
+{
+    RexDwarfMember *m = ctx;
+    dwarf_loc_push(&m->locs, &m->nlocs, &m->caplocs, low, high,
+                   expr, expr_len, has_expr, addr, has_addr);
+}
+
+static int dwarf_loclists_parse_at(const DInfoCtx *ctx, uint64_t off,
+                                   DwarfLocSink sink, void *sink_ctx)
+{
+    if (!ctx->loclsec || off >= ctx->loclsz)
+        return 0;
+    const uint8_t *p = ctx->loclsec + off;
+    const uint8_t *end = ctx->loclsec + ctx->loclsz;
+    uint64_t base = ctx->base_addr;
+    int any = 0;
+    while (p < end) {
+        uint8_t op = *p++;
+        if (op == 0x00) {
+            break;
+        } else if (op == 0x01) {
+            uint64_t idx = 0, a = 0;
+            if (!read_uleb(&p, end, &idx) || !dinfo_read_addrx(ctx, idx, &a))
+                break;
+            base = a;
+        } else if (op == 0x02 || op == 0x03) {
+            uint64_t i1 = 0, i2 = 0, a1 = 0, a2 = 0;
+            if (!read_uleb(&p, end, &i1) || !read_uleb(&p, end, &i2))
+                break;
+            if (!dinfo_read_addrx(ctx, i1, &a1))
+                break;
+            if (op == 0x02) {
+                if (!dinfo_read_addrx(ctx, i2, &a2))
+                    break;
+            } else {
+                a2 = a1 + i2;
+            }
+            uint64_t elen = 0;
+            if (!read_uleb(&p, end, &elen) || elen > (uint64_t)(end - p))
+                break;
+            sink(sink_ctx, a1, a2, p, (size_t)elen, elen > 0, 0, 0);
+            p += elen;
+            any = 1;
+        } else if (op == 0x04) {
+            uint64_t l = 0, h = 0, elen = 0;
+            if (!read_uleb(&p, end, &l) || !read_uleb(&p, end, &h) || !read_uleb(&p, end, &elen)
+                || elen > (uint64_t)(end - p))
+                break;
+            sink(sink_ctx, base + l, base + h, p, (size_t)elen, elen > 0, 0, 0);
+            p += elen;
+            any = 1;
+        } else if (op == 0x05) {
+            uint64_t elen = 0;
+            if (!read_uleb(&p, end, &elen) || elen > (uint64_t)(end - p))
+                break;
+            sink(sink_ctx, 0, UINT64_MAX, p, (size_t)elen, elen > 0, 0, 0);
+            p += elen;
+            any = 1;
+        } else if (op == 0x06) {
+            if (p + ctx->addr_size > end) break;
+            uint64_t a = 0;
+            for (unsigned b = 0; b < ctx->addr_size && b < 8; ++b)
+                a |= (uint64_t)p[b] << (b * 8);
+            p += ctx->addr_size;
+            base = a;
+        } else if (op == 0x07) {
+            if (p + ctx->addr_size * 2 > end) break;
+            uint64_t a = 0, b2 = 0, elen = 0;
+            for (unsigned b = 0; b < ctx->addr_size && b < 8; ++b) {
+                a |= (uint64_t)p[b] << (b * 8);
+                b2 |= (uint64_t)p[ctx->addr_size + b] << (b * 8);
+            }
+            p += ctx->addr_size * 2;
+            if (!read_uleb(&p, end, &elen) || elen > (uint64_t)(end - p))
+                break;
+            sink(sink_ctx, a, b2, p, (size_t)elen, elen > 0, 0, 0);
+            p += elen;
+            any = 1;
+        } else if (op == 0x08) {
+            if (p + ctx->addr_size > end) break;
+            uint64_t a = 0, len = 0, elen = 0;
+            for (unsigned b = 0; b < ctx->addr_size && b < 8; ++b)
+                a |= (uint64_t)p[b] << (b * 8);
+            p += ctx->addr_size;
+            if (!read_uleb(&p, end, &len) || !read_uleb(&p, end, &elen)
+                || elen > (uint64_t)(end - p))
+                break;
+            sink(sink_ctx, a, a + len, p, (size_t)elen, elen > 0, 0, 0);
+            p += elen;
+            any = 1;
+        } else {
+            break;
+        }
+    }
+    return any;
+}
+
+static int dwarf_loc_parse_at(const DInfoCtx *ctx, uint64_t off,
+                              DwarfLocSink sink, void *sink_ctx)
+{
+    if (!ctx->locsec || off >= ctx->locsz)
+        return 0;
+    const uint8_t *p = ctx->locsec + off;
+    const uint8_t *end = ctx->locsec + ctx->locsz;
+    uint64_t base = 0;
+    int have_base = 0, any = 0;
+    uint64_t maxa = ctx->addr_size >= 8 ? UINT64_MAX : 0xffffffffull;
+    while (p + ctx->addr_size * 2 <= end) {
+        uint64_t a = 0, b2 = 0;
+        for (unsigned b = 0; b < ctx->addr_size && b < 8; ++b) {
+            a |= (uint64_t)p[b] << (b * 8);
+            b2 |= (uint64_t)p[ctx->addr_size + b] << (b * 8);
+        }
+        p += ctx->addr_size * 2;
+        if (a == 0 && b2 == 0)
+            break;
+        if (a == maxa) {
+            base = b2;
+            have_base = 1;
+            continue;
+        }
+        if (p + 2 > end)
+            break;
+        uint64_t elen = rex_rd16(p);
+        p += 2;
+        if (elen > (uint64_t)(end - p))
+            break;
+        uint64_t low = have_base ? base + a : a;
+        uint64_t high = have_base ? base + b2 : b2;
+        sink(sink_ctx, low, high, p, (size_t)elen, elen > 0, 0, 0);
+        p += elen;
+        any = 1;
+    }
+    return any;
+}
+
+static void dwarf_decode_simple_addr(const uint8_t *block, size_t block_len,
+                                     unsigned addr_size, const DInfoCtx *ctx,
+                                     uint64_t *addr, uint8_t *has_addr)
+{
+    if (!block || block_len == 0)
+        return;
+    if (block_len >= 1 + addr_size && block[0] == 0x03) {
+        uint64_t a = 0;
+        for (unsigned b = 0; b < addr_size && b < 8; ++b)
+            a |= (uint64_t)block[1 + b] << (b * 8);
+        *addr = a;
+        *has_addr = 1;
+    } else if (block[0] == 0xa1) {
+        const uint8_t *lp = block + 1;
+        uint64_t idx = 0, a = 0;
+        if (read_uleb(&lp, block + block_len, &idx) && dinfo_read_addrx(ctx, idx, &a)) {
+            *addr = a;
+            *has_addr = 1;
+        }
+    }
+}
+
+static void dwarf_apply_location_common(const DInfoCtx *ctx, const DInfoValue *loc,
+                                        int is_index, int addr_size,
+                                        int is_member,
+                                        RexDwarfType *t, RexDwarfMember *m)
+{
+    if (loc->is_block && loc->block_len) {
+        if (is_member) {
+            m->loc = loc->block;
+            m->loc_len = loc->block_len;
+            m->has_loc = 1;
+            dwarf_decode_simple_addr(loc->block, loc->block_len, addr_size, ctx,
+                                     &m->loc_addr, &m->has_loc_addr);
+        } else {
+            t->loc = loc->block;
+            t->loc_len = loc->block_len;
+            t->has_loc = 1;
+            dwarf_decode_simple_addr(loc->block, loc->block_len, addr_size, ctx,
+                                     &t->loc_addr, &t->has_loc_addr);
+        }
+        return;
+    }
+    if (loc->is_str)
+        return;
+    uint64_t off = loc->u;
+    if (is_index && ctx->loclsec && ctx->loclists_base) {
+        uint64_t at = ctx->loclists_base + off * ctx->offset_size;
+        if (at + ctx->offset_size <= ctx->loclsz) {
+            uint64_t rel = ctx->offset_size == 8
+                ? rex_rd64(ctx->loclsec + at) : rex_rd32(ctx->loclsec + at);
+            off = ctx->loclists_base + rel;
+        }
+    }
+    if (ctx->loclsec) {
+        if (is_member)
+            dwarf_loclists_parse_at(ctx, off, loc_sink_member, m);
+        else
+            dwarf_loclists_parse_at(ctx, off, loc_sink_type, t);
+    } else if (ctx->locsec) {
+        if (is_member)
+            dwarf_loc_parse_at(ctx, off, loc_sink_member, m);
+        else
+            dwarf_loc_parse_at(ctx, off, loc_sink_type, t);
+    }
+}
+
 static uint32_t dwarf_type_append(uint16_t tag, const DInfoValue *name, uint32_t cu)
 {
     if (G.ndtypes == G.capdtypes) {
@@ -477,18 +719,18 @@ static uint32_t dwarf_type_append(uint16_t tag, const DInfoValue *name, uint32_t
     return (uint32_t)G.ndtypes++;
 }
 
-static void dwarf_type_add_member(uint32_t ti, const DInfoValue *name,
+static RexDwarfMember *dwarf_type_add_member(uint32_t ti, const DInfoValue *name,
                                   uint64_t type_off, int has_type,
                                   int64_t off_bits, int has_off,
                                   int64_t cval, int has_const, int enumerator)
 {
     if (ti == UINT32_MAX || ti >= G.ndtypes)
-        return;
+        return NULL;
     RexDwarfType *t = &G.dtypes[ti];
     if (t->nmembers == t->capmembers) {
         size_t nc = t->capmembers ? t->capmembers * 2 : 8;
         RexDwarfMember *next = realloc(t->members, nc * sizeof *next);
-        if (!next) return;
+        if (!next) return NULL;
         t->members = next;
         t->capmembers = nc;
     }
@@ -511,6 +753,7 @@ static void dwarf_type_add_member(uint32_t ti, const DInfoValue *name,
         m->const_value = cval;
     }
     m->is_enumerator = (uint8_t)enumerator;
+    return m;
 }
 
 static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
@@ -578,11 +821,13 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
         DInfoValue str_off_base = {0}, addr_base = {0}, origin = {0};
         DInfoValue location = {0}, decl_file = {0}, decl_line = {0};
         DInfoValue ranges_val = {0}, rnglists_base_val = {0};
+        DInfoValue loclists_base_val = {0};
         DInfoValue call_file = {0}, call_line = {0}, call_column = {0};
         int have_byte_size = 0, have_type = 0, have_data_member = 0;
         int have_bit_offset = 0, have_const = 0, have_low_pc = 0, have_high_pc = 0;
         int have_origin = 0, have_location = 0, have_decl_file = 0, have_decl_line = 0;
         int have_ranges = 0, ranges_is_index = 0, have_rnglists_base = 0;
+        int have_loclists_base = 0, location_is_index = 0;
         int have_call_file = 0, have_call_line = 0, have_call_column = 0;
         for (size_t ai = 0; ai < ab->nattrs; ++ai) {
             DInfoValue v;
@@ -591,6 +836,7 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
                 break;
             }
             uint64_t an = ab->attrs[ai].name;
+            uint64_t form = ab->attrs[ai].form;
             switch (an) {
             case 0x03: name = v; break;
             case 0x1b: comp_dir = v; break;
@@ -606,7 +852,10 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
             case 0x73: addr_base = v; break;
             case 0x31: origin = v; have_origin = 1; break;
             case 0x47: origin = v; have_origin = 1; break;
-            case 0x02: location = v; have_location = 1; break;
+            case 0x02:
+                location = v; have_location = 1;
+                location_is_index = form == 0x22;
+                break;
             case 0x3a: decl_file = v; have_decl_file = 1; break;
             case 0x3b: decl_line = v; have_decl_line = 1; break;
             case 0x55:
@@ -614,6 +863,7 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
                 ranges_is_index = ab->attrs[ai].form == 0x23;
                 break;
             case 0x74: rnglists_base_val = v; have_rnglists_base = 1; break;
+            case 0x8c: loclists_base_val = v; have_loclists_base = 1; break;
             case 0x57: call_column = v; have_call_column = 1; break;
             case 0x58: call_file = v; have_call_file = 1; break;
             case 0x59: call_line = v; have_call_line = 1; break;
@@ -646,6 +896,7 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
             if (str_off_base.u) ctx.str_offsets_base = str_off_base.u;
             if (addr_base.u) ctx.addr_base = addr_base.u;
             if (have_rnglists_base) ctx.rnglists_base = rnglists_base_val.u;
+            if (have_loclists_base) ctx.loclists_base = loclists_base_val.u;
             if (have_low_pc) ctx.base_addr = low_pc.u;
             if (ab->children && depth < 128) {
                 stack[depth].type_idx = -1;
@@ -692,26 +943,9 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
                             t->high_pc = low_pc.u + high_pc.u;
                     }
                 }
-                if (have_location && location.is_block && location.block_len) {
-                    t->loc = location.block;
-                    t->loc_len = location.block_len;
-                    t->has_loc = 1;
-                    if (location.block_len >= 1 + addr_size && location.block[0] == 0x03) {
-                        uint64_t a = 0;
-                        for (unsigned b = 0; b < addr_size && b < 8; ++b)
-                            a |= (uint64_t)location.block[1 + b] << (b * 8);
-                        t->loc_addr = a;
-                        t->has_loc_addr = 1;
-                    } else if (location.block[0] == 0xa1) {
-                        const uint8_t *lp = location.block + 1;
-                        uint64_t idx = 0, a = 0;
-                        if (read_uleb(&lp, location.block + location.block_len, &idx)
-                            && dinfo_read_addrx(&ctx, idx, &a)) {
-                            t->loc_addr = a;
-                            t->has_loc_addr = 1;
-                        }
-                    }
-                }
+                if (have_location)
+                    dwarf_apply_location_common(&ctx, &location, location_is_index,
+                                                addr_size, 0, t, NULL);
                 if (have_decl_file && !decl_file.is_str) {
                     t->decl_file = decl_file.u;
                     t->has_decl_file = 1;
@@ -751,9 +985,11 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
                     t->call_column = call_column.u;
                     t->has_call_column = 1;
                 }
-                if (tag == 0x1d) {
+                if (tag == 0x1d || tag == 0x34) {
                     for (size_t k = depth; k > 0; --k) {
-                        if (stack[k - 1].tag == 0x2e && stack[k - 1].type_idx >= 0) {
+                        if (stack[k - 1].type_idx >= 0) {
+                            if (tag == 0x1d && stack[k - 1].tag != 0x2e)
+                                continue;
                             t->parent_off = stack[k - 1].die_off;
                             t->has_parent = 1;
                             break;
@@ -763,7 +999,7 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
             }
         }
         if ((tag == 0x0d || tag == 0x28 || tag == 0x05) && depth > 0
-            && !(tag == 0x05 && !name.is_str && !have_type)) {
+            && !(tag == 0x05 && !name.is_str && !have_type && !have_origin)) {
             int32_t parent = -1;
             for (size_t k = depth; k > 0; --k) {
                 if (stack[k - 1].type_idx >= 0) {
@@ -789,11 +1025,20 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
                 has_off = 1;
                 off_bits = (int64_t)bit_offset.u;
             }
-            dwarf_type_add_member((uint32_t)parent, &name,
+            RexDwarfMember *nm = dwarf_type_add_member((uint32_t)parent, &name,
                                   typeval.ref_off, have_type && typeval.is_ref,
                                   off_bits, has_off,
                                   (int64_t)const_val.u, have_const || tag == 0x28,
                                   tag == 0x28);
+            if (nm)
+                nm->die_off = die_file_off;
+            if (nm && have_origin && origin.is_ref) {
+                nm->origin_off = origin.ref_off;
+                nm->has_origin = 1;
+            }
+            if (nm && have_location)
+                dwarf_apply_location_common(&ctx, &location, location_is_index,
+                                            addr_size, 1, NULL, nm);
         }
         if (ab->children && depth < 128) {
             stack[depth].type_idx = new_type;
@@ -1009,17 +1254,162 @@ static const char *dwarf_x86_reg_name(unsigned n)
     return n < 17 ? names[n] : NULL;
 }
 
-static int dwarf_format_location(const RexDwarfType *t, const char **kind_out, Buf *b)
+static int dwarf_expr_text(const uint8_t *loc, size_t len, Buf *b)
 {
-    if (!t->has_loc || !t->loc_len)
-        return 0;
-    const uint8_t *p = t->loc;
-    const uint8_t *end = p + t->loc_len;
-    if (t->has_loc_addr) {
+    const uint8_t *p = loc;
+    const uint8_t *end = loc + len;
+    int count = 0;
+    static const char hx[] = "0123456789abcdef";
+    (void)hx;
+    while (p < end) {
+        if (count++) buf_ch(b, ' ');
+        uint8_t op = *p++;
+        if (op == 0x03) {
+            if (p + 8 > end) return 0;
+            uint64_t a = rex_rd64(p);
+            p += 8;
+            buf_lit(b, "addr ");
+            buf_hex(b, a);
+        } else if (op == 0x06) {
+            buf_lit(b, "deref");
+        } else if (op >= 0x08 && op <= 0x0f) {
+            unsigned width = 1u << ((op - 0x08) / 2);
+            int is_signed = ((op - 0x08) & 1) != 0;
+            if (p + width > end) return 0;
+            uint64_t v = 0;
+            for (unsigned i = 0; i < width; ++i) v |= (uint64_t)p[i] << (i * 8);
+            p += width;
+            buf_lit(b, "const ");
+            if (is_signed) {
+                int64_t sv = (int64_t)(v << (64 - width * 8)) >> (64 - width * 8);
+                buf_i64(b, sv);
+            } else {
+                buf_dec(b, v);
+            }
+        } else if (op == 0x10 || op == 0x11) {
+            uint64_t v = 0;
+            if (op == 0x10) {
+                if (!read_uleb(&p, end, &v)) return 0;
+                buf_lit(b, "const ");
+                buf_dec(b, v);
+            } else {
+                int64_t sv = 0;
+                if (!read_sleb(&p, end, &sv)) return 0;
+                buf_lit(b, "const ");
+                buf_i64(b, sv);
+            }
+        } else if (op == 0x23) {
+            uint64_t v = 0;
+            if (!read_uleb(&p, end, &v)) return 0;
+            buf_lit(b, "plus_uconst ");
+            buf_dec(b, v);
+        } else if (op == 0x15) {
+            if (p >= end) return 0;
+            p++;
+            buf_lit(b, "pick");
+        } else if (op >= 0x12 && op <= 0x2f) {
+            static const char *const names[] = {
+                "dup","drop","over","pick","swap","rot","xderef","abs","and",
+                "div","minus","mod","mul","neg","not","or","plus","plus_uconst",
+                "shl","shr","shra","xor","bra","eq","ge","gt","le","lt","ne","skip"
+            };
+            unsigned idx = (unsigned)(op - 0x12);
+            if (idx >= sizeof names / sizeof names[0]) return 0;
+            buf_lit(b, names[idx]);
+            if (op == 0x28 || op == 0x2f) {
+                int16_t d = 0;
+                if (p + 2 > end) return 0;
+                d = (int16_t)rex_rd16(p); p += 2;
+                buf_ch(b, ' '); buf_i64(b, d);
+            }
+        } else if (op >= 0x30 && op <= 0x4f) {
+            buf_lit(b, "lit ");
+            buf_dec(b, (uint64_t)(op - 0x30));
+        } else if (op >= 0x50 && op <= 0x6f) {
+            unsigned rn = (unsigned)(op - 0x50);
+            const char *nm = dwarf_x86_reg_name(rn);
+            buf_lit(b, "reg ");
+            if (nm) buf_lit(b, nm); else { buf_lit(b, "reg"); buf_dec(b, rn); }
+        } else if (op >= 0x70 && op <= 0x8f) {
+            unsigned rn = (unsigned)(op - 0x70);
+            int64_t off = 0;
+            if (!read_sleb(&p, end, &off)) return 0;
+            const char *nm = dwarf_x86_reg_name(rn);
+            buf_lit(b, "breg ");
+            if (nm) buf_lit(b, nm); else { buf_lit(b, "reg"); buf_dec(b, rn); }
+            if (off >= 0) { buf_ch(b, '+'); buf_dec(b, (uint64_t)off); }
+            else { buf_ch(b, '-'); buf_dec(b, (uint64_t)(-(off + 1)) + 1); }
+        } else if (op == 0x90) {
+            uint64_t rn = 0;
+            if (!read_uleb(&p, end, &rn)) return 0;
+            const char *nm = dwarf_x86_reg_name((unsigned)rn);
+            buf_lit(b, "reg ");
+            if (nm) buf_lit(b, nm); else { buf_lit(b, "reg"); buf_dec(b, rn); }
+        } else if (op == 0x91) {
+            int64_t off = 0;
+            if (!read_sleb(&p, end, &off)) return 0;
+            buf_lit(b, "fbreg ");
+            buf_i64(b, off);
+        } else if (op == 0x92) {
+            uint64_t rn = 0;
+            int64_t off = 0;
+            if (!read_uleb(&p, end, &rn) || !read_sleb(&p, end, &off)) return 0;
+            buf_lit(b, "breg ");
+            const char *nm = dwarf_x86_reg_name((unsigned)rn);
+            if (nm) buf_lit(b, nm); else { buf_lit(b, "reg"); buf_dec(b, rn); }
+            if (off >= 0) { buf_ch(b, '+'); buf_dec(b, (uint64_t)off); }
+            else { buf_ch(b, '-'); buf_dec(b, (uint64_t)(-(off + 1)) + 1); }
+        } else if (op == 0x93) {
+            uint64_t v = 0;
+            if (!read_uleb(&p, end, &v)) return 0;
+            buf_lit(b, "piece "); buf_dec(b, v);
+        } else if (op == 0x94 || op == 0x95) {
+            if (p >= end) return 0;
+            uint64_t v = *p++;
+            buf_lit(b, op == 0x94 ? "deref_size " : "xderef_size ");
+            buf_dec(b, v);
+        } else if (op == 0x96) {
+            buf_lit(b, "nop");
+        } else if (op == 0x9c) {
+            buf_lit(b, "cfa");
+        } else if (op == 0x9d) {
+            uint64_t a = 0, bs = 0;
+            if (!read_uleb(&p, end, &a) || !read_uleb(&p, end, &bs)) return 0;
+            buf_lit(b, "bit_piece "); buf_dec(b, a); buf_ch(b, ' '); buf_dec(b, bs);
+        } else if (op == 0x9e) {
+            uint64_t v = 0;
+            if (!read_uleb(&p, end, &v)) return 0;
+            buf_lit(b, "implicit_value "); buf_dec(b, v);
+        } else if (op == 0x9f) {
+            buf_lit(b, "stack_value");
+        } else if (op == 0xa1) {
+            uint64_t v = 0;
+            if (!read_uleb(&p, end, &v)) return 0;
+            buf_lit(b, "addrx "); buf_dec(b, v);
+        } else if (op == 0xa2) {
+            uint64_t v = 0;
+            if (!read_uleb(&p, end, &v)) return 0;
+            buf_lit(b, "constx "); buf_dec(b, v);
+        } else {
+            return 0;
+        }
+    }
+    return count > 0;
+}
+
+static int dwarf_format_expr_common(const uint8_t *loc, size_t loc_len,
+                                    int has_addr, uint64_t addr,
+                                    const char **kind_out, Buf *b)
+{
+    if (has_addr) {
         *kind_out = "address";
-        buf_hex(b, t->loc_addr);
+        buf_hex(b, addr);
         return 1;
     }
+    if (!loc || !loc_len)
+        return 0;
+    const uint8_t *p = loc;
+    const uint8_t *end = p + loc_len;
     if (p < end && *p >= 0x50 && *p <= 0x6f) {
         const char *rn = dwarf_x86_reg_name((unsigned)(*p - 0x50));
         if (rn) {
@@ -1056,14 +1446,118 @@ static int dwarf_format_location(const RexDwarfType *t, const char **kind_out, B
         buf_lit(b, "cfa");
         return 1;
     }
+    Buf text = {0};
+    if (dwarf_expr_text(loc, loc_len, &text) && text.len) {
+        *kind_out = "expr";
+        buf_put(b, text.data, text.len);
+        free(text.data);
+        return 1;
+    }
+    free(text.data);
     static const char hx[] = "0123456789abcdef";
     *kind_out = "expr";
-    size_t n = t->loc_len < 64 ? t->loc_len : 64;
+    size_t n = loc_len < 64 ? loc_len : 64;
     for (size_t i = 0; i < n; ++i) {
-        buf_ch(b, hx[t->loc[i] >> 4]);
-        buf_ch(b, hx[t->loc[i] & 15]);
+        buf_ch(b, hx[loc[i] >> 4]);
+        buf_ch(b, hx[loc[i] & 15]);
     }
     return 1;
+}
+
+static int dwarf_format_location(const RexDwarfType *t, const char **kind_out, Buf *b)
+{
+    if (!t->has_loc || !t->loc_len)
+        return 0;
+    return dwarf_format_expr_common(t->loc, t->loc_len, t->has_loc_addr,
+                                    t->loc_addr, kind_out, b);
+}
+
+static void emit_dwarf_locations(Buf *out, int *first,
+                                 const uint8_t *loc, size_t loc_len,
+                                 int has_loc, int has_addr, uint64_t addr,
+                                 const RexDwarfLoc *locs, size_t nlocs)
+{
+    if (has_loc && loc_len) {
+        const char *lk = NULL;
+        Buf lb = {0};
+        if (dwarf_format_expr_common(loc, loc_len, has_addr, addr, &lk, &lb) && lk) {
+            buf_key(out, "location_kind", first);
+            buf_json_cstr(out, lk, strlen(lk));
+            buf_key(out, "location", first);
+            buf_json_str(out, lb.data, lb.len);
+        }
+        free(lb.data);
+    }
+    if (nlocs) {
+        buf_key(out, "locations", first);
+        buf_ch(out, '[');
+        for (size_t i = 0; i < nlocs; ++i) {
+            const RexDwarfLoc *l = &locs[i];
+            if (i) buf_ch(out, ',');
+            buf_ch(out, '{');
+            int lf = 1;
+            buf_hex_field(out, "low", l->low, &lf);
+            buf_hex_field(out, "high", l->high, &lf);
+            const char *lk = NULL;
+            Buf lb = {0};
+            if (l->has_addr) {
+                dwarf_format_expr_common(NULL, 0, 1, l->addr, &lk, &lb);
+            } else if (l->has_expr) {
+                dwarf_format_expr_common(l->expr, l->expr_len, 0, 0, &lk, &lb);
+            }
+            if (lk) {
+                buf_key(out, "location_kind", &lf);
+                buf_json_cstr(out, lk, strlen(lk));
+                buf_key(out, "location", &lf);
+                buf_json_str(out, lb.data, lb.len);
+            }
+            free(lb.data);
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+    }
+}
+
+static void dwarf_member_meta(const RexDwarfMember *m, const uint8_t **name,
+                              size_t *name_len, uint64_t *type_off, int *has_type)
+{
+    *name = m->name;
+    *name_len = m->name_len;
+    *type_off = m->type_off;
+    *has_type = m->has_type;
+    if (m->has_origin && (!m->name || !m->has_type)) {
+        const RexDwarfType *ot = dwarf_type_by_off(m->origin_off);
+        const RexDwarfType *om = ot ? dwarf_metadata_type(ot) : NULL;
+        if (om) {
+            if (!*name && om->has_name) {
+                *name = om->name;
+                *name_len = om->name_len;
+            }
+            if (!*has_type && om->has_type) {
+                *type_off = om->type_off;
+                *has_type = 1;
+            }
+        }
+        if (!*name || !*has_type) {
+            for (size_t di = 0; di < G.ndtypes && (!*name || !*has_type); ++di) {
+                const RexDwarfType *t = &G.dtypes[di];
+                for (size_t mi = 0; mi < t->nmembers; ++mi) {
+                    const RexDwarfMember *om2 = &t->members[mi];
+                    if (om2->die_off != m->origin_off)
+                        continue;
+                    if (!*name && om2->name) {
+                        *name = om2->name;
+                        *name_len = om2->name_len;
+                    }
+                    if (!*has_type && om2->has_type) {
+                        *type_off = om2->type_off;
+                        *has_type = 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static int emit_dwarf_query(Buf *out, uint64_t cursor, uint64_t limit,
@@ -1145,17 +1639,8 @@ static int emit_dwarf_query(Buf *out, uint64_t cursor, uint64_t limit,
         }
         if (t->has_decl_file) buf_dec_field(out, "decl_file", t->decl_file, &tf);
         if (t->has_decl_line) buf_dec_field(out, "decl_line", t->decl_line, &tf);
-        if (t->has_loc) {
-            const char *lk = NULL;
-            Buf lb = {0};
-            if (dwarf_format_location(t, &lk, &lb) && lk) {
-                buf_key(out, "location_kind", &tf);
-                buf_json_cstr(out, lk, strlen(lk));
-                buf_key(out, "location", &tf);
-                buf_json_str(out, lb.data, lb.len);
-            }
-            free(lb.data);
-        }
+        emit_dwarf_locations(out, &tf, t->loc, t->loc_len, t->has_loc,
+                             t->has_loc_addr, t->loc_addr, t->locs, t->nlocs);
         if (t->nranges) {
             buf_key(out, "ranges", &tf);
             buf_ch(out, '[');
@@ -1196,22 +1681,29 @@ static int emit_dwarf_query(Buf *out, uint64_t cursor, uint64_t limit,
                 if (mi) buf_ch(out, ',');
                 buf_ch(out, '{');
                 int mf = 1;
-                if (m->name)
-                    buf_str_field(out, "name", m->name, m->name_len, &mf);
+                const uint8_t *mname = NULL;
+                size_t mnlen = 0;
+                uint64_t mtype_off = 0;
+                int mhas_type = 0;
+                dwarf_member_meta(m, &mname, &mnlen, &mtype_off, &mhas_type);
+                if (mname)
+                    buf_str_field(out, "name", mname, mnlen, &mf);
                 buf_dec_field(out, "kind", m->is_enumerator ? 1 : 0, &mf);
-                if (m->has_type) {
+                if (mhas_type) {
                     buf_reset(&tbuf);
-                    dwarf_type_label_into(m->type_off, &tbuf, 0);
+                    dwarf_type_label_into(mtype_off, &tbuf, 0);
                     if (tbuf.len)
                         buf_str_field(out, "type", tbuf.data, tbuf.len, &mf);
                     else
-                        buf_hex_field(out, "type_offset", m->type_off, &mf);
+                        buf_hex_field(out, "type_offset", mtype_off, &mf);
                 }
                 if (m->has_offset) buf_dec_field(out, "offset_bits", m->offset_bits, &mf);
                 if (m->has_const) {
                     buf_key(out, "value", &mf);
                     buf_i64(out, m->const_value);
                 }
+                emit_dwarf_locations(out, &mf, m->loc, m->loc_len, m->has_loc,
+                                     m->has_loc_addr, m->loc_addr, m->locs, m->nlocs);
                 buf_ch(out, '}');
             }
             buf_ch(out, ']');
@@ -1230,3 +1722,228 @@ static int emit_dwarf_query(Buf *out, uint64_t cursor, uint64_t limit,
     }
     buf_ch(out, '}');
     free(tbuf.data);
+    return AN_OK;
+}
+
+static const RexDwarfLoc *dwarf_find_loc_at(const RexDwarfLoc *locs, size_t nlocs, uint64_t va)
+{
+    const RexDwarfLoc *best = NULL;
+    uint64_t best_span = UINT64_MAX;
+    for (size_t i = 0; i < nlocs; ++i) {
+        const RexDwarfLoc *l = &locs[i];
+        if (l->high <= l->low)
+            continue;
+        if (va < l->low || va >= l->high)
+            continue;
+        uint64_t span = l->high - l->low;
+        if (!best || span < best_span) {
+            best = l;
+            best_span = span;
+        }
+    }
+    return best;
+}
+
+static int dwarf_emit_current_location(Buf *out, int *first, uint64_t va,
+                                       const uint8_t *loc, size_t loc_len,
+                                       int has_loc, int has_addr, uint64_t addr,
+                                       const RexDwarfLoc *locs, size_t nlocs)
+{
+    int active = 0;
+    const char *lk = NULL;
+    Buf lb = {0};
+    if (nlocs) {
+        const RexDwarfLoc *l = dwarf_find_loc_at(locs, nlocs, va);
+        if (l) {
+            if (l->has_addr)
+                dwarf_format_expr_common(NULL, 0, 1, l->addr, &lk, &lb);
+            else if (l->has_expr)
+                dwarf_format_expr_common(l->expr, l->expr_len, 0, 0, &lk, &lb);
+            active = 1;
+        }
+    } else if (has_loc && loc_len) {
+        if (dwarf_format_expr_common(loc, loc_len, has_addr, addr, &lk, &lb))
+            active = 1;
+    }
+    if (active && lk) {
+        buf_key(out, "location_kind", first);
+        buf_json_cstr(out, lk, strlen(lk));
+        buf_key(out, "location", first);
+        buf_json_str(out, lb.data, lb.len);
+    }
+    free(lb.data);
+    if (nlocs)
+        emit_dwarf_locations(out, first, NULL, 0, 0, 0, 0, locs, nlocs);
+    return active;
+}
+
+static void emit_dwarf_type_field(Buf *out, int *first, int has_type, uint64_t type_off)
+{
+    if (!has_type)
+        return;
+    Buf tb = {0};
+    dwarf_type_label_into(type_off, &tb, 0);
+    if (tb.len)
+        buf_str_field(out, "type", tb.data, tb.len, first);
+    else
+        buf_hex_field(out, "type_offset", type_off, first);
+    free(tb.data);
+}
+
+static uint64_t dwarf_inline_span_at(const RexDwarfType *t, uint64_t va)
+{
+    if (t->has_low_pc && t->high_pc > t->low_pc
+        && va >= t->low_pc && va < t->high_pc)
+        return t->high_pc - t->low_pc;
+    uint64_t best = UINT64_MAX;
+    for (size_t i = 0; i < t->nranges; ++i) {
+        if (va >= t->ranges[i].low && va < t->ranges[i].high) {
+            uint64_t span = t->ranges[i].high - t->ranges[i].low;
+            if (span < best) best = span;
+        }
+    }
+    return best;
+}
+
+static int emit_inline_query(Buf *out, uint64_t va)
+{
+    ensure_dwarf_loaded();
+    const RexDwarfType *sub = dwarf_subprogram_at(va);
+    const RexDwarfType *inlines[128];
+    size_t ninlines = 0;
+    for (size_t i = 0; i < G.ndtypes && ninlines < 128; ++i) {
+        const RexDwarfType *t = &G.dtypes[i];
+        if (t->tag != 0x1d)
+            continue;
+        if (dwarf_type_covers(t, va))
+            inlines[ninlines++] = t;
+    }
+    for (size_t i = 1; i < ninlines; ++i) {
+        const RexDwarfType *key = inlines[i];
+        uint64_t ks = dwarf_inline_span_at(key, va);
+        size_t j = i;
+        while (j > 0 && dwarf_inline_span_at(inlines[j - 1], va) > ks) {
+            inlines[j] = inlines[j - 1];
+            j--;
+        }
+        inlines[j] = key;
+    }
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "va", va, &first);
+    if (sub) {
+        const RexDwarfType *sm = dwarf_metadata_type(sub);
+        if (sm && sm->has_name) {
+            buf_key(out, "function", &first);
+            buf_json_str(out, sm->name, sm->name_len);
+        }
+    }
+    buf_bool_field(out, "found", ninlines > 0, &first);
+    buf_key(out, "frames", &first);
+    buf_ch(out, '[');
+    for (size_t fi = 0; fi < ninlines; ++fi) {
+        const RexDwarfType *t = inlines[fi];
+        const RexDwarfType *meta = dwarf_metadata_type(t);
+        if (fi) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int f = 1;
+        if (meta && meta->has_name) {
+            buf_key(out, "name", &f);
+            buf_json_str(out, meta->name, meta->name_len);
+        }
+        buf_hex_field(out, "offset", t->die_off, &f);
+        if (t->has_low_pc) {
+            buf_hex_field(out, "low_pc", t->low_pc, &f);
+            if (t->high_pc > t->low_pc)
+                buf_hex_field(out, "high_pc", t->high_pc, &f);
+        }
+        if (t->nranges) {
+            buf_key(out, "ranges", &f);
+            buf_ch(out, '[');
+            for (size_t ri = 0; ri < t->nranges; ++ri) {
+                if (ri) buf_ch(out, ',');
+                buf_ch(out, '{');
+                int rf = 1;
+                buf_hex_field(out, "low", t->ranges[ri].low, &rf);
+                buf_hex_field(out, "high", t->ranges[ri].high, &rf);
+                buf_ch(out, '}');
+            }
+            buf_ch(out, ']');
+        }
+        if (t->has_call_file) buf_dec_field(out, "call_file", t->call_file, &f);
+        if (t->has_call_line) buf_dec_field(out, "call_line", t->call_line, &f);
+        if (t->has_call_column) buf_dec_field(out, "call_column", t->call_column, &f);
+        if (t->has_parent) {
+            const RexDwarfType *pt = dwarf_type_by_off(t->parent_off);
+            const RexDwarfType *pm = pt ? dwarf_metadata_type(pt) : NULL;
+            if (pm && pm->has_name) {
+                buf_key(out, "parent", &f);
+                buf_json_str(out, pm->name, pm->name_len);
+            }
+        }
+        const RexDwarfMember *members = t->nmembers ? t->members :
+            (meta ? meta->members : NULL);
+        size_t nmembers = t->nmembers ? t->nmembers : (meta ? meta->nmembers : 0);
+        buf_key(out, "params", &f);
+        buf_ch(out, '[');
+        int pfirst = 1;
+        for (size_t mi = 0; mi < nmembers; ++mi) {
+            const RexDwarfMember *m = &members[mi];
+            if (m->is_enumerator)
+                continue;
+            const uint8_t *mname = NULL;
+            size_t mnlen = 0;
+            uint64_t mtype_off = 0;
+            int mhas_type = 0;
+            dwarf_member_meta(m, &mname, &mnlen, &mtype_off, &mhas_type);
+            if (!pfirst) buf_ch(out, ',');
+            pfirst = 0;
+            buf_ch(out, '{');
+            int mf = 1;
+            if (mname) {
+                buf_key(out, "name", &mf);
+                buf_json_str(out, mname, mnlen);
+            }
+            emit_dwarf_type_field(out, &mf, mhas_type, mtype_off);
+            int active = dwarf_emit_current_location(out, &mf, va,
+                m->loc, m->loc_len, m->has_loc, m->has_loc_addr, m->loc_addr,
+                m->locs, m->nlocs);
+            buf_bool_field(out, "in_scope", active, &mf);
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+        buf_key(out, "variables", &f);
+        buf_ch(out, '[');
+        int vfirst = 1;
+        for (size_t di = 0; di < G.ndtypes; ++di) {
+            const RexDwarfType *v = &G.dtypes[di];
+            if (v->tag != 0x34 || !v->has_parent || v->parent_off != t->die_off)
+                continue;
+            const RexDwarfType *vm = dwarf_metadata_type(v);
+            if (!vfirst) buf_ch(out, ',');
+            vfirst = 0;
+            buf_ch(out, '{');
+            int vf = 1;
+            if (vm && vm->has_name) {
+                buf_key(out, "name", &vf);
+                buf_json_str(out, vm->name, vm->name_len);
+            }
+            buf_hex_field(out, "offset", v->die_off, &vf);
+            if (v->has_decl_file) buf_dec_field(out, "decl_file", v->decl_file, &vf);
+            if (v->has_decl_line) buf_dec_field(out, "decl_line", v->decl_line, &vf);
+            if (vm && vm->has_type)
+                emit_dwarf_type_field(out, &vf, 1, vm->type_off);
+            int active = dwarf_emit_current_location(out, &vf, va,
+                v->loc, v->loc_len, v->has_loc, v->has_loc_addr, v->loc_addr,
+                v->locs, v->nlocs);
+            buf_bool_field(out, "in_scope", active, &vf);
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_ch(out, '}');
+    return AN_OK;
+}

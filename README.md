@@ -51,8 +51,8 @@ never executes the input.
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
 | Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus stripped-binary linear call/`endbr64` sweep, CFG, switch jump tables and call graph |
 | References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
-| Debug info and types | DWARF line/range lists, `.debug_info` units/types/subprograms/variables/fields, inline call sites, simple locations and external `.gnu_debuglink` files |
-| Symbols and C++ data | Itanium C++/legacy Rust demangling, RTTI/vtable recovery (symbols or relocations), and FLIRT-style normalized function signatures |
+| Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
+| Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
 | Pseudocode | Heuristic C-like decompilation with per-line VA provenance, DWARF names/types, stack-local recovery, switch statements and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
@@ -128,7 +128,7 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `list_functions`, `function_info`, `function_cfg`, `callgraph` | Discovered functions, per-function summaries, recovered CFGs and bounded direct call graph |
 | `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
 | `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
-| `line`, `dwarf`, `decompile` | DWARF line lookup, DWARF units/types/variables/ranges/inlines and heuristic C-like pseudocode |
+| `line`, `dwarf`, `decompile`, `inline` | DWARF line lookup, DWARF units/types/variables/ranges/locations, heuristic C-like pseudocode and reconstructed inlined call frames |
 | `analyze`, `vtables`, `demangle`, `signatures` | Bounded whole-binary coverage stats, C++ RTTI/vtables, symbol demangling and signature make/match |
 
 ## Commands
@@ -185,6 +185,7 @@ is reserved for MCP messages and diagnostics go to stderr.
 # Debug information, types and heuristic pseudocode
 ./build/rex line ./program --va 0x401000
 ./build/rex dwarf ./program --name Point --limit 16
+./build/rex inline ./program --va 0x401000
 ./build/rex decompile ./program --va 0x401000
 
 # Stripped coverage, RTTI/vtables, demangling and signatures
@@ -220,10 +221,17 @@ Page limits are bounded; endpoints return `stop_reason` and an optional
   absolute `pointer` rows). `data_refs_truncated` and `data_scan_limited`
   report result/page or pointer-scan-budget limits.
 - `dwarf` records carry a `kind` (`struct`, `union`, `class`, `enum`,
-  `typedef`, `base`, `pointer`, `array`, `subprogram`, `variable` and related
-  tags), DIE `offset`, compilation-unit index, optional `low_pc`/`high_pc`,
-  `decl_file`/`decl_line`, `location_kind`/`location`, and resolved `type` and
-  `members` where available.
+  `typedef`, `base`, `pointer`, `array`, `subprogram`, `variable`,
+  `inlined_subroutine` and related tags), DIE `offset`, compilation-unit index,
+  optional `low_pc`/`high_pc`/`ranges`, `decl_file`/`decl_line`,
+  `location_kind`/`location` or `locations` lists, call-site metadata for
+  inlined DIEs, and resolved `type` and `members` where available.
+- `inline` returns `{va, function, found, frames}` where each frame includes
+  inline DIE bounds/call site, parent, concrete parameters and variables with
+  `in_scope` and the active `location_kind`/`location` (plus full `locations`).
+- `signatures` (`sig`) uses the `flirt-bytes` database format: exact
+  96-byte-prefix masked patterns with wildcards for relocation/control-flow
+  displacements, function length gating and `??` wildcard display.
 - A bounded result is not a claim that the entire binary was analyzed.
   `stop_reason` distinguishes `end`, `page_limit`, `scan_limit`, mapping
   limits, and undecodable input.
@@ -351,16 +359,18 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 30 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 32 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
 pseudocode, DWARF line/type/variable/inline metadata, external `.gnu_debuglink`
 lookup, type-aware decompilation and stack locals, static pointer data
-references, UTF-16LE strings, demangling, RTTI/vtables (including stripped
-relocation recovery), signature make/match, stripped coverage analysis, and
-CLI/MCP agreement on both supported protocol revisions. The writerless-pipe
-test requires `mkfifo`.
+references, UTF-16LE strings, C++/legacy Rust/Rust v0/Go demangling,
+RTTI/vtables (including stripped relocation recovery), exact masked signature
+make/match, DWARF location lists and `inline` frame/variable reconstruction,
+Go build metadata summaries, stripped coverage analysis, and CLI/MCP agreement
+on both supported protocol revisions. The writerless-pipe test requires
+`mkfifo`.
 
 The GitHub Actions workflow in `.github/workflows/ci.yml` installs the pinned
 Blood toolchain on Ubuntu, runs `blood check` and `blood lint`, builds the
@@ -420,11 +430,16 @@ declarations for common `rbp`/`rsp` accesses, and keeps unsupported
 instructions visible as `asm(...)`. It is not a compiler-valid decompiler and
 does not recover full source types, structured loops or all variable scopes.
 DWARF coverage includes line tables, compilation units, types, members,
-subprogram bounds/ranges, parameters, variables, inline call sites, simple
-locations and external `.gnu_debuglink` debug files; location-list form
-decoding is still partial. Signature matching is normalized-instruction based
-rather than exact FLIRT pattern matching. Demangling covers common Itanium C++
-and legacy Rust names; Rust v0 and Go-specific metadata are partial.
+subprogram bounds/ranges, parameters, variables, DWARF4 `.debug_loc` and
+DWARF5 `.debug_loclists` location lists, inline call sites with an `inline`
+query that resolves in-scope inlined parameters/variables, and external
+`.gnu_debuglink` debug files; uncommon location-expression opcodes still fall
+back to hex text. Signature matching uses exact masked FLIRT-style byte
+patterns (96-byte prefix plus total function length, wildcarding relative
+displacements and addresses). Demangling covers common Itanium C++, legacy
+Rust, a Rust v0 subset, and Go symbol escapes/middle-dot/ABI suffixes; summary
+exposes Go build ID/version/buildinfo/pclntab/type/func metadata, while full
+Go type/pclntab tables are not parsed.
 
 Not yet implemented: runtime debugging, core-dump inspection, binary
 comparison, copy-only patching, emulation, full DWARF location lists,

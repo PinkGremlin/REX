@@ -545,114 +545,151 @@ static int rtti_read_string_va(uint64_t va, const uint8_t **str, size_t *len)
     return 1;
 }
 
-static void sig_hash_bytes(uint64_t *h, const void *data, size_t n)
+#define FLIRT_SIG_MAX 96
+typedef struct {
+    uint8_t bytes[FLIRT_SIG_MAX];
+    uint8_t mask[FLIRT_SIG_MAX];
+    uint32_t len;
+    uint32_t total_len;
+    uint64_t hash;
+    char name[256];
+} FlirtSig;
+
+static uint64_t flirt_hash(const uint8_t *bytes, const uint8_t *mask,
+                           uint32_t len, uint32_t total_len)
 {
-    const uint8_t *p = data;
-    uint64_t x = *h;
-    for (size_t i = 0; i < n; ++i) {
-        x ^= p[i];
-        x *= 1099511628211ull;
+    uint64_t h = 1469598103934665603ull;
+    h ^= len; h *= 1099511628211ull;
+    h ^= total_len; h *= 1099511628211ull;
+    for (uint32_t i = 0; i < len; ++i) {
+        uint8_t b = mask[i] ? bytes[i] : 0;
+        h ^= b; h *= 1099511628211ull;
+        h ^= mask[i] ? 1u : 0u; h *= 1099511628211ull;
     }
-    *h = x;
+    return h;
 }
 
-static void sig_hash_u64(uint64_t *h, uint64_t v)
+static int flirt_mask_range(uint8_t *mask, uint32_t len, uint64_t off, unsigned size)
 {
-    uint8_t b[8];
-    for (int i = 0; i < 8; ++i)
-        b[i] = (uint8_t)(v >> (i * 8));
-    sig_hash_bytes(h, b, 8);
+    if (off >= len || size == 0)
+        return 0;
+    uint64_t end = off + size;
+    if (end > len) end = len;
+    for (uint64_t i = off; i < end; ++i)
+        mask[i] = 0;
+    return 1;
 }
 
-static int sig_compute_function(const RexFunc *f, uint64_t *hash, uint32_t *insns_out,
-                                uint32_t *bytes_out)
+static int flirt_build(const RexFunc *f, FlirtSig *sig)
 {
     if (!f || f->addr == 0 || !is_exec_va(f->addr) || !cfg_ensure_handle())
         return 0;
     uint64_t foff = 0, avail = 0;
     if (!va_to_file(f->addr, &foff, &avail) || avail < 1)
         return 0;
-    size_t max_bytes = avail;
-    if (f->end > f->addr && f->end - f->addr < 512)
-        max_bytes = (size_t)(f->end - f->addr);
-    if (max_bytes > 256)
-        max_bytes = 256;
+    uint64_t fn_len = 0;
+    if (f->end > f->addr)
+        fn_len = f->end - f->addr;
+    uint64_t plen = fn_len ? fn_len : avail;
+    if (plen > FLIRT_SIG_MAX)
+        plen = FLIRT_SIG_MAX;
+    if (plen < 4 || plen > avail)
+        return 0;
+    memset(sig, 0, sizeof *sig);
+    sig->len = (uint32_t)plen;
+    sig->total_len = fn_len > 0xffffffffull ? 0xffffffffu : (uint32_t)fn_len;
+    memcpy(sig->bytes, G.map + foff, (size_t)plen);
+    memset(sig->mask, 1, (size_t)plen);
     const uint8_t *ptr = G.map + foff;
-    size_t left = max_bytes;
+    size_t left = (size_t)plen;
     uint64_t addr = f->addr;
-    uint64_t h = 1469598103934665603ull;
-    uint32_t ni = 0, nb = 0;
-    while (left > 0 && ni < 64) {
+    while (left > 0) {
+        uint64_t insn_va = addr;
         size_t before = left;
         if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
-            if (cs_errno(G.cfg_handle) != CS_ERR_OK) {
+            if (cs_errno(G.cfg_handle) != CS_ERR_OK)
                 cfg_reset_handle();
-                break;
-            }
             break;
         }
         const cs_insn *ci = G.cfg_insn;
-        uint32_t used = (uint32_t)(before - left);
-        nb += used;
-        ni++;
-        const char *mn = ci->mnemonic;
-        sig_hash_bytes(&h, mn, strlen(mn));
-        uint8_t zero = 0;
-        sig_hash_bytes(&h, &zero, 1);
+        uint64_t off = insn_va - f->addr;
+        size_t used = before - left;
         if (!ci->detail)
             continue;
         const cs_x86 *x = &ci->detail->x86;
-        uint8_t opn = x->op_count;
-        sig_hash_bytes(&h, &opn, 1);
+        const cs_x86_encoding *enc = &x->encoding;
         int is_branch = ci->id == X86_INS_CALL || ci->id == X86_INS_JMP
             || (ci->id >= X86_INS_JA && ci->id <= X86_INS_JLE);
+        if (is_branch && enc->imm_size)
+            flirt_mask_range(sig->mask, sig->len, off + enc->imm_offset, enc->imm_size);
+        int rip_mem = 0, abs_mem = 0, big_imm = 0;
         for (uint8_t oi = 0; oi < x->op_count; ++oi) {
             const cs_x86_op *op = &x->operands[oi];
-            uint8_t kind = (uint8_t)op->type;
-            sig_hash_bytes(&h, &kind, 1);
-            if (op->type == X86_OP_REG) {
-                int ci_idx = reg_canon_idx(op->reg);
-                uint8_t r = ci_idx < 0 ? 0xff : (uint8_t)ci_idx;
-                uint8_t sz = op->size > 255 ? 0 : (uint8_t)op->size;
-                sig_hash_bytes(&h, &r, 1);
-                sig_hash_bytes(&h, &sz, 1);
-            } else if (op->type == X86_OP_MEM) {
-                int bi = op->mem.base == X86_REG_RIP ? 100 :
-                         op->mem.base == X86_REG_INVALID ? 101 : reg_canon_idx(op->mem.base);
-                int xi = op->mem.index == X86_REG_INVALID ? 101 : reg_canon_idx(op->mem.index);
-                uint8_t bs = bi < 0 ? 0xff : (uint8_t)bi;
-                uint8_t xs = xi < 0 ? 0xff : (uint8_t)xi;
-                uint8_t scale = op->mem.scale > 255 ? 0 : (uint8_t)op->mem.scale;
-                uint8_t dispkind = op->mem.disp == 0 ? 0 :
-                                   (op->mem.disp > 0 && op->mem.disp < 0x1000 ? 1 : 2);
-                sig_hash_bytes(&h, &bs, 1);
-                sig_hash_bytes(&h, &xs, 1);
-                sig_hash_bytes(&h, &scale, 1);
-                sig_hash_bytes(&h, &dispkind, 1);
-                uint8_t sz = op->size > 255 ? 0 : (uint8_t)op->size;
-                sig_hash_bytes(&h, &sz, 1);
-            } else if (op->type == X86_OP_IMM) {
-                uint8_t sz = op->size > 255 ? 0 : (uint8_t)op->size;
-                sig_hash_bytes(&h, &sz, 1);
-                if (is_branch) {
-                    uint64_t v = 0xfffffffffffffffeull;
-                    sig_hash_u64(&h, v);
-                } else if (op->imm >= -128 && op->imm <= 255) {
-                    sig_hash_u64(&h, (uint64_t)op->imm);
-                } else {
-                    sig_hash_u64(&h, 0xffffffffffffffffull);
-                }
+            if (op->type == X86_OP_MEM) {
+                if (op->mem.base == X86_REG_RIP)
+                    rip_mem = 1;
+                else if (op->mem.base == X86_REG_INVALID
+                         && op->mem.index == X86_REG_INVALID)
+                    abs_mem = 1;
+            } else if (op->type == X86_OP_IMM && !is_branch) {
+                if (op->imm > 0xffffff || op->imm < -0x1000000)
+                    big_imm = 1;
             }
         }
+        if ((rip_mem || abs_mem) && enc->disp_size)
+            flirt_mask_range(sig->mask, sig->len, off + enc->disp_offset, enc->disp_size);
+        if (big_imm && enc->imm_size)
+            flirt_mask_range(sig->mask, sig->len, off + enc->imm_offset, enc->imm_size);
+        (void)used;
     }
-    if (ni == 0)
-        return 0;
-    sig_hash_u64(&h, ni);
-    sig_hash_u64(&h, nb);
-    *hash = h;
-    *insns_out = ni;
-    *bytes_out = nb;
+    sig->hash = flirt_hash(sig->bytes, sig->mask, sig->len, sig->total_len);
     return 1;
+}
+
+static int flirt_match_sig(const FlirtSig *sig, const uint8_t *bytes,
+                           uint32_t total_len, uint64_t avail)
+{
+    if (avail < sig->len)
+        return 0;
+    if (sig->total_len && total_len && sig->total_len != total_len)
+        return 0;
+    for (uint32_t i = 0; i < sig->len; ++i) {
+        if (sig->mask[i] && sig->bytes[i] != bytes[i])
+            return 0;
+    }
+    return 1;
+}
+
+static void flirt_put_hex_bytes(Buf *b, const uint8_t *p, uint32_t n, const uint8_t *mask)
+{
+    static const char hx[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < n; ++i) {
+        if (mask && !mask[i]) {
+            buf_ch(b, '?');
+            buf_ch(b, '?');
+        } else {
+            buf_ch(b, hx[p[i] >> 4]);
+            buf_ch(b, hx[p[i] & 15]);
+        }
+    }
+}
+
+static int flirt_hex_val(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static FlirtSig *flirt_db_sorted;
+
+static int flirt_db_cmp(const void *a, const void *b)
+{
+    const FlirtSig *sa = a, *sb = b;
+    if (sa->hash < sb->hash) return -1;
+    if (sa->hash > sb->hash) return 1;
+    return 0;
 }
 
 static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t *db, size_t db_len)
@@ -661,7 +698,6 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
         limit = 4096;
     ensure_funcs_loaded();
     if (mode == 0) {
-        /* Generate a signature database. */
         Buf filebuf = {0}, json = {0};
         size_t written = 0;
         uint64_t rows = 0;
@@ -670,9 +706,8 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
             const RexFunc *f = &G.funcs[i];
             if (!f->name || f->name_len == 0)
                 continue;
-            uint64_t h = 0;
-            uint32_t ni = 0, nb = 0;
-            if (!sig_compute_function(f, &h, &ni, &nb))
+            FlirtSig sig;
+            if (!flirt_build(f, &sig))
                 continue;
             int skip_name = 0;
             for (size_t k = 0; k < f->name_len; ++k) {
@@ -685,10 +720,18 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
                 continue;
             if (rows >= limit) { truncated = 1; break; }
             if (db_len) {
-                char line[400];
-                int n = snprintf(line, sizeof line, "%016llx %u ",
-                                 (unsigned long long)h, ni);
-                if (n > 0 && (size_t)n < sizeof line - f->name_len - 2) {
+                char line[1024];
+                int n = snprintf(line, sizeof line, "%u %u ", sig.total_len, sig.len);
+                if (n > 0 && (size_t)n + (size_t)sig.len * 3 + f->name_len + 2 < sizeof line) {
+                    for (uint32_t k = 0; k < sig.len; ++k)
+                        line[n++] = sig.mask[k] ? '1' : '0';
+                    line[n++] = ' ';
+                    static const char hx[] = "0123456789abcdef";
+                    for (uint32_t k = 0; k < sig.len; ++k) {
+                        line[n++] = hx[sig.bytes[k] >> 4];
+                        line[n++] = hx[sig.bytes[k] & 15];
+                    }
+                    line[n++] = ' ';
                     memcpy(line + n, f->name, f->name_len);
                     n += (int)f->name_len;
                     line[n++] = '\n';
@@ -697,10 +740,12 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
                 }
             } else {
                 if (rows) buf_ch(&json, ',');
-                buf_lit(&json, "{\"signature\":\"");
-                buf_hex(&json, h);
-                buf_lit(&json, "\",\"instructions\":");
-                buf_dec(&json, ni);
+                buf_lit(&json, "{\"format\":\"flirt-bytes\",\"signature\":\"");
+                flirt_put_hex_bytes(&json, sig.bytes, sig.len, sig.mask);
+                buf_lit(&json, "\",\"length\":");
+                buf_dec(&json, sig.len);
+                buf_lit(&json, ",\"total_length\":");
+                buf_dec(&json, sig.total_len);
                 buf_lit(&json, ",\"name\":");
                 buf_json_str(&json, f->name, f->name_len);
                 buf_ch(&json, '}');
@@ -714,7 +759,7 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
                 free(json.data);
                 return AN_ERR_IO;
             }
-            const char *hdr = "# REXSIG1\n";
+            const char *hdr = "# REXSIG2 flirt-bytes\n";
             ssize_t wr = write(fd, hdr, strlen(hdr));
             size_t off = 0;
             while (wr >= 0 && off < filebuf.len) {
@@ -723,13 +768,13 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
                 off += (size_t)n;
             }
             close(fd);
-            buf_lit(out, "{\"schema_version\":1,\"mode\":\"make\",\"signatures\":");
+            buf_lit(out, "{\"schema_version\":1,\"mode\":\"make\",\"format\":\"flirt-bytes\",\"signatures\":");
             buf_dec(out, written);
             buf_lit(out, ",\"truncated\":");
             buf_lit(out, truncated ? "true" : "false");
             buf_ch(out, '}');
         } else {
-            buf_lit(out, "{\"schema_version\":1,\"mode\":\"make\",\"items\":[");
+            buf_lit(out, "{\"schema_version\":1,\"mode\":\"make\",\"format\":\"flirt-bytes\",\"items\":[");
             buf_put(out, json.data, json.len);
             buf_lit(out, "],\"truncated\":");
             buf_lit(out, truncated ? "true" : "false");
@@ -762,8 +807,7 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
     close(fd);
     if (got != fsz) { free(buf); return AN_ERR_IO; }
     buf[fsz] = 0;
-    typedef struct { uint64_t hash; uint32_t insns; char name[256]; } SigEnt;
-    SigEnt *ents = NULL;
+    FlirtSig *ents = NULL;
     size_t nents = 0, capents = 0;
     size_t pos = 0;
     while (pos < fsz) {
@@ -773,59 +817,81 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
         if (eol < fsz) eol++;
         if (pos >= line_end || buf[pos] == '#') { pos = eol; continue; }
         size_t p = pos;
-        uint64_t h = 0;
-        int hd = 0;
-        while (p < line_end) {
-            int ch = buf[p];
-            int v;
-            if (ch >= '0' && ch <= '9') v = ch - '0';
-            else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
-            else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
-            else break;
-            h = (h << 4) | (uint64_t)v;
-            hd++;
-            p++;
-        }
-        if (hd == 0) { pos = eol; continue; }
-        while (p < line_end && buf[p] == ' ') p++;
-        uint32_t ni = 0;
+        uint64_t total_len = 0;
         while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
-            ni = ni * 10 + (uint32_t)(buf[p] - '0');
-            p++;
+            total_len = total_len * 10 + (uint64_t)(buf[p] - '0'); p++;
         }
-        while (p < line_end && buf[p] == ' ') p++;
+        if (p == pos || p >= line_end || buf[p] != ' ') { pos = eol; continue; }
+        p++;
+        uint64_t plen = 0;
+        size_t plen_start = p;
+        while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
+            plen = plen * 10 + (uint64_t)(buf[p] - '0'); p++;
+        }
+        if (p == plen_start || p >= line_end || buf[p] != ' ' || plen == 0
+            || plen > FLIRT_SIG_MAX) { pos = eol; continue; }
+        p++;
+        if (p + plen >= line_end || buf[p + plen] != ' ') { pos = eol; continue; }
+        const uint8_t *mask_s = buf + p;
+        p += plen + 1;
+        if (p + plen * 2 >= line_end || buf[p + plen * 2] != ' ') { pos = eol; continue; }
+        const uint8_t *pat_s = buf + p;
+        p += plen * 2 + 1;
         size_t nl = line_end - p;
-        if (nl > 0 && nl < 256) {
-            if (nents == capents) {
-                size_t nc = capents ? capents * 2 : 256;
-                SigEnt *ne = realloc(ents, nc * sizeof *ne);
-                if (!ne) break;
-                ents = ne;
-                capents = nc;
-            }
-            SigEnt *e = &ents[nents++];
-            e->hash = h;
-            e->insns = ni;
-            memcpy(e->name, buf + p, nl);
-            e->name[nl] = 0;
+        if (nl == 0 || nl >= 256) { pos = eol; continue; }
+        if (nents == capents) {
+            size_t nc = capents ? capents * 2 : 256;
+            FlirtSig *ne = realloc(ents, nc * sizeof *ne);
+            if (!ne) break;
+            ents = ne;
+            capents = nc;
         }
+        FlirtSig *e = &ents[nents++];
+        memset(e, 0, sizeof *e);
+        e->total_len = (uint32_t)total_len;
+        e->len = (uint32_t)plen;
+        int bad = 0;
+        for (uint32_t k = 0; k < plen; ++k) {
+            if (mask_s[k] != '0' && mask_s[k] != '1') { bad = 1; break; }
+            e->mask[k] = mask_s[k] == '1';
+            int hi = flirt_hex_val(pat_s[k * 2]);
+            int lo = flirt_hex_val(pat_s[k * 2 + 1]);
+            if (hi < 0 || lo < 0) { bad = 1; break; }
+            e->bytes[k] = (uint8_t)((hi << 4) | lo);
+        }
+        if (bad) { nents--; pos = eol; continue; }
+        memcpy(e->name, buf + p, nl);
+        e->name[nl] = 0;
+        e->hash = flirt_hash(e->bytes, e->mask, e->len, e->total_len);
         pos = eol;
     }
     free(buf);
-    buf_lit(out, "{\"schema_version\":1,\"mode\":\"match\",\"items\":[");
+    if (nents > 1)
+        qsort(ents, nents, sizeof *ents, flirt_db_cmp);
+    buf_lit(out, "{\"schema_version\":1,\"mode\":\"match\",\"format\":\"flirt-bytes\",\"items\":[");
     uint64_t rows = 0;
     int truncated = 0;
     for (size_t i = 0; i < G.nfuncs; ++i) {
         const RexFunc *f = &G.funcs[i];
-        uint64_t h = 0;
-        uint32_t ni = 0, nb = 0;
-        if (!sig_compute_function(f, &h, &ni, &nb))
+        FlirtSig tsig;
+        if (!flirt_build(f, &tsig))
             continue;
-        const char *match = NULL;
-        for (size_t k = 0; k < nents; ++k) {
-            if (ents[k].hash == h && ents[k].insns == ni) {
-                match = ents[k].name;
-                break;
+        uint64_t foff = 0, avail = 0;
+        va_to_file(f->addr, &foff, &avail);
+        const uint8_t *raw = G.map + foff;
+        const FlirtSig *match = NULL;
+        if (nents) {
+            size_t lo = 0, hi = nents;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (ents[mid].hash < tsig.hash) lo = mid + 1; else hi = mid;
+            }
+            for (size_t k = lo; k < nents && ents[k].hash <= tsig.hash; ++k) {
+                if (ents[k].hash == tsig.hash
+                    && flirt_match_sig(&ents[k], raw, tsig.total_len, avail)) {
+                    match = &ents[k];
+                    break;
+                }
             }
         }
         if (!match)
@@ -838,10 +904,10 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
         buf_key(out, "name", &jf);
         emit_func_name(out, f);
         buf_key(out, "matched_name", &jf);
-        buf_json_cstr(out, match, strlen(match));
+        buf_json_cstr(out, match->name, strlen(match->name));
         buf_lit(out, ",\"signature\":\"");
-        buf_hex(out, h);
-        buf_ch(out, '\"');
+        flirt_put_hex_bytes(out, match->bytes, match->len, match->mask);
+        buf_ch(out, '"');
         buf_ch(out, '}');
         rows++;
     }
@@ -851,6 +917,7 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
     buf_dec(out, nents);
     buf_ch(out, '}');
     free(ents);
+    (void)flirt_db_sorted;
     return AN_OK;
 }
 

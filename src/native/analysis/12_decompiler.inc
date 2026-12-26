@@ -1,6 +1,3 @@
-    return AN_OK;
-}
-
 typedef struct {
     int valid;
     int kind; /* 0 = compare lhs vs rhs, 1 = result expression, 2 = bitwise test */

@@ -897,6 +897,88 @@ static void emit_summary(Buf *out)
 }
 
 /* The summary writer is kept explicit and simple to avoid helper nesting bugs. */
+static int go_read_uvarint(const uint8_t *p, size_t len, size_t *pos, uint64_t *out)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    while (*pos < len && shift < 64) {
+        uint8_t b = p[(*pos)++];
+        v |= (uint64_t)(b & 0x7f) << shift;
+        if (!(b & 0x80)) { *out = v; return 1; }
+        shift += 7;
+    }
+    return 0;
+}
+
+static void emit_go_metadata(Buf *out, int *first)
+{
+    const RexSec *bid = find_section_name(".note.go.buildid");
+    const RexSec *bi = find_section_name(".go.buildinfo");
+    const RexSec *pcln = find_section_name(".gopclntab");
+    const RexSec *gotype = find_section_name(".go.type");
+    const RexSec *gofunc = find_section_name(".go.func");
+    if (!bid && !bi && !pcln && !gotype && !gofunc)
+        return;
+    buf_key(out, "go", first);
+    buf_ch(out, '{');
+    int gf = 1;
+    buf_bool_field(out, "present", 1, &gf);
+    if (bid && bid->off <= G.size && bid->size <= G.size - bid->off) {
+        const uint8_t *p = G.map + bid->off;
+        uint64_t at = 0;
+        while (at + 12 <= bid->size) {
+            uint32_t namesz = rex_rd32(p + at);
+            uint32_t descsz = rex_rd32(p + at + 4);
+            uint32_t type = rex_rd32(p + at + 8);
+            uint64_t n_off = at + 12;
+            uint64_t d_off = at + ((12 + (uint64_t)namesz + 3) & ~3ull);
+            if (namesz > bid->size || descsz > bid->size || n_off > bid->size
+                || d_off > bid->size || descsz > bid->size - d_off)
+                break;
+            const uint8_t *owner = p + n_off;
+            if (type == 4 && namesz >= 2 && memcmp(owner, "Go", 2) == 0) {
+                size_t n = descsz;
+                while (n > 0 && p[d_off + n - 1] == 0) n--;
+                buf_str_field(out, "build_id", p + d_off, n, &gf);
+                break;
+            }
+            at = d_off + (((uint64_t)descsz + 3) & ~3ull);
+        }
+    }
+    if (pcln) buf_hex_field(out, "pclntab_size", pcln->size, &gf);
+    if (gotype) buf_hex_field(out, "type_size", gotype->size, &gf);
+    if (gofunc) buf_hex_field(out, "func_size", gofunc->size, &gf);
+    if (bi && bi->size >= 32 && bi->off <= G.size && bi->size <= G.size - bi->off) {
+        const uint8_t *p = G.map + bi->off;
+        static const uint8_t magic[14] = { 0xff, ' ', 'G', 'o', ' ', 'b', 'u', 'i', 'l', 'd', 'i', 'n', 'f', ':' };
+        if (memcmp(p, magic, 14) == 0) {
+            uint8_t flags = p[15];
+            if (flags & 2) {
+                size_t pos = 32;
+                uint64_t vlen = 0, mlen = 0;
+                if (go_read_uvarint(p, (size_t)bi->size, &pos, &vlen)
+                    && vlen <= bi->size - pos) {
+                    buf_str_field(out, "version", p + pos, (size_t)vlen, &gf);
+                    pos += (size_t)vlen;
+                    if (pos < bi->size && go_read_uvarint(p, (size_t)bi->size, &pos, &mlen)
+                        && mlen <= bi->size - pos) {
+                        const uint8_t *mod = p + pos;
+                        size_t mn = (size_t)mlen;
+                        if (mn >= 33 && mod[mn - 17] == '\n') {
+                            mod += 16;
+                            mn -= 32;
+                        }
+                        buf_str_field(out, "module_info", mod, mn, &gf);
+                    }
+                }
+            } else {
+                buf_bool_field(out, "buildinfo_legacy", 1, &gf);
+            }
+        }
+    }
+    buf_ch(out, '}');
+}
+
 static void emit_summary_v2(Buf *out)
 {
     buf_reset(out);
@@ -1088,6 +1170,7 @@ static void emit_summary_v2(Buf *out)
         count_relocations(&total);
         total;
     }), &f);
+    emit_go_metadata(out, &f);
     buf_ch(out, '}');
 }
 

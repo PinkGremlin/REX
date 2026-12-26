@@ -235,6 +235,13 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
+    if (op_len == 6 && memcmp(op, "inline", 6) == 0) {
+        rc = emit_inline_query(&g_out, a);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
     if (op_len == 5 && memcmp(op, "dwarf", 5) == 0) {
         rc = emit_dwarf_query(&g_out, a, b ? b : 64, name, name_len);
         if (rc != AN_OK)

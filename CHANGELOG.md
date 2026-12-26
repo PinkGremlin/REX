@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- DWARF4 `.debug_loc` and DWARF5 `.debug_loclists` location-list decoding with
+  `locations` arrays in `dwarf` output, plus `inline` queries reconstructing
+  inlined call frames, concrete parameters and in-scope variable locations.
+- Exact masked FLIRT-style byte-pattern signatures (`REXSIG2`/`flirt-bytes`)
+  with wildcarded relative displacements/addresses and function-length gating;
+  signatures now reject byte-level mismatches instead of matching token hashes.
+- Rust v0 demangling coverage for common path/type/impl/generic forms, Rust
+  legacy/Itanium handling, and Go symbol normalization (middle-dot, `%xx`
+  escapes and ABI suffixes); `summary` now reports Go build ID, version,
+  buildinfo/module info and Go section sizes.
 - External `.gnu_debuglink` debug-info loading with CRC32 verification,
   DWARF range-list decoding, inline call-site DIEs, and stack-local/return-cast
   recovery in heuristic pseudocode.
