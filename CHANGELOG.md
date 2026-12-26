@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Structured decompiler control-flow recovery: dominators/postdominators and
+  natural-loop detection now emit `if`/`else`, `while`/`break`/`continue`,
+  coupled `switch`/`case` bodies, compact single-line conditional branches and
+  simplified negated conditions instead of a label/goto per block. Remaining
+  shared/irreducible gotos are annotated with target hints such as
+  `/* target: call sub_48ff80() */` so dispatcher handlers remain traceable.
 - Decompile line slicing and pagination (`line_start`, `line_limit`, `next_line`,
   `lines_emitted`, `total_lines`) plus bulk `decompile-all`/MCP `decompile_all`
   function pages, CFG block pagination (`cursor`/`limit`, `blocks_total`,
@@ -19,6 +25,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   constants, infers `void*` parameter hints from dereferences, handles common
   `vmov*` AVX moves, `vzeroupper` and `shrx`, and keeps explicit `asm()`
   fallbacks for unsupported instructions.
+- Structured decompilation emits an in-memory line buffer, so line paging and
+  `decompile_all` serialize pages from the same structured body; on the large
+  stripped dispatcher function labels dropped from ~916 to ~153 and explicit
+  gotos from ~744 to ~268 while preserving structured `if`/`while`/`switch`
+  control flow and target hints for every remaining goto.
 - Recursive stripped-binary function discovery from entry/init/PLT/symbol seeds:
   follows direct calls and executable immediate/RIP-relative targets, adds
   discovered functions (including entry-passed `main`) to the shared function
@@ -122,17 +133,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Added `bench/features.py` for repeatable first-answer and whole-binary
   analysis benchmarks, including paged CFG/decompile, resumed decompile,
   `decompile_all` and `callers`. Current pinned checks on `5a65313` show
-  sub-millisecond first pages (`funcs` 0.57 ms on `perf`, 0.92 ms on
-  `libLLVM.so`; `func`/`cfg`/`callgraph` ~0.45-0.48 ms; `dwarf`/`line`/`inline`
-  ~0.27 ms; `decompile` 0.41 ms, page 0.40 ms, resume 0.39 ms; `decompile-all`
-  0.59 ms; paged `cfg` 0.39 ms; fixture `callers` 0.43 ms) and no regression on
-  `bench/run.py` traversals (`inspect` 0.22-0.28 ms, 128-insn disasm 0.43 ms,
-  full `libLLVM.so` sections/symbols/imports/strings 0.51/72/1.25/327 ms).
-  Whole-binary `analyze`/`funcs --discover` are bounded at ~345-348 ms on
-  `build/rex`; `refs` remains a whole-executable sweep (~7 ms on `ls`, ~189 ms
-  on `perf`) and `callers` ~104 ms on `build/rex` after analysis. Per-page
-  `function_cfg`/`decompile` on a large stripped function are ~4.8/5.5 ms in an
-  analyzed MCP session; cold non-FDE resolution pays one-time discovery.
+  sub-millisecond first pages (`funcs` 0.49-0.57 ms on `perf`, 0.83-0.92 ms on
+  `libLLVM.so`; `func`/`cfg`/`callgraph` ~0.43-0.48 ms; `dwarf`/`line`/`inline`
+  ~0.25-0.29 ms; `decompile` 0.43 ms, page 0.45 ms, resume 0.44 ms;
+  `decompile-all` 0.60 ms; paged `cfg` 0.38-0.39 ms; fixture `callers`
+  0.40-0.43 ms) and no regression on `bench/run.py` traversals (`inspect`
+  0.22-0.28 ms, 128-insn disasm 0.43 ms, full `libLLVM.so`
+  sections/symbols/imports/strings 0.51/72/1.25/327 ms). Whole-binary
+  `analyze`/`funcs --discover` are bounded at ~345-358 ms on `build/rex`;
+  `refs` remains a whole-executable sweep (~7 ms on `ls`, ~189 ms on `perf`)
+  and `callers` ~104 ms on `build/rex` after analysis. Per-page `function_cfg`
+  on a large stripped function is ~7 ms and structured `decompile` is
+  ~10-15 ms (full body structuring before slicing) in an analyzed MCP session;
+  cold non-FDE resolution pays one-time discovery.
 - Paired against `v0.1.0` on the same host: CLI first answers improved
   1.08-1.17x; full `libLLVM.so` MCP traversals improved up to 1.9x for strings,
   1.23x for symbols, 1.51x for imports and 1.13x for functions.

@@ -53,7 +53,7 @@ never executes the input.
 | References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
-| Pseudocode | Heuristic C-like decompilation with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, switch statements, string/immediate annotations and return casts |
+| Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, string/immediate annotations and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -352,8 +352,8 @@ New static-analysis first answers remain sub-millisecond in the local
 `python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.57 ms and on
 `libLLVM.so` ~0.92 ms, `func` ~0.48 ms, `cfg` ~0.46 ms, `callgraph` ~0.45 ms,
 `analyze` on a small fixture ~0.55 ms, `line` ~0.27 ms, `dwarf` ~0.27 ms,
-`inline` ~0.26 ms, `decompile` ~0.41 ms, paged `decompile` ~0.40 ms, resumed
-`decompile` ~0.39 ms, `decompile-all` ~0.59 ms, paged `cfg` ~0.39 ms,
+`inline` ~0.26 ms, `decompile` ~0.43 ms, paged `decompile` ~0.45 ms, resumed
+`decompile` ~0.44 ms, `decompile-all` ~0.60 ms, paged `cfg` ~0.38 ms,
 `callers` on a fixture ~0.43 ms, `demangle` ~0.27 ms, and `vtables`
 ~0.35 ms. Whole-binary operations are bounded but intentionally heavier:
 `analyze ./build/rex` ~345 ms and `funcs --discover ./build/rex` ~348 ms
@@ -365,7 +365,10 @@ discovery on cold stripped queries). Use paged `function_cfg`/`decompile`,
 `references`/`callers` with limits, or a fixture-sized target when latency
 matters. `decompile` pages stay bounded by the 8,192-line page cap; `cfg`
 stays bounded by the default 128-block page; `refs` stays within the 64 MiB
-pointer-scan budget. On a cold stripped binary, the first query for an address
+pointer-scan budget. Structured decompilation keeps fixture pages around
+0.4 ms; in an analyzed MCP session a paged slice of the ~4.8k-line stripped
+dispatcher takes ~10-15 ms because the whole structured body is recovered
+before slicing. On a cold stripped binary, the first query for an address
 outside symbol/FDE coverage pays the one-time recursive discovery cost so
 boundaries match the post-`analyze` state.
 
@@ -476,15 +479,19 @@ addresses are caller-provided decode starts, not proof of function boundaries.
 The `refs` command adds relocation and aligned absolute-pointer data references
 from allocated non-executable sections within a 64 MiB scan budget.
 
-The decompiler is a heuristic lifter: it emits C-like statements with
-per-statement VA provenance, explicit labels/`goto`, recovered `switch`
-blocks, DWARF return casts, parameter/field/global names, inferred `void*`
-parameter hints, stack-local declarations for common `rbp`/`rsp` accesses,
-string-literal and printable immediate annotations, and keeps unsupported
-instructions visible as `asm(...)`. Functions larger than a page continue via
-`line_start`/`next_line` or `decompile_all` pages; CFG block pages use
-`cursor`/`next_cursor`. It is not a compiler-valid decompiler and does not
-recover full source types, structured loops or all variable scopes.
+The decompiler is a heuristic lifter: it computes dominators/postdominators
+and natural loops to emit structured `if`/`else`, `while`/`break`/`continue` and
+coupled `switch`/`case` constructs, with compact single-line branches, negated
+conditions simplified, and remaining shared/irreducible `goto` targets
+annotated with their leading instruction or call (`/* target: call ... */`).
+Statement lines carry per-statement VA provenance; DWARF return casts,
+parameter/field/global names, inferred `void*` parameter hints, stack-local
+declarations, string-literal/printable-immediate annotations are preserved and
+unsupported instructions stay visible as `asm(...)`. Functions larger than a
+page continue via `line_start`/`next_line` or `decompile_all` pages; CFG block
+pages use `cursor`/`next_cursor`. It is not a compiler-valid decompiler and
+does not recover full source types, all variable scopes or fully serialize
+multi-entry/shared CFG regions without fallback gotos.
 DWARF coverage includes line tables, compilation units, types, members,
 subprogram bounds/ranges, parameters, variables, DWARF4 `.debug_loc` and
 DWARF5 `.debug_loclists` location lists, inline call sites with an `inline`
