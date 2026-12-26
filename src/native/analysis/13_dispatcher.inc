@@ -1,0 +1,246 @@
+static int emit_analyze_query(Buf *out)
+{
+    ensure_funcs_loaded();
+    AnalyzeStats st;
+    memset(&st, 0, sizeof st);
+    discover_call_functions_linear(NULL, NULL, NULL, 0, &st);
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "entry", G.e_entry, &first);
+    buf_bool_field(out, "symbols", G.nfuncs > 0, &first);
+    buf_dec_field(out, "functions", G.nfuncs, &first);
+    uint64_t from_symbol = 0, from_eh = 0, from_other = 0;
+    for (size_t i = 0; i < G.nfuncs; ++i) {
+        if (G.funcs[i].source & FUNC_SRC_SYMBOL) from_symbol++;
+        if (G.funcs[i].source & FUNC_SRC_EH_FRAME) from_eh++;
+        if (G.funcs[i].source & (FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
+            from_other++;
+    }
+    buf_dec_field(out, "symbol_functions", from_symbol, &first);
+    buf_dec_field(out, "eh_frame_functions", from_eh, &first);
+    buf_dec_field(out, "seed_functions", from_other, &first);
+    buf_dec_field(out, "exec_sections", st.exec_sections, &first);
+    buf_hex_field(out, "exec_bytes", st.exec_bytes, &first);
+    buf_hex_field(out, "scanned_bytes", st.scanned_bytes, &first);
+    buf_hex_field(out, "decoded_bytes", st.decoded_bytes, &first);
+    buf_dec_field(out, "instructions", st.instructions, &first);
+    buf_dec_field(out, "direct_calls", st.direct_calls, &first);
+    buf_dec_field(out, "indirect_calls", st.indirect_calls, &first);
+    buf_dec_field(out, "call_targets", st.call_targets, &first);
+    buf_bool_field(out, "scan_limited", st.scan_limited, &first);
+    buf_bool_field(out, "decoder_error", st.decoder_error, &first);
+    buf_key(out, "stop_reason", &first);
+    const char *reason = st.scan_limited ? "scan_limit" :
+                         st.decoder_error ? "decoder_error" : "complete";
+    buf_json_cstr(out, reason, strlen(reason));
+    buf_ch(out, '}');
+    return AN_OK;
+}
+
+/* Dispatcher                                                                */
+
+static int finish_output(uint8_t *out, size_t out_cap, int32_t *result)
+{
+    if (g_out.failed)
+        return AN_ERR_OOM;
+    if ((uint64_t)g_out.len > 0x7fffffffu)
+        return AN_ERR_OOM;
+    if (out_cap == 0) {
+        rex_native_ptr = g_out.data;
+        rex_native_len = g_out.len;
+    } else {
+        if (g_out.len > out_cap)
+            return AN_ERR_OOM;
+        if (g_out.len)
+            memcpy(out, g_out.data, g_out.len);
+    }
+    *result = (int32_t)g_out.len;
+    return AN_OK;
+}
+
+int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
+                           const uint8_t *path, size_t path_len,
+                           uint64_t a, uint64_t b, uint64_t c,
+                           const uint8_t *name, size_t name_len,
+                           uint8_t *out, size_t out_cap)
+{
+    if (!op || op_len == 0)
+        return AN_ERR_ARGS;
+    if (op_len == 8 && memcmp(op, "demangle", 8) == 0) {
+        buf_reset(&g_out);
+        Buf dm = {0};
+        int ok = demangle_symbol(name, name_len, &dm);
+        buf_lit(&g_out, "{\"schema_version\":1,\"input\":");
+        buf_json_str(&g_out, name ? name : (const uint8_t *)"", name_len);
+        buf_lit(&g_out, ",\"output\":");
+        if (ok && dm.len)
+            buf_json_str(&g_out, dm.data, dm.len);
+        else
+            buf_json_str(&g_out, name ? name : (const uint8_t *)"", name_len);
+        buf_lit(&g_out, ",\"demangled\":");
+        buf_lit(&g_out, ok && dm.len ? "true" : "false");
+        buf_ch(&g_out, '}');
+        free(dm.data);
+        int32_t dres = 0;
+        int drc = finish_output(out, out_cap, &dres);
+        return drc == AN_OK ? dres : drc;
+    }
+    int raw_ok = (op_len == 8 && memcmp(op, "wstrings", 8) == 0)
+        || (op_len == 6 && memcmp(op, "search", 6) == 0 && (a == 0 || a == 2));
+    int rc = raw_ok ? analysis_open_mode(path, path_len, 0)
+                    : analysis_open(path, path_len);
+    if (rc != AN_OK)
+        return rc;
+    buf_reset(&g_out);
+    int32_t result = 0;
+    if (op_len == 3 && memcmp(op, "sig", 3) == 0) {
+        rc = emit_sig_query(&g_out, a, b, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "analyze", 7) == 0) {
+        rc = emit_analyze_query(&g_out);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "vtables", 7) == 0) {
+        rc = emit_vtables_query(&g_out, b ? b : 64);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "summary", 7) == 0) {
+        emit_summary_v2(&g_out);
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "dynamic", 7) == 0) {
+        emit_dynamic(&g_out);
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "notes", 5) == 0) {
+        emit_notes_query(&g_out);
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 6 && memcmp(op, "relocs", 6) == 0) {
+        uint64_t cursor = a, limit = b ? b : 256;
+        if (limit > AN_MAX_PAGE)
+            return AN_ERR_ARGS;
+        buf_lit(&g_out, "{\"schema_version\":1,\"items\":[");
+        uint64_t rows = 0, next = 0;
+        int has_next = 0;
+        rc = emit_relocations(&g_out, cursor, limit, &rows, &next, &has_next);
+        if (rc != AN_OK)
+            return rc;
+        buf_lit(&g_out, "],\"stop_reason\":");
+        buf_ch(&g_out, '"');
+        buf_lit(&g_out, has_next ? "page_limit" : "end");
+        buf_ch(&g_out, '"');
+        if (has_next) {
+            buf_lit(&g_out, ",\"next_cursor\":\"");
+            buf_hex(&g_out, next);
+            buf_ch(&g_out, '"');
+        }
+        buf_ch(&g_out, '}');
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "funcs", 5) == 0) {
+        rc = emit_funcs_query(&g_out, a, b ? b : 64, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 4 && memcmp(op, "func", 4) == 0) {
+        rc = emit_func_query(&g_out, a, c != 0);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 3 && memcmp(op, "cfg", 3) == 0) {
+        rc = emit_func_query(&g_out, a, 1);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 9 && memcmp(op, "callgraph", 9) == 0) {
+        rc = emit_callgraph_query(&g_out, a, b ? b : 1, c ? c : 256);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 4 && memcmp(op, "refs", 4) == 0) {
+        rc = emit_refs_query(&g_out, a, b, c ? c : 64);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 8 && memcmp(op, "segments", 8) == 0) {
+        emit_segments_query(&g_out);
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "bytes", 5) == 0) {
+        rc = emit_bytes_query(&g_out, a, b, c);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 3 && memcmp(op, "plt", 3) == 0) {
+        rc = emit_plt_query(&g_out, a, b ? b : 64);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 6 && memcmp(op, "search", 6) == 0) {
+        rc = emit_search_query(&g_out, a, b, c ? c : 32, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 4 && memcmp(op, "line", 4) == 0) {
+        rc = emit_line_query(&g_out, a);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 9 && memcmp(op, "decompile", 9) == 0) {
+        rc = emit_decompile_query(&g_out, a);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 8 && memcmp(op, "wstrings", 8) == 0) {
+        rc = emit_wstrings_query(&g_out, a, b ? b : 256);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "dwarf", 5) == 0) {
+        rc = emit_dwarf_query(&g_out, a, b ? b : 64, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    return AN_ERR_QUERY;
+}

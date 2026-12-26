@@ -1108,6 +1108,161 @@ test "references include absolute pointer values in data sections" {
 }
 
 @tag("integration")
+test "demangle, vtables, stripped RTTI and signatures work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dem = run_rex(["demangle", "_ZNSt6vectorIiSaIiEE9push_backEOi"])?
+        assert dem.status == .Code(0) && dem.stderr.is_empty()
+        let dj = std.json.Cursor.new(dem.stdout)
+        assert dj.field("demangled")?.as_bool()? == true
+        assert dj.field("output")?.as_str()? == "std::vector<int, std::allocator<int>>::push_back(int&&)"
+        let rust = run_rex(["demangle", "_ZN4core3fmt9Formatter3pad17h0123456789abcdefE"])?
+        assert rust.status == .Code(0) && rust.stderr.is_empty()
+        assert std.json.Cursor.new(rust.stdout).field("output")?.as_str()? == "core::fmt::Formatter::pad"
+
+        let dir = std.r#test.TempDir.with_prefix("rex-cpp")?
+        defer dir.close_quiet()
+        let src = dir.join("vt.cpp")?
+        let bin = dir.join("vt")?
+        let stripped = dir.join("vt-stripped")?
+        let db = dir.join("lib.sig")?
+        let code = std.bytes.Bytes.new()
+        code.push_str("struct Base { virtual int f(); virtual int g(); virtual ~Base(); };\n")
+        code.push_str("struct Derived : Base { int f() override; int g() override; ~Derived() override; };\n")
+        code.push_str("int Base::f(){return 1;} int Base::g(){return 2;} Base::~Base(){}\n")
+        code.push_str("int Derived::f(){return 3;} int Derived::g(){return 4;} Derived::~Derived(){}\n")
+        code.push_str("int main(){ Derived d; Base *b=&d; return b->f()+b->g(); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move code))?
+        let cc = std.sys.command("clang++")
+        cc.args = ["-O0", "-g", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let compiled = std.sys.Process.run_status(cc)?
+        assert compiled.status == .Code(0)
+
+        let vt = run_rex(["vtables", bin.clone(), "--limit", "8"])?
+        assert vt.status == .Code(0) && vt.stderr.is_empty()
+        let vj = std.json.Cursor.new(vt.stdout)
+        assert vj.field("count")?.as_u64()? >= 2
+        let items = vj.field("items")?
+        let seen_derived = false
+        while items.next_elem()? is .Some(item) {
+            if item.field("class")?.as_str()? == "Derived" {
+                assert item.field("source")?.as_str()? == "symbol"
+                assert item.field("methods")?.index(0)?.field("name")?.as_str()? != ""
+                seen_derived = true
+            }
+        }
+        assert seen_derived
+
+        let cp = std.sys.command("cp")
+        cp.args = [bin.clone(), stripped.clone()]
+        cp.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cp)?).status == .Code(0)
+        let strip = std.sys.command("strip")
+        strip.args = [stripped.clone()]
+        strip.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(strip)?).status == .Code(0)
+        let svt = run_rex(["vtables", stripped.clone(), "--limit", "8"])?
+        assert svt.status == .Code(0) && svt.stderr.is_empty()
+        let sj = std.json.Cursor.new(svt.stdout)
+        assert sj.field("count")?.as_u64()? >= 2
+        let sitems = sj.field("items")?
+        let seen_stripped = false
+        while sitems.next_elem()? is .Some(item) {
+            if item.field("class")?.as_str()? == "Derived" {
+                assert item.field("source")?.as_str()? == "relocation"
+                seen_stripped = true
+            }
+        }
+        assert seen_stripped
+
+        let mk = run_rex(["sig", "make", bin.clone(), "--out", db.clone(), "--limit", "64"])?
+        assert mk.status == .Code(0) && mk.stderr.is_empty()
+        assert std.json.Cursor.new(mk.stdout).field("signatures")?.as_u64()? >= 4
+        let mt = run_rex(["sig", "match", bin.clone(), "--db", db.clone(), "--limit", "64"])?
+        assert mt.status == .Code(0) && mt.stderr.is_empty()
+        let mj = std.json.Cursor.new(mt.stdout)
+        let matched = mj.field("items")?
+        assert matched.index(0)?.field("matched_name")?.as_str()? != ""
+        let found_sig = run_rex(["sig", "match", stripped.clone(), "--db", db, "--limit", "64"])?
+        assert found_sig.status == .Code(0) && found_sig.stderr.is_empty()
+        assert std.json.Cursor.new(found_sig.stdout).field("items")?.index(0)?.field("matched_name")?.as_str()? != ""
+
+        let an = run_rex(["analyze", stripped])?
+        assert an.status == .Code(0) && an.stderr.is_empty()
+        let aj = std.json.Cursor.new(an.stdout)
+        assert aj.field("functions")?.as_u64()? >= 2
+        assert aj.field("instructions")?.as_u64()? > 0
+        assert aj.field("exec_bytes")?.as_str()?.starts_with("0x")
+        assert aj.field("stop_reason")?.as_str()? == "complete"
+    }
+}
+
+@tag("integration")
+test "external debuglink, inline DIEs and stack locals work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-debuglink")?
+        defer dir.close_quiet()
+        let src = dir.join("inline.c")?
+        let bin = dir.join("inline-bin")?
+        let dbg = dir.join("inline-bin.debug")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("static inline __attribute__((always_inline)) int add(int a, int b) { return a + b; }\n")
+        source.push_str("__attribute__((noinline)) int caller(int x) { return add(x, 3) * add(x, 4); }\n")
+        source.push_str("__attribute__((noinline)) int locals(int x) { volatile int a = x + 1; volatile int b = x * 2; return a + b; }\n")
+        source.push_str("int main(void) { return caller(1) + locals(2); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-g", "-O1", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let dw = run_rex(["dwarf", bin.clone(), "--limit", "200"])?
+        assert dw.status == .Code(0) && dw.stderr.is_empty()
+        let wj = std.json.Cursor.new(dw.stdout)
+        let types = wj.field("types")?
+        let seen_inline = false
+        while types.next_elem()? is .Some(ty) {
+            if ty.field("kind")?.as_str()? != "inlined_subroutine" { continue }
+            assert ty.field("call_line")?.as_u64()? > 0
+            assert ty.field("parent")?.as_str()? != ""
+            seen_inline = true
+        }
+        assert seen_inline
+
+        let lf = run_rex(["funcs", bin.clone(), "--name", "locals"])?
+        assert lf.status == .Code(0) && lf.stderr.is_empty()
+        let laddr = std.json.Cursor.new(lf.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let dec = run_rex(["decompile", bin.clone(), "--va", laddr.clone()])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        assert dec.stdout.contains("local_")
+        assert dec.stdout.contains("return (int)rax;")
+
+        let oc = std.sys.command("objcopy")
+        oc.args = ["--only-keep-debug", bin.clone(), dbg.clone()]
+        oc.timeout_ns = CHILD_TIMEOUT
+        let oc1 = std.sys.Process.run_status(oc)?
+        if oc1.status == .Code(0) {
+            let flag_bytes = std.bytes.Bytes.new()
+            flag_bytes.push_str("--add-gnu-debuglink=")
+            flag_bytes.push_str(dbg)
+            let flag = std.bytes.Bytes.into_str(move flag_bytes) ?? ""
+            let oc2 = std.sys.command("objcopy")
+            oc2.args = ["--strip-debug", flag, bin.clone()]
+            oc2.timeout_ns = CHILD_TIMEOUT
+            assert (std.sys.Process.run_status(oc2)?).status == .Code(0)
+            let line = run_rex(["line", bin.clone(), "--va", laddr.clone()])?
+            assert line.status == .Code(0) && line.stderr.is_empty()
+            let lj = std.json.Cursor.new(line.stdout)
+            assert lj.field("found")?.as_bool()? == true
+            assert lj.field("file")?.as_str()?.contains("inline.c")
+            let fd = run_rex(["dwarf", bin.clone(), "--name", "caller"])?
+            assert fd.status == .Code(0) && fd.stderr.is_empty()
+            assert std.json.Cursor.new(fd.stdout).field("available")?.as_bool()? == true
+        }
+    }
+}
+
+@tag("integration")
 test "wstrings and raw substring search work on non-ELF files" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-wstrings")?
@@ -1166,6 +1321,10 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"notes\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"dwarf\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"wstrings\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"analyze\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"vtables\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"demangle\",\"arguments\":{\"name\":\"_ZN3Foo3barEi\"}",
+            "\"name\":\"signatures\",\"arguments\":{\"path\":$encoded,\"mode\":\"make\",\"limit\":4}",
         ]
         for i in 0..calls.len() {
             wire.push(frame(3 + i, "tools/call", calls[i], true))
@@ -1191,6 +1350,8 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("decompile")
                 assert list.contains("search")
                 assert list.contains("wstrings")
+                assert list.contains("vtables")
+                assert list.contains("demangle")
                 seen_tools = true
             } else if id >= 3 {
                 let result = reply.field("result")?

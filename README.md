@@ -49,10 +49,11 @@ never executes the input.
 | Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
-| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT, basic-block CFG, switch jump-table recovery and call graph |
+| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus stripped-binary linear call/`endbr64` sweep, CFG, switch jump tables and call graph |
 | References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
-| Debug info and types | DWARF line tables and `.debug_info` compilation units, types, subprograms, variables, locations and fields |
-| Pseudocode | Heuristic C-like decompilation with per-line VA provenance, DWARF parameter/field/global names and switch statements |
+| Debug info and types | DWARF line/range lists, `.debug_info` units/types/subprograms/variables/fields, inline call sites, simple locations and external `.gnu_debuglink` files |
+| Symbols and C++ data | Itanium C++/legacy Rust demangling, RTTI/vtable recovery (symbols or relocations), and FLIRT-style normalized function signatures |
+| Pseudocode | Heuristic C-like decompilation with per-line VA provenance, DWARF names/types, stack-local recovery, switch statements and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -127,7 +128,8 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `list_functions`, `function_info`, `function_cfg`, `callgraph` | Discovered functions, per-function summaries, recovered CFGs and bounded direct call graph |
 | `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
 | `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
-| `line`, `dwarf`, `decompile` | DWARF line lookup, DWARF units/types/variables and heuristic C-like pseudocode |
+| `line`, `dwarf`, `decompile` | DWARF line lookup, DWARF units/types/variables/ranges/inlines and heuristic C-like pseudocode |
+| `analyze`, `vtables`, `demangle`, `signatures` | Bounded whole-binary coverage stats, C++ RTTI/vtables, symbol demangling and signature make/match |
 
 ## Commands
 
@@ -184,6 +186,13 @@ is reserved for MCP messages and diagnostics go to stderr.
 ./build/rex line ./program --va 0x401000
 ./build/rex dwarf ./program --name Point --limit 16
 ./build/rex decompile ./program --va 0x401000
+
+# Stripped coverage, RTTI/vtables, demangling and signatures
+./build/rex analyze ./program
+./build/rex vtables ./program --limit 32
+./build/rex demangle _ZNSt6vectorIiSaIiEE9push_backEOi
+./build/rex sig make ./lib.so --out lib.sig
+./build/rex sig match ./program --db lib.sig
 ```
 
 Use `--json` for explicit JSON output on commands that accept it; REX's JSON is
@@ -234,7 +243,10 @@ src/native/x86.c            Capstone decode, disassembly and xref fast paths
 src/native/strings.c        SIMD string scanner and JSON row emitter
 src/native/symbols.c        Symbol-table scanner and JSON row emitter
 src/native/elf.c            Inspect/sections fast paths, native output and MCP I/O
-src/native/analysis.c       Static ELF/CFG/DWARF/decompiler engine (mmap-backed)
+src/native/analysis.c       Unity entry point for the static analysis engine
+src/native/analysis/*.inc   Engine subsystems (core/ELF, unwind/PLT, functions/CFG,
+                            queries, refs/RTTI/signatures, search, debug line,
+                            DWARF, decompiler, dispatcher)
 src/analysis/static.blood   StaticAnalyzer FFI wrapper and error mapping
 src/tests/elf_tests.blood   Native Blood tests (unit + CLI/MCP integration)
 tools/static-cc.sh          Clang wrapper that adds -static at link time
@@ -258,7 +270,12 @@ extra allocation, UTF-8 validation pass, or copy. Bounded queries read only
 the header, table or range needed; no whole-binary index is built for
 `inspect`, `map`, `disasm` or a single page.
 
-The static analysis engine in `src/native/analysis.c` is also demand-driven:
+The static analysis engine is kept as a unity build split into subsystem files
+under `src/native/analysis/`; `src/native/analysis.c` only includes them in
+order. This keeps cross-subsystem helpers inlinable without cross-translation-
+unit call overhead while avoiding a single 10k-line source file.
+
+The static analysis engine in `src/native/analysis/` is also demand-driven:
 a `funcs` page merges sorted `.eh_frame_hdr`, PLT, seed and symbol starts with
 a two-pass key radix sort and annotates only the returned page; it does not
 materialize the complete function table. CFG/jump-table recovery, relocation
@@ -334,13 +351,16 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 28 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 30 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
-xref operand kinds, new static ELF queries, switch jump-table recovery and
-switch pseudocode, DWARF line/type/variable metadata, type-aware decompilation,
-static pointer data references, UTF-16LE strings, and CLI/MCP agreement on
-both supported protocol revisions. The writerless-pipe test requires `mkfifo`.
+xref operand kinds, static ELF queries, switch jump-table recovery and
+pseudocode, DWARF line/type/variable/inline metadata, external `.gnu_debuglink`
+lookup, type-aware decompilation and stack locals, static pointer data
+references, UTF-16LE strings, demangling, RTTI/vtables (including stripped
+relocation recovery), signature make/match, stripped coverage analysis, and
+CLI/MCP agreement on both supported protocol revisions. The writerless-pipe
+test requires `mkfifo`.
 
 The GitHub Actions workflow in `.github/workflows/ci.yml` installs the pinned
 Blood toolchain on Ubuntu, runs `blood check` and `blood lint`, builds the
@@ -394,14 +414,18 @@ The `refs` command adds relocation and aligned absolute-pointer data references
 from allocated non-executable sections within a 64 MiB scan budget.
 
 The decompiler is a heuristic lifter: it emits C-like statements with
-per-statement VA provenance, explicit labels/`goto` and recovered `switch`
-blocks, and keeps unsupported instructions visible as `asm(...)`. With DWARF
-present it uses subprogram signatures, parameter/field/global names and member
-offsets when they match instruction operands; it is not a compiler-valid
-decompiler and does not recover full source types, loops or variable scopes.
+per-statement VA provenance, explicit labels/`goto`, recovered `switch`
+blocks, DWARF return casts, parameter/field/global names and stack-local
+declarations for common `rbp`/`rsp` accesses, and keeps unsupported
+instructions visible as `asm(...)`. It is not a compiler-valid decompiler and
+does not recover full source types, structured loops or all variable scopes.
 DWARF coverage includes line tables, compilation units, types, members,
-subprogram bounds/parameters and simple variable locations; loclist/range-list
-form decoding and external `.gnu_debuglink` files are not implemented.
+subprogram bounds/ranges, parameters, variables, inline call sites, simple
+locations and external `.gnu_debuglink` debug files; location-list form
+decoding is still partial. Signature matching is normalized-instruction based
+rather than exact FLIRT pattern matching. Demangling covers common Itanium C++
+and legacy Rust names; Rust v0 and Go-specific metadata are partial.
 
-Not yet implemented: runtime debugging, binary comparison, copy-only patching,
-emulation, C++/Rust/Go demangling, FLIRT-style signatures, and non-ELF formats.
+Not yet implemented: runtime debugging, core-dump inspection, binary
+comparison, copy-only patching, emulation, full DWARF location lists,
+annotations/session persistence and non-ELF formats.

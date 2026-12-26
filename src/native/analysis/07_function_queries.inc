@@ -1,0 +1,945 @@
+static void emit_sources(Buf *out, uint16_t source, int *first)
+{
+    buf_key(out, "sources", first);
+    buf_ch(out, '[');
+    int sf = 1;
+    const struct { uint16_t bit; const char *name; } srcs[] = {
+        { FUNC_SRC_SYMBOL, "symbol" },
+        { FUNC_SRC_EH_FRAME, "eh_frame" },
+        { FUNC_SRC_ENTRY, "entry" },
+        { FUNC_SRC_INIT_ARRAY, "init_array" },
+        { FUNC_SRC_PLT, "plt" },
+        { FUNC_SRC_CALL, "call" },
+        { FUNC_SRC_ADDR, "address" },
+    };
+    for (size_t i = 0; i < sizeof srcs / sizeof srcs[0]; ++i) {
+        if (!(source & srcs[i].bit))
+            continue;
+        if (!sf) buf_ch(out, ',');
+        sf = 0;
+        buf_json_cstr(out, srcs[i].name, strlen(srcs[i].name));
+    }
+    buf_ch(out, ']');
+}
+
+static int function_index_for_lookup(uint64_t va, RexFunc *tmp, int *is_tmp)
+{
+    *is_tmp = 0;
+    size_t idx = 0;
+    if (func_find_containing(va, &idx))
+        return (int)idx;
+    uint64_t start = 0, end = 0;
+    if (eh_lookup(va, &start, &end)) {
+        if (func_find_exact(start, &idx))
+            return (int)idx;
+        if (func_find_containing(va, &idx))
+            return (int)idx;
+    }
+    if (func_find_exact(va, &idx))
+        return (int)idx;
+    if (!is_exec_va(va))
+        return -1;
+    memset(tmp, 0, sizeof *tmp);
+    tmp->addr = va;
+    tmp->source = FUNC_SRC_ADDR;
+    *is_tmp = 1;
+    return -2;
+}
+
+static int find_name_for_target(uint64_t target, const uint8_t **nm, size_t *nl)
+{
+    uint8_t bind = 0, ty = 0;
+    if (symbol_name_for_va(target, nm, nl, &bind, &ty))
+        return 1;
+    uint64_t st = 0, en = 0;
+    return plt_name_for_va(target, &st, &en, nm, nl);
+}
+
+static void emit_calls(Buf *out, const CFG *cfg)
+{
+    buf_ch(out, '[');
+    for (size_t i = 0; i < cfg->ncalls; ++i) {
+        const RCall *c = &cfg->calls[i];
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int f = 1;
+        buf_hex_field(out, "site", c->site, &f);
+        if (c->direct && c->target) {
+            buf_hex_field(out, "target", c->target, &f);
+            buf_key(out, "kind", &f);
+            buf_json_cstr(out, c->tail ? "tail_call" : "call", c->tail ? 9 : 4);
+            const uint8_t *nm = NULL;
+            size_t nl = 0;
+            if (find_name_for_target(c->target, &nm, &nl)) {
+                buf_key(out, "name", &f);
+                buf_json_str(out, nm, nl);
+            }
+        } else if (c->import && c->name) {
+            buf_hex_field(out, "got", c->target, &f);
+            buf_key(out, "kind", &f);
+            buf_json_cstr(out, c->tail ? "tail_import_call" : "import_call",
+                          c->tail ? 16 : 11);
+            buf_key(out, "name", &f);
+            buf_json_str(out, c->name, c->name_len);
+        } else {
+            buf_key(out, "kind", &f);
+            buf_json_cstr(out, "indirect", 8);
+        }
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+}
+
+static void emit_cfg_instructions(Buf *out, const CFG *cfg, uint32_t first, uint32_t count)
+{
+    static const char hx[] = "0123456789abcdef";
+    buf_ch(out, '[');
+    for (uint32_t i = 0; i < count; ++i) {
+        const RInsn *ri = &cfg->insns[first + i];
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int f = 1;
+        buf_hex_field(out, "va", ri->va, &f);
+        buf_hex_field(out, "file_offset", ri->file_off, &f);
+        buf_key(out, "bytes", &f);
+        buf_ch(out, '"');
+        for (uint8_t k = 0; k < ri->size; ++k) {
+            buf_ch(out, hx[ri->bytes[k] >> 4]);
+            buf_ch(out, hx[ri->bytes[k] & 15]);
+        }
+        buf_ch(out, '"');
+        buf_key(out, "mnemonic", &f);
+        buf_json_cstr(out, ri->mnemonic, strlen(ri->mnemonic));
+        buf_key(out, "operands", &f);
+        buf_json_cstr(out, ri->operands, strlen(ri->operands));
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+}
+
+static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg)
+{
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "addr", f->addr, &first);
+    uint64_t end = cfg->computed_end > f->end ? cfg->computed_end : f->end;
+    if (end) buf_hex_field(out, "end", end, &first);
+    buf_key(out, "name", &first);
+    emit_func_name(out, f);
+    buf_bool_field(out, "symbol", f->name != NULL && f->name_len > 0, &first);
+    emit_sources(out, f->source, &first);
+    buf_key(out, "blocks", &first);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < cfg->nblocks; ++i) {
+        const RBlock *b = &cfg->blocks[i];
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int bf = 1;
+        buf_hex_field(out, "start", b->start, &bf);
+        buf_hex_field(out, "end", b->end, &bf);
+        buf_key(out, "edges", &bf);
+        buf_ch(out, '[');
+        int edge_first = 1;
+        for (uint8_t e = 0; e < b->succ_count; ++e) {
+            if (!edge_first) buf_ch(out, ',');
+            edge_first = 0;
+            buf_ch(out, '{');
+            int ef = 1;
+            buf_hex_field(out, "target", b->succ_va[e], &ef);
+            const char *kind = b->succ_kind[e] == 1 ? "fallthrough" :
+                               b->succ_kind[e] == 2 ? "branch" :
+                               b->succ_kind[e] == 3 ? "jump" : "external";
+            buf_key(out, "kind", &ef);
+            buf_json_cstr(out, kind, strlen(kind));
+            buf_ch(out, '}');
+        }
+        for (size_t jt = 0; jt < cfg->njtables; ++jt) {
+            const RJumpTable *t = &cfg->jtables[jt];
+            if (t->from != b->start)
+                continue;
+            for (uint32_t k = 0; k < t->count; ++k) {
+                if (!edge_first) buf_ch(out, ',');
+                edge_first = 0;
+                buf_ch(out, '{');
+                int ef = 1;
+                buf_hex_field(out, "target", t->targets[k], &ef);
+                buf_key(out, "kind", &ef);
+                buf_json_cstr(out, "jump_table", 10);
+                buf_ch(out, '}');
+            }
+        }
+        buf_ch(out, ']');
+        for (size_t jt = 0; jt < cfg->njtables; ++jt) {
+            if (cfg->jtables[jt].from == b->start) {
+                buf_hex_field(out, "jump_table_base", cfg->jtables[jt].table_base, &bf);
+                break;
+            }
+        }
+        if (b->unresolved_indirect) {
+            buf_bool_field(out, "unresolved_indirect", 1, &bf);
+        }
+        buf_key(out, "instructions", &bf);
+        emit_cfg_instructions(out, cfg, b->first_insn, b->insn_count);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_key(out, "calls", &first);
+    emit_calls(out, cfg);
+    buf_dec_field(out, "jump_tables", cfg->njtables, &first);
+    buf_key(out, "stop_reason", &first);
+    buf_json_cstr(out, cfg->stop_reason, strlen(cfg->stop_reason));
+    buf_bool_field(out, "indirect_calls", cfg->has_indirect_call, &first);
+    buf_bool_field(out, "unresolved_jumps", cfg->has_unresolved_jump, &first);
+    buf_ch(out, '}');
+}
+
+typedef struct {
+    uint64_t addr;
+    uint64_t end;
+    const uint8_t *strtab;
+    uint64_t strsz;
+    uint32_t name_off;
+    uint16_t source;
+    uint8_t binding;
+    uint8_t sym_type;
+    uint8_t has_name;
+} FastRow;
+
+static void fast_row_merge_into(FastRow *dst, const FastRow *src)
+{
+    dst->source |= src->source;
+    if (src->end > dst->end)
+        dst->end = src->end;
+    if (src->sym_type > dst->sym_type)
+        dst->sym_type = src->sym_type;
+    if (src->has_name == 2) {
+        if (dst->has_name == 0) {
+            dst->strtab = src->strtab;
+            dst->strsz = src->strsz;
+            dst->has_name = 2;
+        }
+    } else if (src->has_name == 1) {
+        if (dst->has_name == 0
+            || (dst->has_name == 1 && src->binding > dst->binding)) {
+            dst->strtab = src->strtab;
+            dst->strsz = src->strsz;
+            dst->name_off = src->name_off;
+            dst->binding = src->binding;
+            dst->has_name = 1;
+        }
+    }
+}
+
+typedef struct {
+    uint64_t addr;
+    uint16_t source;
+} FastExtra;
+
+static int fast_extra_compare(const void *a, const void *b)
+{
+    const FastExtra *fa = a, *fb = b;
+    if (fa->addr < fb->addr) return -1;
+    if (fa->addr > fb->addr) return 1;
+    return 0;
+}
+
+static int eh_hdr_find_ge(EhHdrTable *t, uint64_t cursor, uint64_t *idx_out)
+{
+    uint64_t lo = 0, hi = G.eh_hdr.count;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        uint64_t s = 0;
+        if (!eh_hdr_start_at(t, mid, &s))
+            return 0;
+        if (s < cursor) lo = mid + 1; else hi = mid;
+    }
+    *idx_out = lo;
+    return lo < G.eh_hdr.count;
+}
+
+static int write_fast_func_row(Buf *out, uint64_t addr, uint64_t end,
+                               const uint8_t *nm, size_t nl,
+                               uint16_t source, uint8_t sym_type, int first_row)
+{
+    if (!first_row) buf_ch(out, ',');
+    buf_ch(out, '{');
+    int ff = 1;
+    buf_hex_field(out, "addr", addr, &ff);
+    if (end > addr) {
+        buf_hex_field(out, "end", end, &ff);
+        buf_hex_field(out, "size", end - addr, &ff);
+    }
+    buf_key(out, "name", &ff);
+    if (nm && nl > 0) {
+        buf_json_str(out, nm, nl);
+        emit_demangled_field(out, nm, nl, &ff);
+    } else {
+        RexFunc synthetic = { .addr = addr };
+        emit_func_name(out, &synthetic);
+    }
+    buf_bool_field(out, "symbol", nm != NULL && nl > 0, &ff);
+    emit_sources(out, source, &ff);
+    if (sym_type) buf_dec_field(out, "symbol_type", sym_type, &ff);
+    buf_ch(out, '}');
+    return 1;
+}
+
+/* Fast page listing: merge sorted .eh_frame_hdr starts, PLT stubs, seed
+   addresses and symbol starts into one page without building the full table. */
+typedef struct {
+    const uint8_t *tab;
+    const uint8_t *str;
+    uint64_t strsz;
+    uint64_t count;
+} FastSymTable;
+
+static int fast_key_compare(const void *a, const void *b)
+{
+    uint64_t ka = *(const uint64_t *)a, kb = *(const uint64_t *)b;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+static void fast_keys_sort(uint64_t *keys, size_t n)
+{
+    if (n < 2)
+        return;
+    uint64_t *tmp = malloc(n * sizeof *tmp);
+    if (!tmp) {
+        qsort(keys, n, sizeof *keys, fast_key_compare);
+        return;
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        size_t counts[2048] = {0};
+        unsigned shift = 32u + (unsigned)pass * 11u;
+        for (size_t i = 0; i < n; ++i)
+            counts[(keys[i] >> shift) & 0x7ffu]++;
+        size_t sum = 0;
+        for (size_t k = 0; k < 2048; ++k) {
+            size_t c = counts[k];
+            counts[k] = sum;
+            sum += c;
+        }
+        for (size_t i = 0; i < n; ++i)
+            tmp[counts[(keys[i] >> shift) & 0x7ffu]++] = keys[i];
+        memcpy(keys, tmp, n * sizeof *keys);
+    }
+    free(tmp);
+}
+
+static size_t fast_keys_lower_bound(const uint64_t *keys, size_t n, uint64_t addr)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((keys[mid] >> 32) < addr) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
+                                 const uint8_t *name, size_t name_len)
+{
+    if (name_len > 0)
+        return 0; /* filtered queries use the complete function table path */
+    ensure_eh_layout();
+    EhHdrTable table;
+    if (!eh_hdr_table_init(&table) || !G.eh_hdr.count)
+        return 0;
+    load_sections();
+    load_phdrs();
+    load_dynamic();
+    load_plts();
+
+    FastExtra *extras = NULL;
+    size_t nextras = 0, capextras = 0;
+    int extra_oom = 0;
+    #define FAST_EXTRA_PUSH(ADDR, SRC) do { \
+        if (nextras == capextras) { \
+            size_t nc = capextras ? capextras * 2 : 64; \
+            FastExtra *np = realloc(extras, nc * sizeof *np); \
+            if (!np) { extra_oom = 1; break; } \
+            extras = np; \
+            capextras = nc; \
+        } \
+        extras[nextras++] = (FastExtra){ (ADDR), (SRC) }; \
+    } while (0)
+    if (G.e_entry)
+        FAST_EXTRA_PUSH(G.e_entry, FUNC_SRC_ENTRY);
+    if (G.dyn.loaded) {
+        uint64_t arrays[3] = { G.dyn.init_array, G.dyn.fini_array, G.dyn.preinit_array };
+        uint64_t sizes[3] = { G.dyn.init_arraysz, G.dyn.fini_arraysz, G.dyn.preinit_arraysz };
+        for (int ai = 0; ai < 3 && !extra_oom; ++ai) {
+            if (!arrays[ai] || !sizes[ai])
+                continue;
+            for (uint64_t off = 0; off + 8 <= sizes[ai]; off += 8) {
+                uint64_t ptr = 0;
+                if (!read_u64_va(arrays[ai] + off, &ptr))
+                    break;
+                if (ptr && ptr != UINT64_MAX) {
+                    FAST_EXTRA_PUSH(ptr, FUNC_SRC_INIT_ARRAY);
+                    if (extra_oom)
+                        break;
+                }
+            }
+        }
+        if (!extra_oom && G.dyn.init)
+            FAST_EXTRA_PUSH(G.dyn.init, FUNC_SRC_INIT_ARRAY);
+        if (!extra_oom && G.dyn.fini)
+            FAST_EXTRA_PUSH(G.dyn.fini, FUNC_SRC_INIT_ARRAY);
+    } else {
+        const RexSec *ia = find_section_name(".init_array");
+        if (ia && !extra_oom) {
+            for (uint64_t off = 0; off + 8 <= ia->size; off += 8) {
+                uint64_t ptr = 0;
+                if (!read_u64_va(ia->addr + off, &ptr))
+                    break;
+                if (ptr && ptr != UINT64_MAX) {
+                    FAST_EXTRA_PUSH(ptr, FUNC_SRC_INIT_ARRAY);
+                    if (extra_oom)
+                        break;
+                }
+            }
+        }
+        const RexSec *fa = find_section_name(".fini_array");
+        if (fa && !extra_oom) {
+            for (uint64_t off = 0; off + 8 <= fa->size; off += 8) {
+                uint64_t ptr = 0;
+                if (!read_u64_va(fa->addr + off, &ptr))
+                    break;
+                if (ptr && ptr != UINT64_MAX) {
+                    FAST_EXTRA_PUSH(ptr, FUNC_SRC_INIT_ARRAY);
+                    if (extra_oom)
+                        break;
+                }
+            }
+        }
+    }
+    #undef FAST_EXTRA_PUSH
+    if (extra_oom) {
+        free(extras);
+        return 0;
+    }
+    if (nextras > 1)
+        qsort(extras, nextras, sizeof *extras, fast_extra_compare);
+
+    FastSymTable tabs[4];
+    size_t ntabs = 0;
+    uint64_t total_syms = 0;
+    if (G.sec_valid && G.secs) {
+        for (size_t si = 0; si < G.shnum; ++si) {
+            const RexSec *ss = &G.secs[si];
+            if (ss->type != 2 && ss->type != 11)
+                continue;
+            if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+                continue;
+            const RexSec *strsec = section_by_index(ss->link);
+            if (!strsec || strsec->type != 3 || strsec->off > G.size
+                || strsec->size > G.size - strsec->off)
+                continue;
+            uint64_t count = ss->size / 24;
+            if (ntabs >= 4 || count > (1ull << 29)) {
+                free(extras);
+                return 0;
+            }
+            tabs[ntabs++] = (FastSymTable){ G.map + ss->off, G.map + strsec->off,
+                                            strsec->size, count };
+            total_syms += count;
+        }
+    }
+    uint64_t *keys = NULL;
+    size_t nkeys = 0;
+    int all_low = 1;
+    if (total_syms > 0) {
+        if (total_syms > SIZE_MAX / sizeof *keys) {
+            free(extras);
+            return 0;
+        }
+        keys = malloc((size_t)total_syms * sizeof *keys);
+        if (!keys) {
+            free(extras);
+            return 0;
+        }
+        for (size_t ti = 0; ti < ntabs; ++ti) {
+            const FastSymTable *tb = &tabs[ti];
+            for (uint64_t i = 0; i < tb->count; ++i) {
+                const uint8_t *p = tb->tab + (size_t)i * 24;
+                uint8_t ty = p[4] & 15;
+                if (ty != 2 && ty != 10)
+                    continue;
+                uint16_t shndx = rex_rd16(p + 6);
+                if (shndx == 0)
+                    continue;
+                uint64_t val = rex_rd64(p + 8);
+                if (val == 0)
+                    continue;
+                if (G.sec_valid && shndx < G.shnum) {
+                    if (!(G.secs[shndx].flags & 4))
+                        continue;
+                } else if (!is_exec_va(val)) {
+                    continue;
+                }
+                if (val > 0xffffffffull) {
+                    all_low = 0;
+                    break;
+                }
+                keys[nkeys++] = (val << 32) | ((uint64_t)ti << 29) | i;
+            }
+            if (!all_low)
+                break;
+        }
+    }
+    if (!all_low) {
+        free(keys);
+        free(extras);
+        return 0; /* high addresses fall back to the complete table path */
+    }
+    fast_keys_sort(keys, nkeys);
+
+    size_t iplt = 0;
+    if (cursor) {
+        size_t lo = 0, hi = G.nplts;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (G.plts[mid].stub < cursor) lo = mid + 1; else hi = mid;
+        }
+        iplt = lo;
+    }
+    size_t iextra = 0;
+    while (iextra < nextras && extras[iextra].addr < cursor)
+        iextra++;
+    uint64_t ihdr = 0;
+    if (cursor)
+        eh_hdr_find_ge(&table, cursor, &ihdr);
+    uint64_t hdr_start = 0, hdr_fva = 0;
+    int hdr_ok = ihdr < G.eh_hdr.count;
+    if (hdr_ok && !eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva))
+        hdr_ok = 0;
+    while (hdr_ok && hdr_start == 0) {
+        ihdr++;
+        hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
+    }
+    size_t ikeys = cursor ? fast_keys_lower_bound(keys, nkeys, cursor) : 0;
+
+    buf_lit(out, "{\"schema_version\":1,\"items\":[");
+    size_t nrows = 0;
+    while (nrows < limit) {
+        uint64_t s_hdr = hdr_ok ? hdr_start : UINT64_MAX;
+        uint64_t s_plt = iplt < G.nplts ? G.plts[iplt].stub : UINT64_MAX;
+        uint64_t s_ext = iextra < nextras ? extras[iextra].addr : UINT64_MAX;
+        uint64_t s_sym = ikeys < nkeys ? (keys[ikeys] >> 32) : UINT64_MAX;
+        uint64_t addr = s_hdr;
+        if (s_plt < addr) addr = s_plt;
+        if (s_ext < addr) addr = s_ext;
+        if (s_sym < addr) addr = s_sym;
+        if (addr == UINT64_MAX)
+            break;
+        FastRow row;
+        memset(&row, 0, sizeof row);
+        row.addr = addr;
+        if (s_hdr == addr) {
+            while (hdr_ok && hdr_start == addr) {
+                row.source |= FUNC_SRC_EH_FRAME;
+                uint64_t eo = 0, avail = 0;
+                if (va_to_file(hdr_fva, &eo, &avail)) {
+                    EhCtx ctx = eh_ctx();
+                    RexFde fde;
+                    if (parse_fde(&ctx, eo, &fde) && fde.end > row.end)
+                        row.end = fde.end;
+                }
+                ihdr++;
+                hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
+                while (hdr_ok && hdr_start == 0) {
+                    ihdr++;
+                    hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
+                }
+            }
+        }
+        if (s_plt == addr) {
+            while (iplt < G.nplts && G.plts[iplt].stub == addr) {
+                if (row.has_name != 2) {
+                    row.strtab = G.plts[iplt].name;
+                    row.strsz = G.plts[iplt].name_len;
+                    row.has_name = 2; /* PLT name is stored as a pointer */
+                }
+                if (row.sym_type < 2)
+                    row.sym_type = 2;
+                row.source |= FUNC_SRC_PLT;
+                if (G.plts[iplt].end > row.end)
+                    row.end = G.plts[iplt].end;
+                iplt++;
+            }
+        }
+        if (s_ext == addr) {
+            while (iextra < nextras && extras[iextra].addr == addr) {
+                row.source |= extras[iextra].source;
+                iextra++;
+            }
+        }
+        if (s_sym == addr) {
+            while (ikeys < nkeys && (keys[ikeys] >> 32) == addr) {
+                uint64_t key = keys[ikeys++];
+                uint32_t ref = (uint32_t)key;
+                unsigned ti = ref >> 29;
+                uint32_t idx = ref & ((1u << 29) - 1);
+                const FastSymTable *tb = &tabs[ti];
+                const uint8_t *p = tb->tab + (size_t)idx * 24;
+                uint8_t info = p[4];
+                uint32_t name_off = rex_rd32(p);
+                uint64_t sz = rex_rd64(p + 16);
+                FastRow add;
+                memset(&add, 0, sizeof add);
+                add.addr = addr;
+                add.end = sz > 0 && sz < UINT64_MAX - addr ? addr + sz : 0;
+                add.strtab = tb->str;
+                add.strsz = tb->strsz;
+                add.name_off = name_off;
+                add.binding = info >> 4;
+                add.has_name = name_off != 0 ? 1 : 0;
+                add.sym_type = info & 15;
+                add.source = FUNC_SRC_SYMBOL;
+                fast_row_merge_into(&row, &add);
+            }
+        }
+        const uint8_t *nm = NULL;
+        size_t nl = 0;
+        if (row.has_name == 2) {
+            nm = row.strtab;
+            nl = (size_t)row.strsz;
+        } else if (row.has_name == 1) {
+            str_at(row.strtab, (size_t)row.strsz, row.name_off, &nm, &nl);
+        }
+        write_fast_func_row(out, row.addr, row.end, nm, nl, row.source,
+                            row.sym_type, nrows == 0);
+        nrows++;
+    }
+    uint64_t next = UINT64_MAX;
+    if (hdr_ok && hdr_start < next) next = hdr_start;
+    if (iplt < G.nplts && G.plts[iplt].stub < next) next = G.plts[iplt].stub;
+    if (iextra < nextras && extras[iextra].addr < next) next = extras[iextra].addr;
+    if (ikeys < nkeys && (keys[ikeys] >> 32) < next) next = keys[ikeys] >> 32;
+    int more = next != UINT64_MAX;
+    buf_lit(out, "],\"stop_reason\":");
+    buf_ch(out, '"');
+    buf_lit(out, more ? "page_limit" : "end");
+    buf_ch(out, '"');
+    if (more) {
+        buf_lit(out, ",\"next_cursor\":\"");
+        buf_hex(out, next);
+        buf_ch(out, '"');
+    }
+    buf_ch(out, '}');
+    free(keys);
+    free(extras);
+    return 1;
+}
+
+static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uint8_t *name, size_t name_len)
+{
+    if (limit == 0 || limit > AN_MAX_PAGE)
+        return AN_ERR_ARGS;
+    if (emit_funcs_query_fast(out, cursor, limit, name, name_len))
+        return AN_OK;
+    ensure_funcs_loaded();
+    buf_lit(out, "{\"schema_version\":1,\"items\":[");
+    size_t i = 0;
+    if (cursor) {
+        size_t lo = 0, hi = G.nfuncs;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (G.funcs[mid].addr < cursor) lo = mid + 1; else hi = mid;
+        }
+        i = lo;
+    }
+    uint64_t rows = 0;
+    while (i < G.nfuncs) {
+        const RexFunc *f = &G.funcs[i];
+        if (name_len > 0) {
+            if (!(f->name && f->name_len == name_len && memcmp(f->name, name, name_len) == 0)) {
+                i++;
+                continue;
+            }
+        }
+        if (rows == limit)
+            break;
+        if (rows) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int ff = 1;
+        buf_hex_field(out, "addr", f->addr, &ff);
+        uint64_t end = f->end;
+        if (end) {
+            buf_hex_field(out, "end", end, &ff);
+            buf_hex_field(out, "size", end - f->addr, &ff);
+        }
+        buf_key(out, "name", &ff);
+        emit_func_name(out, f);
+        if (f->name && f->name_len)
+            emit_demangled_field(out, f->name, f->name_len, &ff);
+        buf_bool_field(out, "symbol", f->name != NULL && f->name_len > 0, &ff);
+        emit_sources(out, f->source, &ff);
+        if (f->sym_type) buf_dec_field(out, "symbol_type", f->sym_type, &ff);
+        buf_ch(out, '}');
+        rows++;
+        i++;
+    }
+    size_t next = i;
+    while (name_len > 0 && next < G.nfuncs) {
+        const RexFunc *f = &G.funcs[next];
+        if (f->name && f->name_len == name_len && memcmp(f->name, name, name_len) == 0)
+            break;
+        next++;
+    }
+    int more = next < G.nfuncs;
+    buf_lit(out, "],\"stop_reason\":");
+    buf_ch(out, '"');
+    buf_lit(out, more ? "page_limit" : "end");
+    buf_ch(out, '"');
+    if (more) {
+        buf_lit(out, ",\"next_cursor\":\"");
+        buf_hex(out, G.funcs[next].addr);
+        buf_ch(out, '"');
+    }
+    buf_ch(out, '}');
+    return AN_OK;
+}
+
+static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
+{
+    RexFunc fcopy;
+    if (!fast_resolve_func(va, &fcopy, 1))
+        return AN_ERR_NOT_FOUND;
+    uint64_t start = fcopy.addr;
+    uint64_t end = fcopy.end;
+    CFG cfg;
+    if (!cfg_parse(start, end, &cfg)) {
+        cfg_free(&cfg);
+        return AN_ERR_NOT_FOUND;
+    }
+    if (fcopy.end == 0) fcopy.end = cfg.computed_end;
+    if (full_cfg) {
+        emit_cfg_json(out, &fcopy, &cfg);
+    } else {
+        buf_ch(out, '{');
+        int first = 1;
+        buf_dec_field(out, "schema_version", 1, &first);
+        buf_hex_field(out, "addr", fcopy.addr, &first);
+        uint64_t fend = cfg.computed_end > fcopy.end ? cfg.computed_end : fcopy.end;
+        if (fend) {
+            buf_hex_field(out, "end", fend, &first);
+            buf_hex_field(out, "size", fend - fcopy.addr, &first);
+        }
+        buf_key(out, "name", &first);
+        emit_func_name(out, &fcopy);
+        if (fcopy.name && fcopy.name_len)
+            emit_demangled_field(out, fcopy.name, fcopy.name_len, &first);
+        buf_bool_field(out, "symbol", fcopy.name != NULL && fcopy.name_len > 0, &first);
+        emit_sources(out, fcopy.source, &first);
+        buf_dec_field(out, "blocks", cfg.nblocks, &first);
+        buf_dec_field(out, "instructions", cfg.ninsns, &first);
+        buf_dec_field(out, "bytes", cfg.bytes_decoded, &first);
+        uint64_t edge_count = 0;
+        for (size_t i = 0; i < cfg.nblocks; ++i)
+            edge_count += cfg.blocks[i].succ_count;
+        for (size_t i = 0; i < cfg.njtables; ++i)
+            edge_count += cfg.jtables[i].count;
+        buf_dec_field(out, "edges", edge_count, &first);
+        buf_dec_field(out, "calls", cfg.ncalls, &first);
+        buf_dec_field(out, "jump_tables", cfg.njtables, &first);
+        buf_key(out, "call_targets", &first);
+        emit_calls(out, &cfg);
+        buf_key(out, "stop_reason", &first);
+        buf_json_cstr(out, cfg.stop_reason, strlen(cfg.stop_reason));
+        buf_bool_field(out, "indirect_calls", cfg.has_indirect_call, &first);
+        buf_bool_field(out, "unresolved_jumps", cfg.has_unresolved_jump, &first);
+        buf_ch(out, '}');
+    }
+    cfg_free(&cfg);
+    return AN_OK;
+}
+
+typedef struct {
+    uint64_t addr;
+    int depth;
+    const uint8_t *name;
+    size_t name_len;
+    uint8_t has_symbol;
+    uint8_t import;
+    uint8_t resolved;
+} GraphNode;
+
+typedef struct {
+    uint64_t from;
+    uint64_t to;
+    uint64_t site;
+    uint8_t has_target;
+    uint8_t tail;
+    uint8_t import;
+    const uint8_t *name;
+    size_t name_len;
+} GraphEdge;
+
+static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uint64_t limit)
+{
+    if (depth == 0) depth = 1;
+    if (depth > AN_MAX_CALLGRAPH_DEPTH) depth = AN_MAX_CALLGRAPH_DEPTH;
+    if (limit == 0) limit = 256;
+    if (limit > 2048) limit = 2048;
+    RexFunc rootf;
+    if (!fast_resolve_func(start_va, &rootf, 1))
+        return AN_ERR_NOT_FOUND;
+    uint64_t root_va = rootf.addr;
+    GraphNode nodes[2048];
+    GraphEdge edges[8192];
+    size_t nnodes = 0, nedges = 0;
+    int truncated = 0;
+    memset(&nodes[0], 0, sizeof nodes[0]);
+    nodes[0].addr = root_va;
+    nodes[0].depth = 0;
+    nodes[0].name = rootf.name;
+    nodes[0].name_len = rootf.name_len;
+    nodes[0].has_symbol = rootf.name != NULL && rootf.name_len > 0;
+    nodes[0].import = (rootf.source & FUNC_SRC_PLT) != 0;
+    nodes[0].resolved = 1;
+    nnodes = 1;
+    for (size_t i = 0; i < nnodes; ++i) {
+        GraphNode node = nodes[i];
+        if (node.import || node.depth >= (int)depth)
+            continue;
+        RexFunc fcopy;
+        if (!fast_resolve_func(node.addr, &fcopy, 1))
+            continue;
+        CFG cfg;
+        if (!cfg_parse(fcopy.addr, fcopy.end, &cfg)) {
+            cfg_free(&cfg);
+            continue;
+        }
+        for (size_t ci = 0; ci < cfg.ncalls; ++ci) {
+            const RCall *c = &cfg.calls[ci];
+            if (nedges >= sizeof edges / sizeof edges[0]) {
+                truncated = 1;
+                break;
+            }
+            GraphEdge e;
+            memset(&e, 0, sizeof e);
+            e.from = node.addr;
+            e.site = c->site;
+            e.tail = c->tail;
+            if (c->direct && c->target) {
+                e.has_target = 1;
+                e.to = c->target;
+                int found = -1;
+                for (size_t ni = 0; ni < nnodes; ++ni) {
+                    if (nodes[ni].addr == e.to && !nodes[ni].import) { found = (int)ni; break; }
+                }
+                if (found < 0) {
+                    if (nnodes >= limit || nnodes >= 2048) {
+                        truncated = 1;
+                    } else {
+                        GraphNode *nn = &nodes[nnodes++];
+                        memset(nn, 0, sizeof *nn);
+                        nn->addr = e.to;
+                        nn->depth = node.depth + 1;
+                    }
+                }
+            } else if (c->import && c->name) {
+                e.has_target = 1;
+                e.to = c->target;
+                e.import = 1;
+                e.name = c->name;
+                e.name_len = c->name_len;
+                int found = -1;
+                for (size_t ni = 0; ni < nnodes; ++ni) {
+                    if (nodes[ni].addr == e.to && nodes[ni].import) { found = (int)ni; break; }
+                }
+                if (found < 0) {
+                    if (nnodes >= limit || nnodes >= 2048) {
+                        truncated = 1;
+                    } else {
+                        GraphNode *nn = &nodes[nnodes++];
+                        memset(nn, 0, sizeof *nn);
+                        nn->addr = e.to;
+                        nn->depth = node.depth + 1;
+                        nn->name = c->name;
+                        nn->name_len = c->name_len;
+                        nn->has_symbol = 1;
+                        nn->import = 1;
+                        nn->resolved = 1;
+                    }
+                }
+            }
+            edges[nedges++] = e;
+        }
+        cfg_free(&cfg);
+    }
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "root", root_va, &first);
+    buf_dec_field(out, "depth", depth, &first);
+    buf_key(out, "nodes", &first);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < nnodes; ++i) {
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int nf = 1;
+        buf_hex_field(out, "addr", nodes[i].addr, &nf);
+        buf_dec_field(out, "depth", (uint64_t)nodes[i].depth, &nf);
+        if (nodes[i].import) {
+            buf_key(out, "name", &nf);
+            if (nodes[i].name && nodes[i].name_len)
+                buf_json_str(out, nodes[i].name, nodes[i].name_len);
+            else
+                buf_lit(out, "\"\"");
+            buf_bool_field(out, "symbol", nodes[i].has_symbol, &nf);
+            buf_bool_field(out, "import", 1, &nf);
+        } else {
+            RexFunc nf_func;
+            if (fast_resolve_func(nodes[i].addr, &nf_func, 1)) {
+                buf_key(out, "name", &nf);
+                emit_func_name(out, &nf_func);
+                buf_bool_field(out, "symbol", nf_func.name != NULL && nf_func.name_len > 0, &nf);
+                if (nf_func.source & FUNC_SRC_PLT)
+                    buf_bool_field(out, "import", 1, &nf);
+            } else {
+                buf_key(out, "name", &nf);
+                RexFunc synthetic = { .addr = nodes[i].addr };
+                emit_func_name(out, &synthetic);
+                buf_bool_field(out, "symbol", 0, &nf);
+            }
+        }
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_key(out, "edges", &first);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < nedges; ++i) {
+        const GraphEdge *e = &edges[i];
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int ef = 1;
+        buf_hex_field(out, "from", e->from, &ef);
+        if (e->has_target) buf_hex_field(out, "to", e->to, &ef);
+        buf_hex_field(out, "site", e->site, &ef);
+        buf_key(out, "kind", &ef);
+        if (e->import) {
+            buf_json_cstr(out, e->tail ? "tail_import_call" : "import_call",
+                          e->tail ? 16 : 11);
+            if (e->name) {
+                buf_key(out, "name", &ef);
+                buf_json_str(out, e->name, e->name_len);
+            }
+        } else if (!e->has_target) {
+            buf_json_cstr(out, "indirect", 8);
+        } else if (e->tail) {
+            buf_json_cstr(out, "tail_call", 9);
+        } else {
+            buf_json_cstr(out, "call", 4);
+        }
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_bool_field(out, "truncated", truncated, &first);
+    buf_ch(out, '}');
+    return AN_OK;
+}
+

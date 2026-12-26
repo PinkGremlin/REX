@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- External `.gnu_debuglink` debug-info loading with CRC32 verification,
+  DWARF range-list decoding, inline call-site DIEs, and stack-local/return-cast
+  recovery in heuristic pseudocode.
+- Stripped-binary coverage analysis (`analyze`) with bounded linear
+  executable-segment sweeps, `endbr64`/call-target discovery, Itanium C++ and
+  legacy Rust demangling, RTTI/vtable recovery from symbols or relocations,
+  and FLIRT-style normalized function signatures (`sig make`/`match`).
+- Split the static engine into a unity build of subsystem `.inc` files under
+  `src/native/analysis/` while preserving single-translation-unit inlining and
+  fast-path latency.
 - Static ELF analysis engine (`src/native/analysis.c`) with paginated
   `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt`, `bytes`,
   `search` and `wstrings` queries, exposed through both CLI and MCP with
