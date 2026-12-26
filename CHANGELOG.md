@@ -82,6 +82,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Performance
 
+- Added `bench/features.py` for repeatable first-answer and whole-binary
+  analysis benchmarks. Current pinned checks on `a456a4d` show no regression
+  on `bench/run.py` traversals and sub-millisecond static first pages (`funcs`
+  0.53 ms on `perf`, 0.86 ms on `libLLVM.so`; `func`/`cfg`/`callgraph` ~0.45 ms;
+  `dwarf`/`line`/`inline` ~0.3 ms; `decompile` ~0.43 ms). Whole-binary
+  `analyze`/`funcs --discover` are bounded at ~0.3-0.4 s on `build/rex`, and
+  `refs` remains a whole-executable sweep (~7 ms on `ls`, ~189 ms on `perf`).
 - Paired against `v0.1.0` on the same host: CLI first answers improved
   1.08-1.17x; full `libLLVM.so` MCP traversals improved up to 1.9x for strings,
   1.23x for symbols, 1.51x for imports and 1.13x for functions.

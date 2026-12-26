@@ -317,22 +317,33 @@ locally in `bench/results/report.md` (ignored by Git).
 
 | Workload | REX | GNU binutils | LLVM |
 |---|---:|---:|---:|
-| `inspect` own binary | 0.22 ms | 2.55 ms (`readelf`) | 4.34 ms (`llvm-readelf`) |
-| `inspect` `/usr/bin/perf` | 0.22 ms | 2.51 ms | 4.48 ms |
-| 128-instruction entry disassembly | 0.39 ms | 3.37 ms (`objdump`) | 7.95 ms (`llvm-objdump`) |
-| Full sections, `libLLVM.so` | 0.61 ms | 3.98 ms | 5.76 ms |
-| Full symbols, `libLLVM.so` | 67.4 ms | 128.8 ms | 198.6 ms |
-| Full imports, `libLLVM.so` | 1.07 ms | 11.2 ms (`nm`) | — |
-| Full strings, `libLLVM.so` | 314 ms | 1,021 ms (`strings`) | 385 ms (`llvm-strings`) |
-| First 16 symbols, `perf` | 0.30 ms | 14.8 ms full table | 45.9 ms full table |
+| `inspect` own binary | 0.24 ms | 2.43 ms (`readelf`) | 4.64 ms (`llvm-readelf`) |
+| `inspect` `/usr/bin/perf` | 0.23 ms | 2.42 ms | 4.55 ms |
+| 128-instruction entry disassembly | 0.42 ms | 3.58 ms (`objdump`) | 8.26 ms (`llvm-objdump`) |
+| Full sections, `libLLVM.so` | 0.42 ms | 3.92 ms | 5.38 ms |
+| Full symbols, `libLLVM.so` | 68.4 ms | 127.6 ms | 195.5 ms |
+| Full imports, `libLLVM.so` | 0.99 ms | 9.63 ms (`nm`) | — |
+| Full strings, `libLLVM.so` | 310 ms | 1,020 ms (`strings`) | 382 ms (`llvm-strings`) |
+| First 16 symbols, `perf` | 0.29 ms | 14.5 ms full table | 43.6 ms full table |
 
 These are the current pinned results from `python3 bench/run.py --runs 3` on
-commit `4518307` (medians, warm page cache). Static-analysis first pages
-preserve the same bounded approach: on the same host, `funcs /usr/bin/perf
---limit 16` returns in about 0.6 ms, `func`/`cfg` for a `perf` function in
-about 0.58-0.65 ms, and the first `funcs` page on `libLLVM.so` in about
-1.0 ms. `decompile` and `refs` are bounded by function size, line caps, result
-limits and the 64 MiB pointer-scan budget.
+commit `a456a4d` (medians, warm page cache). The analysis additions did not
+regress the pre-existing paths: full `libLLVM.so` traversals remain at
+0.42 / 68.4 / 0.99 / 310 ms for sections / symbols / imports / strings.
+
+New static-analysis first answers remain sub-millisecond in the local
+`python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.53 ms and on
+`libLLVM.so` ~0.86 ms, `func` ~0.47 ms, `cfg` ~0.44 ms, `callgraph` ~0.45 ms,
+`analyze` on a small fixture ~0.55 ms, `line` ~0.29 ms, `dwarf` ~0.28 ms,
+`inline` ~0.27 ms, `decompile` ~0.43 ms, `demangle` ~0.31 ms, and `vtables`
+~0.35 ms. Whole-binary operations are bounded but intentionally heavier:
+`analyze ./build/rex` ~416 ms and `funcs --discover ./build/rex` ~313 ms
+(recursive discovery of 745 additional stripped functions). `refs` is a
+whole-executable operand sweep plus data-reference scan: ~189 ms on `/usr/bin/perf`
+(3 MB `.text`) and ~7 ms on `/usr/bin/ls`; use `function_cfg`/`references` per
+function or a fixture-sized target when latency matters. `decompile` and `refs`
+remain bounded by function size, line caps, result limits and the 64 MiB
+pointer-scan budget.
 
 | Static `funcs` path | Before optimization | Current | Gain |
 |---|---:|---:|---:|
@@ -358,6 +369,7 @@ Run the comparison harness and profiler yourself:
 
 ```sh
 python3 bench/run.py --runs 3
+python3 bench/features.py --runs 15 --slow-runs 3
 blood build --release --symbols -o build/rex-profile
 python3 bench/profile.py --target /usr/lib/libLLVM.so.23.1 --view strings --view symbols --limit 4096
 ```
