@@ -1,0 +1,7 @@
+# Default owner for all paths and review routing.
+* @PinkGremlin
+
+# Release, security, and CI configuration require maintainer review.
+/.github/ @PinkGremlin
+/tools/ @PinkGremlin
+/vendor/ @PinkGremlin

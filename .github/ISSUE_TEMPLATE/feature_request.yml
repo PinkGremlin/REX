@@ -1,0 +1,68 @@
+name: Feature request
+description: Suggest a capability or improvement for REX.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the analysis problem you want REX to solve. Explain the evidence or workflow you need, not only a command name.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - ELF parsing and validation
+        - Address and file-offset mapping
+        - Disassembly
+        - Cross-reference scanning
+        - Symbols, strings, or catalog views
+        - CLI
+        - MCP server
+        - Static build or tooling
+        - Documentation or benchmarks
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to learn or do, and why is it difficult today?
+      placeholder: When analyzing a stripped PIE binary, I need ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the result shape, command, or tool behavior you would find useful.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing tools or workarounds you use, and why they are insufficient.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Example inputs, expected output, performance requirements, or related issues.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and did not find an existing request.
+          required: true

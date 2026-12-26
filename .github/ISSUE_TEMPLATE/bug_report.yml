@@ -1,0 +1,97 @@
+name: Bug report
+description: Report a problem in REX CLI, MCP server, parsing, decoding, or documentation.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please do not include vulnerability details, secrets, or third-party sensitive data here. Report security issues privately using the link on the new issue page.
+
+  - type: input
+    id: rex_version
+    attributes:
+      label: REX version or commit
+      description: Output of `rex --version` or the commit hash you tested.
+      placeholder: e.g. 0.1.0 or 9e5999b
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build_type
+    attributes:
+      label: Build type
+      description: Output of `file build/rex` if you know it.
+      options:
+        - Statically linked
+        - Dynamically linked (glibc)
+        - Prebuilt release binary
+        - Unsure
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, kernel, libc, Clang, and Blood versions where applicable.
+      placeholder: Arch Linux, kernel 7.3, glibc 2.44, Clang 23, Blood 0.0.23
+    validations:
+      required: false
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or MCP request
+      description: The exact CLI invocation or MCP tool call, including relevant arguments.
+      render: shell
+      placeholder: ./build/rex inspect ./program --json
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect REX to return or do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What did REX return or do instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include a minimal file, fixture, or exact sequence when possible.
+      placeholder: |
+        1. Build or obtain test binary ...
+        2. Run ./build/rex ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Paste stdout, stderr, or MCP response. Do not include secrets.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: This report does not contain vulnerability details, secrets, or third-party sensitive data.
+          required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/PinkGremlin/REX/security/advisories/new
+    about: Report security issues privately. Do not open a public issue with vulnerability details.
+  - name: Read the usage and MCP setup
+    url: https://github.com/PinkGremlin/REX/blob/master/README.md
+    about: Check build instructions, CLI commands, MCP setup, and known limits before filing an issue.

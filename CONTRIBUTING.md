@@ -4,6 +4,9 @@ Thanks for helping improve REX. Keep changes focused on evidence the engine
 can actually observe, keep output bounded, and preserve the parity between the
 CLI and MCP interfaces.
 
+By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions are accepted under the [Apache License 2.0](LICENSE).
+
 ## Development setup
 
 Requirements:
@@ -103,6 +106,7 @@ Python 3 and optional `perf`.
 - Include tests or a clear justification when a change is docs-only.
 - Do not commit `build/`, `bench/results/`, `package.lock`, `opencode.json`,
   `.vscode/`, or local plan files; they are intentionally ignored.
+- Add user-visible changes under `[Unreleased]` in `CHANGELOG.md`.
 - Describe the commands you ran in the pull request, including whether the
   static build and native tests passed.
 

@@ -7,6 +7,7 @@
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-5b4b8a?style=flat-square"></a>
   <img alt="Linux x86-64" src="https://img.shields.io/badge/platform-Linux%20x86--64-2f6f44?style=flat-square">
   <img alt="CLI and MCP" src="https://img.shields.io/badge/interface-CLI%20%2B%20MCP-0b5cad?style=flat-square">
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/license-Apache%202.0-d22128?style=flat-square"></a>
   <img alt="Pre-1.0" src="https://img.shields.io/badge/status-pre--1.0-c46a00?style=flat-square">
 </p>
 
@@ -31,6 +32,8 @@ never executes the input.
 - [Testing](#testing)
 - [Security](#security)
 - [Contributing](#contributing)
+- [Changelog](#changelog)
+- [License](#license)
 - [Scope and limits](#scope-and-limits)
 
 ## Highlights
@@ -273,8 +276,24 @@ Do not include vulnerability details in a public issue or pull request. See
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, repository layout, review
-checklist, benchmark expectations and the finish gates. Keep changes bounded,
-preserve evidence and uncertainty in results, and keep CLI/MCP parity intact.
+checklist, benchmark expectations and the finish gates. Community
+participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Keep
+changes bounded, preserve evidence and uncertainty in results, and keep
+CLI/MCP parity intact. Bug and feature forms are available through GitHub
+Issues; security reports must use private vulnerability reporting.
+
+## Changelog
+
+Release notes and notable changes are tracked in
+[CHANGELOG.md](CHANGELOG.md). Versioned release notes live under
+`docs/releases/`.
+
+## License
+
+REX is licensed under the [Apache License, Version 2.0](LICENSE). Vendored
+Capstone headers and archive are distributed under their BSD 3-Clause license;
+see [vendor/capstone/LICENSE.TXT](vendor/capstone/LICENSE.TXT) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Scope and limits
 
