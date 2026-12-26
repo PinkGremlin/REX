@@ -2,9 +2,12 @@
 /[Pp][Ll][Aa][Nn].md
 /.vscode/
 /opencode.json
+benchmark/
 
 # Generated artifacts
 /build/
 /.cache/
 /bench/results/
 *.lock
+__pycache__/
+*.pyc
