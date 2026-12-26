@@ -49,7 +49,7 @@ never executes the input.
 | Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
-| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus recursive stripped-binary call/immediate/`endbr64` discovery (`analyze`/`funcs --discover`), normalized disjoint boundaries, paged CFG, switch jump tables, call graph and reverse `callers` |
+| Functions and CFG | Discovery from symbols/FDEs/entry/init arrays/PLT plus recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, cross-block jump-table recovery, paged CFG, call graph and reverse `callers` |
 | References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
@@ -299,9 +299,17 @@ call/immediate/endbr targets and reports `discovered_functions`,
 `immediate_targets` and `discovery_limited`; one-shot CLI users can request the
 same expanded inventory with `funcs --discover` or MCP `list_functions` with
 `discover:true`. Discovered bounds are normalized so the sorted function table is
-disjoint: a function's effective end is clamped to the next recovered start,
-direct call targets bound CFG traversal, and tail jumps to another function are
-recorded as tail calls instead of being absorbed into the caller. Cold
+disjoint and covers every executable section continuously: verified alignment
+padding (NOP/`int3`/zero bytes) between functions is absorbed into the preceding
+function range, while any remaining non-padding gap is recursively scanned and
+promoted to a `sources:["gap"]` function. Direct call targets from the linear
+sweep seed discovery even when their callers are in cold/unreachable partitions,
+static `.init_array`/`.fini_array` entries are collected for non-dynamic
+executables, and byte/word-bounded jump tables (`movzx`/`and`) are recovered with
+cross-block register/index propagation (preserving callee-saved bases over calls).
+Constant immediates and internal IBT `endbr64` landing pads are rejected as
+false function starts. `analyze` reports the same `discovered_functions` count
+regardless of whether function queries expanded the table first. Cold
 `func`/`cfg`/`decompile` queries on addresses without symbol/FDE coverage expand
 the discovered table before resolving, so results no longer change after
 `analyze`. `function_info` caps its `call_targets` list at 128 entries and
@@ -351,13 +359,14 @@ not an algorithmic regression.
 New static-analysis first answers remain sub-millisecond in the local
 `python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.57 ms and on
 `libLLVM.so` ~0.92 ms, `func` ~0.48 ms, `cfg` ~0.46 ms, `callgraph` ~0.45 ms,
-`analyze` on a small fixture ~0.55 ms, `line` ~0.27 ms, `dwarf` ~0.27 ms,
-`inline` ~0.26 ms, `decompile` ~0.43 ms, paged `decompile` ~0.45 ms, resumed
-`decompile` ~0.44 ms, `decompile-all` ~0.60 ms, paged `cfg` ~0.38 ms,
-`callers` on a fixture ~0.43 ms, `demangle` ~0.27 ms, and `vtables`
+`analyze` on a small fixture ~0.54 ms, `line` ~0.25 ms, `dwarf` ~0.26 ms,
+`inline` ~0.29 ms, `decompile` ~0.39 ms, paged `decompile` ~0.42 ms, resumed
+`decompile` ~0.40 ms, `decompile-all` ~0.68 ms, paged `cfg` ~0.45 ms,
+`callers` on a fixture ~0.45 ms, `demangle` ~0.26 ms, and `vtables`
 ~0.35 ms. Whole-binary operations are bounded but intentionally heavier:
-`analyze ./build/rex` ~345 ms and `funcs --discover ./build/rex` ~348 ms
-(recursive discovery of 781 additional stripped functions). `refs` is a
+`analyze ./build/rex` ~655 ms and `funcs --discover ./build/rex` ~658 ms
+(complete recovery of 2,524 functions and 100% of `.text`, including gap
+scanning and cross-block jump-table resolution). `refs` is a
 whole-executable operand sweep plus data-reference scan: ~189 ms on `/usr/bin/perf`
 (3 MB `.text`) and ~7 ms on `/usr/bin/ls`; `callers` is likewise a linear
 executable sweep (~104 ms on `build/rex` after analysis, plus one-time
@@ -365,12 +374,15 @@ discovery on cold stripped queries). Use paged `function_cfg`/`decompile`,
 `references`/`callers` with limits, or a fixture-sized target when latency
 matters. `decompile` pages stay bounded by the 8,192-line page cap; `cfg`
 stays bounded by the default 128-block page; `refs` stays within the 64 MiB
-pointer-scan budget. Structured decompilation keeps fixture pages around
-0.4 ms; in an analyzed MCP session a paged slice of the ~4.8k-line stripped
-dispatcher takes ~10-15 ms because the whole structured body is recovered
-before slicing. On a cold stripped binary, the first query for an address
-outside symbol/FDE coverage pays the one-time recursive discovery cost so
-boundaries match the post-`analyze` state.
+pointer-scan budget. Coverage checks on `build/rex` report 0 uncovered `.text`
+bytes, 0 overlaps, 0 missing direct-call targets, and 33/33 `"usage: rex"`
+references attributed to `sub_43afc0`. Structured decompilation keeps fixture
+pages around 0.4 ms; in an analyzed MCP session the fully recovered
+2,053-block / 9,562-insn stripped dispatcher takes ~15 ms for a paged
+`function_cfg` and ~44 ms for a 512-line `decompile` page because its complete
+structured body (10,621 lines) is recovered before slicing. On a cold stripped
+binary, the first query for an address outside symbol/FDE coverage pays the
+one-time recursive discovery cost so boundaries match the post-`analyze` state.
 
 | Static `funcs` path | Before optimization | Current | Gain |
 |---|---:|---:|---:|
