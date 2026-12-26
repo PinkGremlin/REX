@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Decompile line slicing and pagination (`line_start`, `line_limit`, `next_line`,
+  `lines_emitted`, `total_lines`) plus bulk `decompile-all`/MCP `decompile_all`
+  function pages, CFG block pagination (`cursor`/`limit`, `blocks_total`,
+  `blocks_offset`, `blocks_emitted`, `blocks_truncated`, `next_cursor`,
+  default 128 blocks), and first-class reverse `callers` direct call/tail-jump
+  queries with caller attribution and cursor pagination.
+- Decompiler now annotates RIP-relative/string literals and printable immediate
+  constants, infers `void*` parameter hints from dereferences, handles common
+  `vmov*` AVX moves, `vzeroupper` and `shrx`, and keeps explicit `asm()`
+  fallbacks for unsupported instructions.
 - Recursive stripped-binary function discovery from entry/init/PLT/symbol seeds:
   follows direct calls and executable immediate/RIP-relative targets, adds
   discovered functions (including entry-passed `main`) to the shared function
@@ -80,8 +90,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `funcs` latency down to the 0.x ms range on `perf` and around 1 ms on
   `libLLVM.so`.
 
+### Changed
+
+- Normalized discovered function bounds: sorted function entries are disjoint
+  and clamped to the next recovered start, CFG traversal treats direct call
+  starts as function boundaries and stops tail jumps into other functions, and
+  internal code pointers inside known FDEs are no longer promoted to functions.
+  Cold `func`/`cfg`/`decompile` queries on stripped non-FDE addresses expand
+  discovered functions before resolving, removing order-dependent results
+  before/after `analyze` (on `build/rex`: 220 overlaps -> 0 and absurd spans
+  removed).
+
 ### Fixed
 
+- Fixed order-dependent cold function resolution: querying a mid-function
+  address in a stripped non-FDE region no longer synthesizes a fake function at
+  that exact address with `sources:["address"]`; it resolves to the recovered
+  containing function with normalized bounds.
 - Fixed an MCP server segfault when a raw query (`search`/`wstrings`) ran
   before an ELF query on the same path in a fresh server session. Raw queries
   left lazy header flags unset while marking them loaded, so the next ELF query
@@ -95,12 +120,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Performance
 
 - Added `bench/features.py` for repeatable first-answer and whole-binary
-  analysis benchmarks. Current pinned checks on `a456a4d` show no regression
-  on `bench/run.py` traversals and sub-millisecond static first pages (`funcs`
-  0.53 ms on `perf`, 0.86 ms on `libLLVM.so`; `func`/`cfg`/`callgraph` ~0.45 ms;
-  `dwarf`/`line`/`inline` ~0.3 ms; `decompile` ~0.43 ms). Whole-binary
-  `analyze`/`funcs --discover` are bounded at ~0.3-0.4 s on `build/rex`, and
-  `refs` remains a whole-executable sweep (~7 ms on `ls`, ~189 ms on `perf`).
+  analysis benchmarks, including paged CFG/decompile, resumed decompile,
+  `decompile_all` and `callers`. Current pinned checks on `5a65313` show
+  sub-millisecond first pages (`funcs` 0.57 ms on `perf`, 0.92 ms on
+  `libLLVM.so`; `func`/`cfg`/`callgraph` ~0.45-0.48 ms; `dwarf`/`line`/`inline`
+  ~0.27 ms; `decompile` 0.41 ms, page 0.40 ms, resume 0.39 ms; `decompile-all`
+  0.59 ms; paged `cfg` 0.39 ms; fixture `callers` 0.43 ms) and no regression on
+  `bench/run.py` traversals (`inspect` 0.22-0.28 ms, 128-insn disasm 0.43 ms,
+  full `libLLVM.so` sections/symbols/imports/strings 0.51/72/1.25/327 ms).
+  Whole-binary `analyze`/`funcs --discover` are bounded at ~345-348 ms on
+  `build/rex`; `refs` remains a whole-executable sweep (~7 ms on `ls`, ~189 ms
+  on `perf`) and `callers` ~104 ms on `build/rex` after analysis. Per-page
+  `function_cfg`/`decompile` on a large stripped function are ~4.8/5.5 ms in an
+  analyzed MCP session; cold non-FDE resolution pays one-time discovery.
 - Paired against `v0.1.0` on the same host: CLI first answers improved
   1.08-1.17x; full `libLLVM.so` MCP traversals improved up to 1.9x for strings,
   1.23x for symbols, 1.51x for imports and 1.13x for functions.

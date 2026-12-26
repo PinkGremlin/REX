@@ -49,11 +49,11 @@ never executes the input.
 | Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
-| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus recursive stripped-binary call/immediate/`endbr64` discovery (`analyze`/`funcs --discover`), CFG, switch jump tables and call graph |
+| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus recursive stripped-binary call/immediate/`endbr64` discovery (`analyze`/`funcs --discover`), normalized disjoint boundaries, paged CFG, switch jump tables, call graph and reverse `callers` |
 | References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
-| Pseudocode | Heuristic C-like decompilation with per-line VA provenance, DWARF names/types, stack-local recovery, switch statements and return casts |
+| Pseudocode | Heuristic C-like decompilation with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, switch statements, string/immediate annotations and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -125,10 +125,10 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
 | `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
-| `list_functions`, `function_info`, `function_cfg`, `callgraph` | Discovered functions, per-function summaries, recovered CFGs and bounded direct call graph |
+| `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
 | `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
 | `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
-| `line`, `dwarf`, `decompile`, `inline` | DWARF line lookup, DWARF units/types/variables/ranges/locations, heuristic C-like pseudocode and reconstructed inlined call frames |
+| `line`, `dwarf`, `decompile`, `decompile_all`, `inline` | DWARF line lookup, DWARF units/types/variables/ranges/locations, pageable heuristic C-like pseudocode (single function or function pages) and reconstructed inlined call frames |
 | `analyze`, `vtables`, `demangle`, `signatures` | Bounded whole-binary coverage stats, C++ RTTI/vtables, symbol demangling and signature make/match |
 
 Legacy `browse_elf` symbol/function/import views reflect ELF symbol tables and return
@@ -186,15 +186,18 @@ and `search` for server-side string/byte/symbol lookup.
 # Functions, CFG, call graph and references
 ./build/rex funcs ./program --limit 16
 ./build/rex func ./program --va 0x401000
-./build/rex cfg ./program --va 0x401000
+./build/rex cfg ./program --va 0x401000 --limit 128
 ./build/rex callgraph ./program --va 0x401000 --depth 2 --limit 64
+./build/rex callers ./program --va 0x401000 --limit 32
 ./build/rex refs ./program --va 0x401000 --limit 32
 
 # Debug information, types and heuristic pseudocode
 ./build/rex line ./program --va 0x401000
 ./build/rex dwarf ./program --name Point --limit 16
 ./build/rex inline ./program --va 0x401000
-./build/rex decompile ./program --va 0x401000
+./build/rex decompile ./program --va 0x401000 --line-limit 512
+./build/rex decompile ./program --va 0x401000 --line-start 512 --line-limit 512
+./build/rex decompile-all ./program --limit 4 --line-limit 128
 
 # Stripped coverage, RTTI/vtables, demangling and signatures
 ./build/rex analyze ./program
@@ -295,10 +298,23 @@ unit call overhead while avoiding a single 10k-line source file.
 call/immediate/endbr targets and reports `discovered_functions`,
 `immediate_targets` and `discovery_limited`; one-shot CLI users can request the
 same expanded inventory with `funcs --discover` or MCP `list_functions` with
-`discover:true`. `function_info` caps its `call_targets` list at 128 entries and
-sets `call_targets_truncated` when more exist. `summary` detects stripped-static
-stack canaries by scanning `fs:0x28` canary load/subtract instruction patterns
-when symbol-based detection is unavailable.
+`discover:true`. Discovered bounds are normalized so the sorted function table is
+disjoint: a function's effective end is clamped to the next recovered start,
+direct call targets bound CFG traversal, and tail jumps to another function are
+recorded as tail calls instead of being absorbed into the caller. Cold
+`func`/`cfg`/`decompile` queries on addresses without symbol/FDE coverage expand
+the discovered table before resolving, so results no longer change after
+`analyze`. `function_info` caps its `call_targets` list at 128 entries and
+sets `call_targets_truncated` when more exist. `function_cfg` pages blocks
+(default 128) using `cursor`/`limit` and emits `blocks_total`,
+`blocks_offset`, `blocks_emitted`, `blocks_truncated` and `next_cursor`.
+`decompile` returns default-bounded pages (up to 8,192 lines) with `line_start`,
+`line_limit`, `lines_emitted`, `next_line` and `total_lines`; `decompile_all`
+pages through functions and caps each function with `line_limit`. `callers`
+reports direct call/tail-jump sites with caller attribution and cursor
+pagination. `summary` detects stripped-static stack canaries by scanning
+`fs:0x28` canary load/subtract instruction patterns when symbol-based detection
+is unavailable.
 
 The static analysis engine in `src/native/analysis/` is also demand-driven:
 a `funcs` page merges sorted `.eh_frame_hdr`, PLT, seed and symbol starts with
@@ -317,33 +333,41 @@ locally in `bench/results/report.md` (ignored by Git).
 
 | Workload | REX | GNU binutils | LLVM |
 |---|---:|---:|---:|
-| `inspect` own binary | 0.24 ms | 2.43 ms (`readelf`) | 4.64 ms (`llvm-readelf`) |
-| `inspect` `/usr/bin/perf` | 0.23 ms | 2.42 ms | 4.55 ms |
-| 128-instruction entry disassembly | 0.42 ms | 3.58 ms (`objdump`) | 8.26 ms (`llvm-objdump`) |
-| Full sections, `libLLVM.so` | 0.42 ms | 3.92 ms | 5.38 ms |
-| Full symbols, `libLLVM.so` | 68.4 ms | 127.6 ms | 195.5 ms |
-| Full imports, `libLLVM.so` | 0.99 ms | 9.63 ms (`nm`) | — |
-| Full strings, `libLLVM.so` | 310 ms | 1,020 ms (`strings`) | 382 ms (`llvm-strings`) |
-| First 16 symbols, `perf` | 0.29 ms | 14.5 ms full table | 43.6 ms full table |
+| `inspect` own binary | 0.28 ms | 2.67 ms (`readelf`) | 4.90 ms (`llvm-readelf`) |
+| `inspect` `/usr/bin/perf` | 0.22 ms | 2.43 ms | 5.30 ms |
+| 128-instruction entry disassembly | 0.43 ms | 3.77 ms (`objdump`) | 8.38 ms (`llvm-objdump`) |
+| Full sections, `libLLVM.so` | 0.51 ms | 4.07 ms | 5.70 ms |
+| Full symbols, `libLLVM.so` | 72.0 ms | 137.4 ms | 201.7 ms |
+| Full imports, `libLLVM.so` | 1.25 ms | 10.5 ms (`nm`) | — |
+| Full strings, `libLLVM.so` | 327 ms | 1,108 ms (`strings`) | 404 ms (`llvm-strings`) |
+| First 16 symbols, `perf` | 0.28 ms | 15.2 ms full table | 47.7 ms full table |
 
 These are the current pinned results from `python3 bench/run.py --runs 3` on
-commit `a456a4d` (medians, warm page cache). The analysis additions did not
-regress the pre-existing paths: full `libLLVM.so` traversals remain at
-0.42 / 68.4 / 0.99 / 310 ms for sections / symbols / imports / strings.
+commit `5a65313` (medians, warm page cache). Full `libLLVM.so` traversals are
+0.51 / 72.0 / 1.25 / 327 ms for sections / symbols / imports / strings; the
+small variation from the previous run is benchmark noise on the shared host,
+not an algorithmic regression.
 
 New static-analysis first answers remain sub-millisecond in the local
-`python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.53 ms and on
-`libLLVM.so` ~0.86 ms, `func` ~0.47 ms, `cfg` ~0.44 ms, `callgraph` ~0.45 ms,
-`analyze` on a small fixture ~0.55 ms, `line` ~0.29 ms, `dwarf` ~0.28 ms,
-`inline` ~0.27 ms, `decompile` ~0.43 ms, `demangle` ~0.31 ms, and `vtables`
+`python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.57 ms and on
+`libLLVM.so` ~0.92 ms, `func` ~0.48 ms, `cfg` ~0.46 ms, `callgraph` ~0.45 ms,
+`analyze` on a small fixture ~0.55 ms, `line` ~0.27 ms, `dwarf` ~0.27 ms,
+`inline` ~0.26 ms, `decompile` ~0.41 ms, paged `decompile` ~0.40 ms, resumed
+`decompile` ~0.39 ms, `decompile-all` ~0.59 ms, paged `cfg` ~0.39 ms,
+`callers` on a fixture ~0.43 ms, `demangle` ~0.27 ms, and `vtables`
 ~0.35 ms. Whole-binary operations are bounded but intentionally heavier:
-`analyze ./build/rex` ~416 ms and `funcs --discover ./build/rex` ~313 ms
-(recursive discovery of 745 additional stripped functions). `refs` is a
+`analyze ./build/rex` ~345 ms and `funcs --discover ./build/rex` ~348 ms
+(recursive discovery of 781 additional stripped functions). `refs` is a
 whole-executable operand sweep plus data-reference scan: ~189 ms on `/usr/bin/perf`
-(3 MB `.text`) and ~7 ms on `/usr/bin/ls`; use `function_cfg`/`references` per
-function or a fixture-sized target when latency matters. `decompile` and `refs`
-remain bounded by function size, line caps, result limits and the 64 MiB
-pointer-scan budget.
+(3 MB `.text`) and ~7 ms on `/usr/bin/ls`; `callers` is likewise a linear
+executable sweep (~104 ms on `build/rex` after analysis, plus one-time
+discovery on cold stripped queries). Use paged `function_cfg`/`decompile`,
+`references`/`callers` with limits, or a fixture-sized target when latency
+matters. `decompile` pages stay bounded by the 8,192-line page cap; `cfg`
+stays bounded by the default 128-block page; `refs` stays within the 64 MiB
+pointer-scan budget. On a cold stripped binary, the first query for an address
+outside symbol/FDE coverage pays the one-time recursive discovery cost so
+boundaries match the post-`analyze` state.
 
 | Static `funcs` path | Before optimization | Current | Gain |
 |---|---:|---:|---:|
@@ -388,7 +412,7 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 32 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 36 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
@@ -454,10 +478,13 @@ from allocated non-executable sections within a 64 MiB scan budget.
 
 The decompiler is a heuristic lifter: it emits C-like statements with
 per-statement VA provenance, explicit labels/`goto`, recovered `switch`
-blocks, DWARF return casts, parameter/field/global names and stack-local
-declarations for common `rbp`/`rsp` accesses, and keeps unsupported
-instructions visible as `asm(...)`. It is not a compiler-valid decompiler and
-does not recover full source types, structured loops or all variable scopes.
+blocks, DWARF return casts, parameter/field/global names, inferred `void*`
+parameter hints, stack-local declarations for common `rbp`/`rsp` accesses,
+string-literal and printable immediate annotations, and keeps unsupported
+instructions visible as `asm(...)`. Functions larger than a page continue via
+`line_start`/`next_line` or `decompile_all` pages; CFG block pages use
+`cursor`/`next_cursor`. It is not a compiler-valid decompiler and does not
+recover full source types, structured loops or all variable scopes.
 DWARF coverage includes line tables, compilation units, types, members,
 subprogram bounds/ranges, parameters, variables, DWARF4 `.debug_loc` and
 DWARF5 `.debug_loclists` location lists, inline call sites with an `inline`
