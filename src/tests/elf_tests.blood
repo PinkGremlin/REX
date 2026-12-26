@@ -999,9 +999,12 @@ test "CFG recovers switch jump tables" {
         let dec = run_rex(["decompile", path.clone(), "--va", "0x400000"])?
         assert dec.status == .Code(0) && dec.stderr.is_empty()
         assert dec.stdout.contains("switch (")
-        assert dec.stdout.contains("case 0: goto L_400017;")
-        assert dec.stdout.contains("case 1: goto L_40001d;")
-        assert dec.stdout.contains("case 2: goto L_400023;")
+        assert dec.stdout.contains("case 0:")
+        assert dec.stdout.contains("case 1:")
+        assert dec.stdout.contains("case 2:")
+        assert dec.stdout.contains("eax = 0xb;")
+        assert dec.stdout.contains("eax = 0x16;")
+        assert dec.stdout.contains("eax = 0x21;")
     }
 }
 
@@ -1434,8 +1437,10 @@ test "decompile pagination, cfg paging, callers and string annotations work" {
         let stripped = dir.join("pager-s")?
         let source = std.bytes.Bytes.new()
         source.push_str("#include <stdio.h>\n")
+        source.push_str("volatile int branch_sink;\n")
         source.push_str("__attribute__((noinline)) int sum(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) s += p[i]; return s; }\n")
-        source.push_str("int main(void) { int a[2] = {1, 2}; puts(\"rex-string-marker\"); return sum(a, 2); }\n")
+        source.push_str("__attribute__((noinline, optnone)) int branchy(int x) { if (x < 0) return -1; else return 1; }\n")
+        source.push_str("int main(void) { int a[2] = {1, 2}; puts(\"rex-string-marker\"); branchy(1); return sum(a, 2); }\n")
         std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
         let cc = std.sys.command("clang")
         cc.args = ["-O2", "-no-pie", "-o", bin.clone(), src.clone()]
@@ -1489,6 +1494,15 @@ test "decompile pagination, cfg paging, callers and string annotations work" {
         assert dj2.field("total_lines")?.as_u64()? > 2
         assert dj2.field("truncated")?.as_bool()? == false
         assert dj2.field("stop_reason")?.as_str()? == "complete"
+
+        let bq = run_rex(["funcs", bin.clone(), "--name", "branchy"])?
+        assert bq.status == .Code(0) && bq.stderr.is_empty()
+        let baddr = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let bdec = run_rex(["decompile", bin.clone(), "--va", baddr])?
+        assert bdec.status == .Code(0) && bdec.stderr.is_empty()
+        assert bdec.stdout.contains("if (")
+        assert bdec.stdout.contains("} else {")
+        assert !bdec.stdout.contains("goto ")
 
         let cp = std.sys.command("cp")
         cp.args = [bin.clone(), stripped.clone()]
