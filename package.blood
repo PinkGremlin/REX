@@ -7,8 +7,8 @@ Package {
     caps: [.Stdio, .Fs]
     test_caps: [.Env, .Fs, .Process]
     ffi: Ffi {
-        symbols: ["blood_arg", "rex_decode_x86_64", "rex_find_xrefs", "rex_scan_strings_json", "rex_scan_symbols_json", "rex_scan_sections_json", "rex_inspect_json", "rex_disassemble_json", "rex_prefetch_tick", "rex_native_copy", "rex_native_write", "rex_native_write_escaped", "rex_mcp_read_line"]
-        linux: Link { c_sources: ["src/native/x86.c", "src/native/strings.c", "src/native/symbols.c", "src/native/elf.c"], include_dirs: ["vendor/capstone/include"], c_flags: ["-O3"], libs: ["capstone"], lib_dirs: ["vendor/capstone"] }
+        symbols: ["blood_arg", "rex_decode_x86_64", "rex_find_xrefs", "rex_scan_strings_json", "rex_scan_symbols_json", "rex_scan_sections_json", "rex_inspect_json", "rex_disassemble_json", "rex_prefetch_tick", "rex_native_copy", "rex_native_write", "rex_native_write_escaped", "rex_mcp_read_line", "rex_analysis_query"]
+        linux: Link { c_sources: ["src/native/x86.c", "src/native/strings.c", "src/native/symbols.c", "src/native/elf.c", "src/native/analysis.c"], include_dirs: ["vendor/capstone/include"], c_flags: ["-O3"], libs: ["capstone"], lib_dirs: ["vendor/capstone"] }
     }
     batches: [
         Batch { name: "rex", include: ["src/*.blood", "src/**/*.blood"], exclude: ["src/tests/*.blood"] }

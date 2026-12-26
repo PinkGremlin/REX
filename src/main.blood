@@ -1,7 +1,7 @@
 namespace rex
 
 priv const VERSION: str = "0.1.0"
-pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex mcp | rex --version"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] | rex {func|cfg|line|decompile} FILE --va 0xADDRESS | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex mcp | rex --version"
 pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
 
 pub fn parse_view(word: str) -> Option<View> {
@@ -24,7 +24,7 @@ pub fn parse_va(text: str) -> Option<u64> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemFs, X86Decoder, std.os.Argv } {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, X86Decoder, StaticAnalyzer, std.os.Argv } {
         try { cli()? } catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("rex: output failed"); 1 },
         }
@@ -44,7 +44,7 @@ priv fn arg_count() -> u64 needs { std.os.Argv } {
     i
 }
 
-priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, std.os.Argv } fails { std.sys.IoError } {
+priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyzer, std.os.Argv } fails { std.sys.IoError } {
     let first = arg_at(0)
     let n = arg_count()
     if n == 1 {
@@ -65,6 +65,177 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, std.os.Argv }
         return print_answer(read_elf(arg_at(1), .InspectNative))?
     }
     let end = if n > 0 && arg_at(n - 1) == "--json" { n - 1 } else { n }
+    if end == 2 && (first == "summary" || first == "dynamic" || first == "notes" || first == "segments") {
+        return print_analysis(first, arg_at(1), 0, 0, 0, "")?
+    }
+    if end >= 2 && first == "bytes" {
+        let addr: u64 = 0
+        let length: u64 = 64
+        let mode: u64 = 0
+        let have_addr = false
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() })); return 2 }
+                    addr = v; mode = 0; have_addr = true
+                },
+                "--offset" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_offset", message: BAD_ADDRESS.clone() })); return 2 }
+                    addr = v; mode = 1; have_addr = true
+                },
+                "--length" => { length = std.num.parse_u64(value) ?? 0 },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if !have_addr { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return print_analysis("bytes", arg_at(1), addr, length, mode, "")?
+    }
+    if end >= 2 && first == "plt" {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("plt", arg_at(1), cursor, limit, 0, "")?
+    }
+    if end >= 2 && first == "search" {
+        let mode: u64 = 0
+        let query = ""
+        let have_mode = false
+        let cursor: u64 = 0
+        let limit: u64 = 32
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--string" => { mode = 0; query = value; have_mode = true },
+                "--symbol" => { mode = 1; query = value; have_mode = true },
+                "--bytes" => { mode = 2; query = value; have_mode = true },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if !have_mode { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return print_analysis("search", arg_at(1), mode, cursor, limit, query)?
+    }
+    if end >= 2 && first == "relocs" {
+        let cursor: u64 = 0
+        let limit: u64 = 256
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("relocs", arg_at(1), cursor, limit, 0, "")?
+    }
+    if end >= 2 && first == "funcs" {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let name = ""
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                "--name" => { name = value },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("funcs", arg_at(1), cursor, limit, 0, name)?
+    }
+    if end == 4 && (first == "func" || first == "cfg" || first == "line" || first == "decompile") && arg_at(2) == "--va" {
+        let .Some(va) = parse_va(arg_at(3)) else {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
+            return 2
+        }
+        return print_analysis(first, arg_at(1), va, 0, 0, "")?
+    }
+    if end >= 4 && first == "callgraph" && arg_at(2) == "--va" {
+        let .Some(va) = parse_va(arg_at(3)) else {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
+            return 2
+        }
+        let depth: u64 = 1
+        let limit: u64 = 256
+        let i: u64 = 4
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--depth" => { depth = std.num.parse_u64(value) ?? 0 },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("callgraph", arg_at(1), va, depth, limit, "")?
+    }
+    if end >= 4 && first == "refs" && arg_at(2) == "--va" {
+        let .Some(va) = parse_va(arg_at(3)) else {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
+            return 2
+        }
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let i: u64 = 4
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("refs", arg_at(1), va, cursor, limit, "")?
+    }
     if end == 4 && first == "map" && arg_at(2) == "--offset" {
         let .Some(offset) = parse_va(arg_at(3)) else {
             std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_offset", message: BAD_ADDRESS.clone() }))
@@ -133,7 +304,28 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, std.os.Argv }
     2
 }
 
-priv fn print_answer(move answer: ElfAnswer) -> u8 needs { std.sys.Stdio, X86Decoder } fails { std.sys.IoError } {
+priv fn print_analysis(op: str, path: str, a: u64, b: u64, c: u64, name: str) -> u8
+    needs { std.sys.Stdio, StaticAnalyzer } fails { std.sys.IoError } {
+    match analysis_native_len(op, path, a, b, c, name) {
+        .Ok(len) => {
+            if len > 0 {
+                let rc = analysis_write_native()
+                if rc < 0 {
+                    std.sys.Stdio.eprintln("{\"code\":\"write_failed\",\"message\":\"could not write output\"}")
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out("\n")?
+            0
+        },
+        .Err(error) => {
+            std.sys.Stdio.eprintln(encode_rejected(error))
+            1
+        },
+    }
+}
+
+priv fn print_answer(move answer: ElfAnswer) -> u8 needs { std.sys.Stdio, X86Decoder, StaticAnalyzer } fails { std.sys.IoError } {
     let encoded = encode_answer(move answer)
     if !encoded.ok {
         std.sys.Stdio.eprintln(encoded.json)

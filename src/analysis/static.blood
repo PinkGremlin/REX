@@ -1,0 +1,53 @@
+namespace rex
+
+pub extern service StaticAnalyzer {
+    fn query(op: [u8], path: [u8], a: u64, b: u64, c: u64, name: [u8],
+             mut out: [u8]) -> i32 = "rex_analysis_query";
+    fn native_copy(mut out: [u8]) -> i32 = "rex_native_copy";
+    fn native_write() -> i32 = "rex_native_write";
+}
+
+priv fn analysis_error(rc: i32) -> Rejected {
+    if rc == -1 { return Rejected { code: "file_io_failed", message: "could not open or close input" } }
+    if rc == -2 { return Rejected { code: "not_regular_file", message: "expected a regular file" } }
+    if rc == -3 { return Rejected { code: "truncated_header", message: "expected 64 bytes for the ELF64 header" } }
+    if rc == -4 { return Rejected { code: "not_elf", message: "ELF magic bytes are missing" } }
+    if rc == -5 { return Rejected { code: "unsupported_elf", message: "expected little-endian x86-64 ELF" } }
+    if rc == -6 { return Rejected { code: "invalid_header", message: "unexpected ELF version or header size" } }
+    if rc == -7 { return Rejected { code: "invalid_query", message: "invalid analysis query arguments" } }
+    if rc == -8 { return Rejected { code: "invalid_cursor", message: "analysis cursor is outside the result" } }
+    if rc == -9 { return Rejected { code: "analysis_failed", message: "analysis output exceeded its buffer" } }
+    if rc == -10 { return Rejected { code: "invalid_query", message: "unsupported analysis query" } }
+    if rc == -11 { return Rejected { code: "not_found", message: "requested analysis target was not found" } }
+    if rc == -12 { return Rejected { code: "unmapped", message: "address is not mapped by any PT_LOAD segment" } }
+    if rc == -13 { return Rejected { code: "zero_fill", message: "address is in a zero-fill region" } }
+    if rc == -14 { return Rejected { code: "ambiguous", message: "address has conflicting PT_LOAD mappings" } }
+    Rejected { code: "analysis_failed", message: "static analysis failed" }
+}
+
+pub fn analysis_native_len(op: str, path: [u8], a: u64, b: u64, c: u64, name: str)
+    -> Result<u64, Rejected> needs { StaticAnalyzer } {
+    let empty = Vec.with_capacity<u8>(0)
+    let rc = StaticAnalyzer.query(op, path, a, b, c, name, mut empty.items.slice_mut(0, 0))
+    if rc < 0 { return .Err(analysis_error(rc)) }
+    .Ok(rc.to_u64())
+}
+
+pub fn analysis_copy_text(len: u64) -> str needs { StaticAnalyzer } {
+    let out = Vec.filled<u8>(len, 0)
+    let rc = StaticAnalyzer.native_copy(mut out.items.slice_mut(0, len))
+    if rc < 0 { return "" }
+    std.Vec.into_str(move out) ?? ""
+}
+
+pub fn analysis_write_native() -> i32 needs { StaticAnalyzer } {
+    StaticAnalyzer.native_write()
+}
+
+pub fn analysis_json(op: str, path: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, name: str = "")
+    -> Result<str, Rejected> needs { StaticAnalyzer } {
+    match analysis_native_len(op, path, a, b, c, name) {
+        .Ok(len) => .Ok(analysis_copy_text(len)),
+        .Err(error) => .Err(error),
+    }
+}

@@ -841,6 +841,158 @@ test "fast C disassembly JSON matches the Blood serializer" {
     }
 }
 
+@tag("integration")
+test "CLI exposes summary, segments, search, bytes and analysis queries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-static-cli")?
+        defer dir.close_quiet()
+        let path = dir.join("catalog.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+
+        let summary = run_rex(["summary", path.clone()])?
+        assert summary.status == .Code(0) && summary.stderr.is_empty()
+        let sj = std.json.Cursor.new(summary.stdout)
+        assert sj.field("schema_version")?.as_u64()? == 1
+        assert sj.field("format")?.as_str()? == "ELF64"
+        assert sj.field("phnum")?.as_u64()? == 2
+        assert sj.field("dynamic")?.field("present")?.as_bool()? == false
+
+        let segs = run_rex(["segments", path.clone()])?
+        assert segs.status == .Code(0) && segs.stderr.is_empty()
+        let segj = std.json.Cursor.new(segs.stdout)
+        let seg_items = segj.field("items")?
+        assert seg_items.index(0)?.field("type_name")?.as_str()? == "PT_LOAD"
+        assert seg_items.index(0)?.field("read")?.as_bool()? == true
+        assert seg_items.index(1)?.field("type")?.as_u64()? == 1
+
+        let bytes = run_rex(["bytes", path.clone(), "--va", "0x400000", "--length", "4"])?
+        assert bytes.status == .Code(0) && bytes.stderr.is_empty()
+        let bj = std.json.Cursor.new(bytes.stdout)
+        assert bj.field("file_offset")?.as_str()? == "0x100"
+        assert bj.field("hex")?.as_str()? == "00000000"
+
+        let sym = run_rex(["search", path.clone(), "--symbol", "mai"])?
+        assert sym.status == .Code(0) && sym.stderr.is_empty()
+        let symj = std.json.Cursor.new(sym.stdout)
+        let sym_items = symj.field("items")?
+        assert sym_items.index(0)?.field("name")?.as_str()? == "main"
+
+        let text = run_rex(["search", path.clone(), "--string", "main", "--limit", "1"])?
+        assert text.status == .Code(0) && text.stderr.is_empty()
+        let tj = std.json.Cursor.new(text.stdout)
+        assert tj.field("mode")?.as_str()? == "string"
+        assert tj.field("items")?.index(0)?.field("file_offset")?.as_str()? != ""
+
+        let reloc = run_rex(["relocs", path.clone()])?
+        assert reloc.status == .Code(0) && reloc.stderr.is_empty()
+        assert std.json.Cursor.new(reloc.stdout).field("stop_reason")?.as_str()? == "end"
+
+        let funcs = run_rex(["funcs", path.clone(), "--limit", "8"])?
+        assert funcs.status == .Code(0) && funcs.stderr.is_empty()
+        let fj = std.json.Cursor.new(funcs.stdout)
+        let fitems = fj.field("items")?
+        assert fitems.index(0)?.field("name")?.as_str()? == "main"
+        assert fitems.index(0)?.field("addr")?.as_str()? == "0x400000"
+        assert fitems.index(1)?.field("name")?.as_str()? == "helper"
+
+        let finfo = run_rex(["func", path.clone(), "--va", "0x400000"])?
+        assert finfo.status == .Code(0) && finfo.stderr.is_empty()
+        assert std.json.Cursor.new(finfo.stdout).field("name")?.as_str()? == "main"
+
+        let cfg = run_rex(["cfg", path.clone(), "--va", "0x400000"])?
+        assert cfg.status == .Code(0) && cfg.stderr.is_empty()
+        assert std.json.Cursor.new(cfg.stdout).field("blocks")?.index(0)?.field("start")?.as_str()? == "0x400000"
+
+        let cg = run_rex(["callgraph", path.clone(), "--va", "0x400000"])?
+        assert cg.status == .Code(0) && cg.stderr.is_empty()
+        assert std.json.Cursor.new(cg.stdout).field("root")?.as_str()? == "0x400000"
+
+        let refs = run_rex(["refs", path.clone(), "--va", "0x400000"])?
+        assert refs.status == .Code(0) && refs.stderr.is_empty()
+        let rj = std.json.Cursor.new(refs.stdout)
+        assert rj.field("target")?.as_str()? == "0x400000"
+        assert refs.stdout.contains("\"data_refs\":[]")
+
+        let line = run_rex(["line", path.clone(), "--va", "0x400000"])?
+        assert line.status == .Code(0) && line.stderr.is_empty()
+        let lj = std.json.Cursor.new(line.stdout)
+        assert lj.field("found")?.as_bool()? == false
+        assert lj.field("reason")?.as_str()? == "no_debug_line"
+
+        let dec = run_rex(["decompile", path.clone(), "--va", "0x400000"])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        let dj = std.json.Cursor.new(dec.stdout)
+        assert dj.field("heuristic")?.as_bool()? == true
+        assert dj.field("lines")?.index(0)?.field("text")?.as_str()? != ""
+
+        let plt = run_rex(["plt", path.clone()])?
+        assert plt.status == .Code(0) && plt.stderr.is_empty()
+        assert std.json.Cursor.new(plt.stdout).field("stop_reason")?.as_str()? == "end"
+    }
+}
+
+@tag("integration")
+test "MCP static analysis tools return structured results" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-static-mcp")?
+        defer dir.close_quiet()
+        let path = dir.join("catalog.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        let encoded = std.json.encode(path)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/list", "", true))
+        let calls = [
+            "\"name\":\"summary\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"segments\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"read_bytes\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\",\"length\":4}",
+            "\"name\":\"search\",\"arguments\":{\"path\":$encoded,\"mode\":\"string\",\"query\":\"main\"}",
+            "\"name\":\"list_functions\",\"arguments\":{\"path\":$encoded,\"limit\":4}",
+            "\"name\":\"function_info\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"function_cfg\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"callgraph\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"references\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"line\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"decompile\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"plt\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"relocations\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"dynamic\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"notes\",\"arguments\":{\"path\":$encoded}",
+        ]
+        for i in 0..calls.len() {
+            wire.push(frame(3 + i, "tools/call", calls[i], true))
+        }
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let seen_tools = false
+        let seen_calls: u64 = 0
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id == 2 {
+                let tools = reply.field("result")?.field("tools")?
+                let names = std.bytes.Bytes.new()
+                while tools.next_elem()? is .Some(tool) {
+                    names.push_str(tool.field("name")?.as_str()?)
+                    names.push_byte(' ')
+                }
+                let list = names.into_str() ?? ""
+                assert list.contains("summary")
+                assert list.contains("list_functions")
+                assert list.contains("decompile")
+                assert list.contains("search")
+                seen_tools = true
+            } else if id >= 3 {
+                let result = reply.field("result")?
+                assert result.field("structuredContent")?.raw()?.len() > 2
+                seen_calls += 1
+            }
+        }
+        assert seen_tools
+        assert seen_calls == calls.len()
+    }
+}
+
 test "strings spanning the scan window stay intact and tiny runs are ignored" {
     provide { std.sys.MemFs, X86Decoder } {
         let path = "/blob.bin"
