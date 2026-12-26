@@ -241,6 +241,7 @@ src/mcp/server.blood        Stdio JSON-RPC MCP server and tool dispatch
 src/native/rex_common.h     Shared SIMD, JSON, mapping-cache and UTF-8 helpers
 src/native/x86.c            Capstone decode, disassembly and xref fast paths
 src/native/strings.c        SIMD string scanner and JSON row emitter
+src/strings.blood           Experimental pure-Blood strings scanner (--blood)
 src/native/symbols.c        Symbol-table scanner and JSON row emitter
 src/native/elf.c            Inspect/sections fast paths, native output and MCP I/O
 src/native/analysis.c       Unity entry point for the static analysis engine
@@ -318,6 +319,16 @@ limits and the 64 MiB pointer-scan budget.
 The `funcs` fast path was verified for exact row parity with the complete
 function-table path on `/usr/bin/perf` (7,771 rows) and `libLLVM.so.23.1`
 (132,783 rows).
+
+An experimental pure-Blood strings scanner (`src/strings.blood`, selected with
+`strings FILE --blood`) uses `mmap`, 32-byte SIMD range masks and direct JSON
+row emission with byte-for-byte parity against the native scanner. On the
+development host the native C path is still faster on this workload: about
+0.74 ms vs 1.02 ms for a 4096-row `perf` page, 90.8 ms vs 113.1 ms for the
+full `perf` traversal (164,234 rows), 0.39 ms vs 0.51 ms on `ls`, and 433 ms
+vs 470 ms for full `libLLVM.so` strings (764,434 rows). On large traversals
+the gap narrows to roughly 9-25%; remaining overhead is mostly Blood bounds
+and capacity checks on JSON byte pushes.
 
 Earlier paired interleaved runs against the `v0.1.0` binary (commit `c5630cb`)
 showed 1.08-1.17x faster CLI first answers, 1.9x faster `libLLVM.so` string

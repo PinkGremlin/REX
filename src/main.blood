@@ -305,10 +305,16 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         if parse_view(first) is .Some(view) {
             let path = arg_at(1)
             let q = Browse { view, cursor: 0, limit: PAGE_DEFAULT, name: "" }
+            let blood_impl = false
             let i: u64 = 2
             while i < end {
-                if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
                 let flag = arg_at(i)
+                if flag == "--blood" {
+                    blood_impl = true
+                    i += 1
+                    continue
+                }
+                if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
                 let value = arg_at(i + 1)
                 match flag {
                     "--limit" => { q.limit = std.num.parse_u64(value) ?? 0 },
@@ -322,6 +328,9 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
                 i += 2
             }
             if view == .Strings && q.name.is_empty() {
+                if blood_impl {
+                    return print_blood_strings(path, q.cursor, q.limit)?
+                }
                 return print_answer(read_elf(path, .StringsNative { cursor: q.cursor, limit: q.limit }))?
             }
             if view == .Sections {
@@ -363,6 +372,21 @@ priv fn print_analysis(op: str, path: str, a: u64, b: u64, c: u64, name: str) ->
                     return 1
                 }
             }
+            std.sys.Stdio.write_out("\n")?
+            0
+        },
+        .Err(error) => {
+            std.sys.Stdio.eprintln(encode_rejected(error))
+            1
+        },
+    }
+}
+
+priv fn print_blood_strings(path: str, cursor: u64, limit: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    match strings_page_blood_json(path, cursor, limit) {
+        .Ok(json) => {
+            std.sys.Stdio.write_out(json)?
             std.sys.Stdio.write_out("\n")?
             0
         },
