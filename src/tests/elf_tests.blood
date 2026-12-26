@@ -1429,6 +1429,34 @@ test "wstrings and raw substring search work on non-ELF files" {
 }
 
 @tag("integration")
+test "MCP raw search before ELF queries keeps server state valid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-mcp-raw-first")?
+        defer dir.close_quiet()
+        let path = dir.join("catalog.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        let encoded = std.json.encode(path)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"search\",\"arguments\":{\"path\":$encoded,\"mode\":\"string\",\"query\":\"main\",\"limit\":1}", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"read_bytes\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\",\"length\":4}", true))
+        wire.push(frame(4, "tools/call", "\"name\":\"references\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\",\"limit\":4}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let replies: u64 = 0
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id >= 2 {
+                assert reply.field("result")?.field("structuredContent")?.raw()?.len() > 2
+                replies += 1
+            }
+        }
+        assert replies == 3
+    }
+}
+
+@tag("integration")
 test "MCP static analysis tools return structured results" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-static-mcp")?

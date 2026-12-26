@@ -693,6 +693,10 @@ static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_
     G.size = size;
     if (need_parse) {
         if (require_elf) {
+            /* Transitioning from a raw query (search/wstrings) to an ELF
+               query on the same path must discard lazy state created while the
+               raw query ran without ELF headers. */
+            analysis_reset_indexes();
             int header = rex_validate_elf_header(map, size);
             if (header < 0) {
                 analysis_reset_indexes();
@@ -1035,6 +1039,8 @@ static const RexSec *section_by_index(uint32_t idx)
 static void load_phdrs(void)
 {
     if (G.ph_loaded)
+        return;
+    if (!G.mapped)
         return;
     G.ph_loaded = 1;
     G.ph_valid = 0;

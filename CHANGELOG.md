@@ -80,6 +80,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `funcs` latency down to the 0.x ms range on `perf` and around 1 ms on
   `libLLVM.so`.
 
+### Fixed
+
+- Fixed an MCP server segfault when a raw query (`search`/`wstrings`) ran
+  before an ELF query on the same path in a fresh server session. Raw queries
+  left lazy header flags unset while marking them loaded, so the next ELF query
+  dereferenced a null program-header table; transitioning from raw to ELF now
+  resets lazy state and `load_phdrs` ignores unparsed images. Added a
+  regression test.
+
 ### Performance
 
 - Added `bench/features.py` for repeatable first-answer and whole-binary
