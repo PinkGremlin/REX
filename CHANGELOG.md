@@ -7,6 +7,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Static ELF analysis engine (`src/native/analysis.c`) with paginated
+  `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt`, `bytes`,
+  `search` and `wstrings` queries, exposed through both CLI and MCP with
+  structured error mapping.
+- Function discovery from symbols, `.eh_frame` FDEs, entry/init arrays and PLT
+  stubs, plus `funcs`/`func`/`cfg`/`callgraph` and `refs` commands and matching
+  MCP tools (`list_functions`, `function_info`, `function_cfg`, `callgraph`,
+  `references`).
+- Recursive-descent CFG builder with call/import/indirect-call classification
+  and PIC-relative switch jump-table recovery, including case target mapping.
+- Indexed references combining executable operand sweeps, containment function
+  attribution, relocation (RELA/REL/RELR) data references and aligned absolute
+  pointer values in allocated data sections.
+- DWARF `.debug_line` address lookup (`line`) and `.debug_info` parsing
+  (`dwarf`) for compilation units, structs/classes/unions/enums/typedefs,
+  members, subprogram bounds, variables, declaration lines and simple location
+  expressions (address/register/frame-relative), including DWARF 4/5 forms.
+- Heuristic C-like decompiler (`decompile`) with per-line VA provenance,
+  explicit labels/goto fallback, recovered switch statements, and DWARF-aware
+  signatures, parameter names, struct member fields and global variables.
+- UTF-16LE string pagination (`wstrings`) and raw substring/hex/symbol search
+  on both ELF and arbitrary files.
+
 ### Changed
 
 - Added native C fast paths for `inspect`, disassembly, sections, symbols,
@@ -19,11 +44,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Reduced CLI startup work by avoiding argument-vector and response-buffer heap
   allocations on common inspect, disassembly and catalog queries.
 
+- Added a page-local `funcs` fast path that radix-sorts compact `(address,
+  symbol-ref)` keys and merges them with `.eh_frame_hdr`, PLT and seed streams;
+  it preserves exact row parity with the complete function table on `perf` and
+  `libLLVM.so`, including init-array and PLT sources.
+- Removed quadratic duplicate checking from PLT stub collection and switched
+  the fast function page sort to an 11-bit radix pass, bringing first-page
+  `funcs` latency down to the 0.x ms range on `perf` and around 1 ms on
+  `libLLVM.so`.
+
 ### Performance
 
 - Paired against `v0.1.0` on the same host: CLI first answers improved
   1.08-1.17x; full `libLLVM.so` MCP traversals improved up to 1.9x for strings,
   1.23x for symbols, 1.51x for imports and 1.13x for functions.
+- New static first pages (pinned local runs): `funcs` 16 rows on `/usr/bin/perf`
+  ~0.6 ms, `func`/`cfg` on a `perf` function ~0.6-0.65 ms, and first `funcs`
+  page on `libLLVM.so` ~1.0 ms.
 
 ## [0.1.0] - 2026-12-27
 

@@ -364,6 +364,64 @@ typedef struct {
 } RexLineRow;
 
 typedef struct {
+    const uint8_t *name;
+    size_t name_len;
+    uint64_t type_off;
+    uint64_t offset_bits;
+    int64_t const_value;
+    uint8_t has_type;
+    uint8_t has_offset;
+    uint8_t has_const;
+    uint8_t is_enumerator;
+} RexDwarfMember;
+
+typedef struct {
+    uint64_t die_off;
+    uint64_t type_off;
+    uint64_t origin_off;
+    uint64_t byte_size;
+    uint64_t low_pc;
+    uint64_t high_pc;
+    uint64_t decl_file;
+    uint64_t decl_line;
+    uint64_t loc_addr;
+    const uint8_t *name;
+    size_t name_len;
+    const uint8_t *loc;
+    size_t loc_len;
+    uint16_t tag;
+    uint32_t cu;
+    uint8_t has_name;
+    uint8_t has_size;
+    uint8_t has_type;
+    uint8_t has_low_pc;
+    uint8_t has_origin;
+    uint8_t has_decl_file;
+    uint8_t has_decl_line;
+    uint8_t has_loc;
+    uint8_t has_loc_addr;
+    RexDwarfMember *members;
+    size_t nmembers, capmembers;
+} RexDwarfType;
+
+typedef struct {
+    uint64_t offset;
+    uint64_t low_pc;
+    uint64_t str_offsets_base;
+    uint64_t addr_base;
+    uint16_t version;
+    uint8_t addr_size;
+    uint8_t is_dwarf64;
+    const uint8_t *name;
+    size_t name_len;
+    const uint8_t *comp_dir;
+    size_t comp_dir_len;
+    const uint8_t *producer;
+    size_t producer_len;
+    uint16_t language;
+} RexDwarfUnit;
+
+typedef struct {
     uint64_t stub;
     uint64_t got;
     const uint8_t *name;
@@ -438,6 +496,12 @@ typedef struct {
     size_t nlines, caplines;
     int lines_loaded;
     int lines_valid;
+    RexDwarfType *dtypes;
+    size_t ndtypes, capdtypes;
+    RexDwarfUnit *dunits;
+    size_t ndunits, capdunits;
+    int dwarf_loaded;
+    int dwarf_valid;
     uint8_t *function_bits;
     size_t function_bits_size;
     RexFunc *funcs;
@@ -486,6 +550,18 @@ static void analysis_reset_indexes(void)
     G.caplines = 0;
     G.lines_loaded = 0;
     G.lines_valid = 0;
+    for (size_t i = 0; i < G.ndtypes; ++i)
+        free(G.dtypes[i].members);
+    free(G.dtypes);
+    G.dtypes = NULL;
+    G.ndtypes = 0;
+    G.capdtypes = 0;
+    free(G.dunits);
+    G.dunits = NULL;
+    G.ndunits = 0;
+    G.capdunits = 0;
+    G.dwarf_loaded = 0;
+    G.dwarf_valid = 0;
     free(G.function_bits);
     G.function_bits = NULL;
     G.function_bits_size = 0;
@@ -517,7 +593,7 @@ static int map_detail_error(int detail)
     return AN_ERR_IO;
 }
 
-static int analysis_open(const uint8_t *path, size_t path_len)
+static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_elf)
 {
     if (!path || path_len == 0 || path_len >= sizeof G.path)
         return AN_ERR_ARGS;
@@ -537,15 +613,16 @@ static int analysis_open(const uint8_t *path, size_t path_len)
         return map_detail_error(detail);
     }
     const RexMapCache *c = &G.cache;
-    int same = G.mapped && G.path_len == path_len
+    int same = G.path_len == path_len
+        && G.identity_size == size
         && memcmp(G.path, path, path_len) == 0
         && G.identity_dev == (uint64_t)c->dev
         && G.identity_ino == (uint64_t)c->ino
-        && G.identity_size == size
         && G.identity_mtime_sec == c->mtime_sec
         && G.identity_mtime_nsec == c->mtime_nsec
         && G.identity_ctime_sec == c->ctime_sec
         && G.identity_ctime_nsec == c->ctime_nsec;
+    int need_parse = !same || (require_elf && !G.mapped);
     if (!same) {
         analysis_reset_indexes();
         memcpy(G.path, path, path_len);
@@ -561,33 +638,42 @@ static int analysis_open(const uint8_t *path, size_t path_len)
     }
     G.map = map;
     G.size = size;
-    if (!same || !G.mapped) {
-        int header = rex_validate_elf_header(map, size);
-        if (header < 0) {
-            analysis_reset_indexes();
+    if (need_parse) {
+        if (require_elf) {
+            int header = rex_validate_elf_header(map, size);
+            if (header < 0) {
+                analysis_reset_indexes();
+                G.mapped = 0;
+                return header == -4 ? AN_ERR_TRUNCATED :
+                       header == -5 ? AN_ERR_NOT_ELF :
+                       header == -6 ? AN_ERR_UNSUPPORTED :
+                       header == -7 ? AN_ERR_HEADER : AN_ERR_UNSUPPORTED;
+            }
+            const uint8_t *h = map;
+            G.e_type = rex_rd16(h + 16);
+            G.e_machine = rex_rd16(h + 18);
+            G.e_entry = rex_rd64(h + 24);
+            G.e_phoff = rex_rd64(h + 32);
+            G.e_shoff = rex_rd64(h + 40);
+            G.e_phentsize = rex_rd16(h + 54);
+            G.e_phnum = rex_rd16(h + 56);
+            G.e_shentsize = rex_rd16(h + 58);
+            G.e_shnum = rex_rd16(h + 60);
+            G.e_shstrndx = rex_rd16(h + 62);
+            G.phnum = G.e_phnum;
+            G.shnum = G.e_shnum;
+            G.shstrndx = G.e_shstrndx;
+            G.mapped = 1;
+        } else {
             G.mapped = 0;
-            return header == -4 ? AN_ERR_TRUNCATED :
-                   header == -5 ? AN_ERR_NOT_ELF :
-                   header == -6 ? AN_ERR_UNSUPPORTED :
-                   header == -7 ? AN_ERR_HEADER : AN_ERR_UNSUPPORTED;
         }
-        const uint8_t *h = map;
-        G.e_type = rex_rd16(h + 16);
-        G.e_machine = rex_rd16(h + 18);
-        G.e_entry = rex_rd64(h + 24);
-        G.e_phoff = rex_rd64(h + 32);
-        G.e_shoff = rex_rd64(h + 40);
-        G.e_phentsize = rex_rd16(h + 54);
-        G.e_phnum = rex_rd16(h + 56);
-        G.e_shentsize = rex_rd16(h + 58);
-        G.e_shnum = rex_rd16(h + 60);
-        G.e_shstrndx = rex_rd16(h + 62);
-        G.phnum = G.e_phnum;
-        G.shnum = G.e_shnum;
-        G.shstrndx = G.e_shstrndx;
-        G.mapped = 1;
     }
     return AN_OK;
+}
+
+static int analysis_open(const uint8_t *path, size_t path_len)
+{
+    return analysis_open_mode(path, path_len, 1);
 }
 
 /* Resolve section names without requiring full section parsing. */
@@ -2778,10 +2864,6 @@ typedef struct {
 
 static void plt_add(uint64_t stub, uint64_t got, const uint8_t *name, size_t name_len)
 {
-    for (size_t i = 0; i < G.nplts; ++i) {
-        if (G.plts[i].stub == stub)
-            return;
-    }
     if (G.nplts == G.capplts) {
         size_t ncap = G.capplts ? G.capplts * 2 : 64;
         RexPlt *next = realloc(G.plts, ncap * sizeof *next);
@@ -2924,6 +3006,15 @@ static void load_plts(void)
     free(rels);
     if (G.nplts) {
         qsort(G.plts, G.nplts, sizeof *G.plts, plt_compare);
+        size_t unique = 0;
+        for (size_t i = 0; i < G.nplts; ) {
+            size_t j = i + 1;
+            while (j < G.nplts && G.plts[j].stub == G.plts[i].stub)
+                j++;
+            G.plts[unique++] = G.plts[i];
+            i = j;
+        }
+        G.nplts = unique;
         for (size_t i = 0; i < G.nplts; ++i) {
             uint64_t end = G.plts[i].stub + 16;
             if (i + 1 < G.nplts && G.plts[i + 1].stub > G.plts[i].stub
@@ -3074,6 +3165,8 @@ static int func_compare(const void *a, const void *b)
         return fa->name_len > 0 ? -1 : 1;
     if ((fa->source & FUNC_SRC_SYMBOL) != (fb->source & FUNC_SRC_SYMBOL))
         return (fa->source & FUNC_SRC_SYMBOL) ? -1 : 1;
+    if (fa->binding != fb->binding)
+        return fa->binding > fb->binding ? -1 : 1;
     return 0;
 }
 
@@ -3375,6 +3468,59 @@ static int plt_name_for_va(uint64_t va, uint64_t *start_out, uint64_t *end_out,
 }
 
 /* Resolve a VA to function metadata without building the whole function table. */
+static int symbol_containing_va(uint64_t va, uint64_t *start, uint64_t *end,
+                                const uint8_t **name, size_t *len,
+                                uint8_t *binding_out, uint8_t *type_out)
+{
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return 0;
+    int found = 0;
+    uint8_t best = 0;
+    for (size_t si = 0; si < G.shnum; ++si) {
+        const RexSec *ss = &G.secs[si];
+        if (ss->type != 2 && ss->type != 11)
+            continue;
+        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+            continue;
+        const RexSec *strsec = section_by_index(ss->link);
+        if (!strsec || strsec->type != 3 || strsec->off > G.size
+            || strsec->size > G.size - strsec->off)
+            continue;
+        uint64_t count = ss->size / 24;
+        const uint8_t *tab = G.map + ss->off;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint8_t *p = tab + i * 24;
+            uint8_t info = p[4];
+            uint8_t ty = info & 15;
+            if (ty != 2 && ty != 10)
+                continue;
+            uint16_t shndx = rex_rd16(p + 6);
+            if (shndx == 0)
+                continue;
+            uint64_t val = rex_rd64(p + 8);
+            uint64_t sz = rex_rd64(p + 16);
+            if (sz == 0 || va < val || va - val >= sz)
+                continue;
+            const uint8_t *nm = NULL;
+            size_t nl = 0;
+            str_at(G.map + strsec->off, (size_t)strsec->size, rex_rd32(p), &nm, &nl);
+            uint8_t b = info >> 4;
+            if (!found || b > best) {
+                *start = val;
+                *end = val + sz;
+                *name = nm;
+                *len = nl;
+                best = b;
+                if (binding_out) *binding_out = b;
+                if (type_out) *type_out = ty;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
 static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallback)
 {
     memset(out, 0, sizeof *out);
@@ -3394,6 +3540,8 @@ static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallba
         if (!have_eh) {
             if (symbol_name_for_va(va, &nm, &nl, &bind, &ty)) {
                 start = va;
+                have_symbol = 1;
+            } else if (symbol_containing_va(va, &start, &end, &nm, &nl, &bind, &ty)) {
                 have_symbol = 1;
             } else if (allow_address_fallback && is_exec_va(va)) {
                 start = va;
@@ -3438,6 +3586,9 @@ typedef struct {
     uint32_t insn_count;
     uint8_t succ_count;
     uint8_t unresolved_indirect;
+    uint8_t cmp_valid;
+    uint8_t cmp_reg;
+    uint16_t cmp_bound;
     uint64_t succ_va[2];
     uint8_t succ_kind[2]; /* 1 fallthrough, 2 branch, 3 jump */
 } RBlock;
@@ -3453,12 +3604,36 @@ typedef struct {
 } RCall;
 
 typedef struct {
+    uint64_t from;
+    uint64_t site;
+    uint64_t table_base;
+    uint32_t count;
+    uint8_t index_reg;
+    uint32_t case_count;
+    uint64_t *targets;
+    uint64_t *case_targets;
+} RJumpTable;
+
+typedef struct {
+    uint8_t kind; /* 0 none, 1 address/constant, 2 table load, 3 table load + base */
+    uint8_t entry_size;
+    uint8_t scale;
+    uint8_t sign_extend;
+    uint8_t index_reg;
+    uint16_t bound;
+    uint64_t addr;
+    uint64_t add_base;
+} JTReg;
+
+typedef struct {
     RBlock *blocks;
     size_t nblocks, capblocks;
     RInsn *insns;
     size_t ninsns, capinsns;
     RCall *calls;
     size_t ncalls, capcalls;
+    RJumpTable *jtables;
+    size_t njtables, capjtables;
     uint64_t func_start;
     uint64_t func_end;
     uint64_t computed_end;
@@ -3468,6 +3643,19 @@ typedef struct {
     int has_unresolved_jump;
     char stop_reason[32];
 } CFG;
+
+static void cfg_free(CFG *cfg)
+{
+    for (size_t i = 0; i < cfg->njtables; ++i) {
+        free(cfg->jtables[i].targets);
+        free(cfg->jtables[i].case_targets);
+    }
+    free(cfg->jtables);
+    free(cfg->blocks);
+    free(cfg->insns);
+    free(cfg->calls);
+    memset(cfg, 0, sizeof *cfg);
+}
 
 static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg);
 
@@ -3484,20 +3672,50 @@ static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t 
     }
     if (!seed || !is_exec_va(seed))
         return;
-    CFG cfg;
-    memset(&cfg, 0, sizeof cfg);
-    if (cfg_parse(seed, 0, &cfg) == 0) {
-        for (size_t i = 0; i < cfg.ncalls; ++i) {
-            if (cfg.calls[i].direct && cfg.calls[i].target
-                && is_exec_va(cfg.calls[i].target)) {
-                func_add(arr, n, cap, cfg.calls[i].target, 0, NULL, 0,
-                         FUNC_SRC_CALL, 0, 0);
-            }
+    enum { MAX_DISC = 2048 };
+    uint64_t queue[MAX_DISC];
+    size_t qn = 0, qi = 0;
+    queue[qn++] = seed;
+    for (size_t i = 0; i < *n && qn < MAX_DISC; ++i) {
+        if ((*arr)[i].source & FUNC_SRC_INIT_ARRAY) {
+            uint64_t a = (*arr)[i].addr;
+            int seen = 0;
+            for (size_t k = 0; k < qn; ++k) if (queue[k] == a) { seen = 1; break; }
+            if (!seen) queue[qn++] = a;
         }
     }
-    free(cfg.blocks);
-    free(cfg.insns);
-    free(cfg.calls);
+    while (qi < qn) {
+        uint64_t fn = queue[qi++];
+        CFG cfg;
+        if (cfg_parse(fn, 0, &cfg) == 0) {
+            cfg_free(&cfg);
+            continue;
+        }
+        for (size_t i = 0; i < cfg.ncalls; ++i) {
+            if (!cfg.calls[i].direct || !cfg.calls[i].target)
+                continue;
+            uint64_t t = cfg.calls[i].target;
+            if (!is_exec_va(t))
+                continue;
+            int known = 0;
+            for (size_t k = 0; k < *n; ++k) {
+                if ((*arr)[k].addr == t) {
+                    if ((*arr)[k].source & FUNC_SRC_CALL) {
+                        (*arr)[k].source &= (uint16_t)~FUNC_SRC_CALL;
+                    }
+                    known = 1;
+                    break;
+                }
+            }
+            if (!known) {
+                size_t before = *n;
+                func_add(arr, n, cap, t, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                if (*n > before && qn < MAX_DISC)
+                    queue[qn++] = t;
+            }
+        }
+        cfg_free(&cfg);
+    }
 }
 
 /* CFG builder                                                               */
@@ -3689,6 +3907,319 @@ static void cfg_add_edge(CFG *cfg, RBlock *b, uint64_t target, uint8_t kind)
     }
 }
 
+static int reg_canon_idx(unsigned reg)
+{
+    const char *n = cs_reg_name(G.cfg_handle, reg);
+    if (!n || !*n)
+        return -1;
+    static const char *const names[16][5] = {
+        {"rax","eax","ax","al","ah"}, {"rbx","ebx","bx","bl","bh"},
+        {"rcx","ecx","cx","cl","ch"}, {"rdx","edx","dx","dl","dh"},
+        {"rsi","esi","si","sil",NULL}, {"rdi","edi","di","dil",NULL},
+        {"rbp","ebp","bp","bpl",NULL}, {"rsp","esp","sp","spl",NULL},
+        {"r8","r8d","r8w","r8b",NULL}, {"r9","r9d","r9w","r9b",NULL},
+        {"r10","r10d","r10w","r10b",NULL}, {"r11","r11d","r11w","r11b",NULL},
+        {"r12","r12d","r12w","r12b",NULL}, {"r13","r13d","r13w","r13b",NULL},
+        {"r14","r14d","r14w","r14b",NULL}, {"r15","r15d","r15w","r15b",NULL},
+    };
+    for (int i = 0; i < 16; ++i) {
+        for (int k = 0; k < 5 && names[i][k]; ++k) {
+            if (!strcmp(n, names[i][k]))
+                return i;
+        }
+    }
+    return -1;
+}
+
+static int jt_mem_base(const cs_insn *ci, const cs_x86_op *op, const JTReg regs[16],
+                       uint64_t *base_out)
+{
+    if (op->mem.base == X86_REG_RIP) {
+        *base_out = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+        return 1;
+    }
+    if (op->mem.base == X86_REG_INVALID) {
+        *base_out = (uint64_t)op->mem.disp;
+        return 1;
+    }
+    int bi = reg_canon_idx(op->mem.base);
+    if (bi < 0 || regs[bi].kind != 1)
+        return 0;
+    *base_out = regs[bi].addr + (uint64_t)op->mem.disp;
+    return 1;
+}
+
+static void jt_step(const cs_insn *ci, JTReg regs[16], int reg_bound[16],
+                    int *lastcmp_reg, int64_t *lastcmp_val)
+{
+    if (!ci->detail)
+        return;
+    const cs_x86 *x = &ci->detail->x86;
+    const char *mn = ci->mnemonic;
+    if ((!strcmp(mn, "cmp") || !strcmp(mn, "sub")) && x->op_count >= 2
+        && x->operands[0].type == X86_OP_REG
+        && x->operands[1].type == X86_OP_IMM) {
+        int ri = reg_canon_idx(x->operands[0].reg);
+        if (ri >= 0) {
+            *lastcmp_reg = ri;
+            *lastcmp_val = x->operands[1].imm;
+            if (x->operands[1].imm >= 0 && x->operands[1].imm <= 255)
+                reg_bound[ri] = (int)x->operands[1].imm + 1;
+            else
+                reg_bound[ri] = 0;
+        }
+    }
+    if (!strcmp(mn, "lea") && x->op_count >= 2
+        && x->operands[0].type == X86_OP_REG
+        && x->operands[1].type == X86_OP_MEM) {
+        int di = reg_canon_idx(x->operands[0].reg);
+        if (di < 0) return;
+        const cs_x86_op *op = &x->operands[1];
+        uint64_t addr = 0;
+        int ok = 0;
+        if (op->mem.base == X86_REG_RIP) {
+            addr = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+            ok = 1;
+        } else if (op->mem.base == X86_REG_INVALID) {
+            addr = (uint64_t)op->mem.disp;
+            ok = 1;
+        } else {
+            int bi = reg_canon_idx(op->mem.base);
+            if (bi >= 0 && regs[bi].kind == 1) {
+                addr = regs[bi].addr + (uint64_t)op->mem.disp;
+                ok = 1;
+            }
+        }
+        memset(&regs[di], 0, sizeof regs[di]);
+        reg_bound[di] = 0;
+        if (ok) {
+            regs[di].kind = 1;
+            regs[di].addr = addr;
+        }
+        return;
+    }
+    if ((!strcmp(mn, "mov") || !strcmp(mn, "movabs")
+         || !strcmp(mn, "movsxd") || !strcmp(mn, "movsx") || !strcmp(mn, "movzx"))
+        && x->op_count >= 2 && x->operands[0].type == X86_OP_REG) {
+        int di = reg_canon_idx(x->operands[0].reg);
+        if (di < 0) return;
+        const cs_x86_op *src = &x->operands[1];
+        JTReg nr;
+        memset(&nr, 0, sizeof nr);
+        if (src->type == X86_OP_IMM) {
+            nr.kind = 1;
+            nr.addr = (uint64_t)src->imm;
+            reg_bound[di] = 0;
+        } else if (src->type == X86_OP_REG) {
+            int si = reg_canon_idx(src->reg);
+            if (si >= 0) {
+                nr = regs[si];
+                reg_bound[di] = reg_bound[si];
+            } else {
+                reg_bound[di] = 0;
+            }
+        } else if (src->type == X86_OP_MEM && src->mem.index != X86_REG_INVALID) {
+            int ix = reg_canon_idx(src->mem.index);
+            uint64_t base = 0;
+            if (ix >= 0 && jt_mem_base(ci, src, regs, &base)) {
+                nr.kind = 2;
+                nr.entry_size = (uint8_t)src->size;
+                nr.scale = (uint8_t)(src->mem.scale ? src->mem.scale : src->size);
+                nr.sign_extend = (uint8_t)(!strcmp(mn, "movsxd") || !strcmp(mn, "movsx"));
+                nr.index_reg = (uint8_t)ix;
+                nr.bound = (uint16_t)(reg_bound[ix] > 0 ? reg_bound[ix]
+                                      : (*lastcmp_reg == ix ? (int)*lastcmp_val + 1 : 0));
+                nr.addr = base;
+            }
+            reg_bound[di] = 0;
+        } else {
+            reg_bound[di] = 0;
+        }
+        regs[di] = nr;
+        return;
+    }
+    if (!strcmp(mn, "add") && x->op_count >= 2
+        && x->operands[0].type == X86_OP_REG) {
+        int di = reg_canon_idx(x->operands[0].reg);
+        if (di < 0) return;
+        if (x->operands[1].type == X86_OP_REG) {
+            int si = reg_canon_idx(x->operands[1].reg);
+            if (si >= 0 && regs[di].kind == 2 && regs[si].kind == 1) {
+                regs[di].kind = 3;
+                regs[di].add_base = regs[si].addr;
+                return;
+            }
+        } else if (x->operands[1].type == X86_OP_IMM && regs[di].kind == 1) {
+            regs[di].addr += (uint64_t)x->operands[1].imm;
+            return;
+        }
+        regs[di].kind = 0;
+        reg_bound[di] = 0;
+        return;
+    }
+    if (!strcmp(mn, "call") || !strcmp(mn, "syscall")) {
+        memset(regs, 0, 16 * sizeof *regs);
+        memset(reg_bound, 0, 16 * sizeof *reg_bound);
+        *lastcmp_reg = -1;
+        return;
+    }
+    if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG) {
+        if (!strcmp(mn, "cmp") || !strcmp(mn, "test") || !strcmp(mn, "push")
+            || !strcmp(mn, "jmp") || !strncmp(mn, "j", 1) || !strcmp(mn, "call")
+            || !strcmp(mn, "ret") || !strcmp(mn, "nop") || !strcmp(mn, "endbr64")) {
+            /* not a general register write */
+        } else {
+            int di = reg_canon_idx(x->operands[0].reg);
+            if (di >= 0) {
+                regs[di].kind = 0;
+                reg_bound[di] = 0;
+            }
+        }
+    }
+}
+
+static int cfg_add_jumptable(CFG *cfg, uint64_t from, uint64_t site, uint64_t base,
+                             uint8_t index_reg, uint64_t *targets, uint32_t count,
+                             uint64_t *cases, uint32_t case_count)
+{
+    if (count == 0 || cfg->njtables >= 256)
+        return 0;
+    if (cfg->njtables == cfg->capjtables) {
+        size_t nc = cfg->capjtables ? cfg->capjtables * 2 : 4;
+        RJumpTable *next = realloc(cfg->jtables, nc * sizeof *next);
+        if (!next)
+            return 0;
+        cfg->jtables = next;
+        cfg->capjtables = nc;
+    }
+    uint64_t *copy = malloc(count * sizeof *copy);
+    uint64_t *case_copy = case_count ? malloc(case_count * sizeof *case_copy) : NULL;
+    if (!copy || (case_count && !case_copy)) {
+        free(copy);
+        free(case_copy);
+        return 0;
+    }
+    memcpy(copy, targets, count * sizeof *copy);
+    if (case_count)
+        memcpy(case_copy, cases, case_count * sizeof *case_copy);
+    RJumpTable *t = &cfg->jtables[cfg->njtables++];
+    memset(t, 0, sizeof *t);
+    t->from = from;
+    t->site = site;
+    t->table_base = base;
+    t->index_reg = index_reg;
+    t->count = count;
+    t->case_count = case_count;
+    t->targets = copy;
+    t->case_targets = case_copy;
+    return 1;
+}
+
+static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
+                             const JTReg regs[16], const int reg_bound[16],
+                             int lastcmp_reg, int64_t lastcmp_val,
+                             WorkList *wl, uint64_t start, uint64_t hard_end)
+{
+    if (!ci->detail || ci->detail->x86.op_count < 1)
+        return 0;
+    const cs_x86_op *op = &ci->detail->x86.operands[0];
+    int index_reg = -1;
+    uint64_t table_base = 0;
+    unsigned entry_size = 0, scale = 0;
+    int sign_extend = 0, has_add = 0;
+    uint64_t add_base = 0;
+    int bound = 0;
+    if (op->type == X86_OP_REG) {
+        int ri = reg_canon_idx(op->reg);
+        if (ri < 0)
+            return 0;
+        const JTReg *r = &regs[ri];
+        if (r->kind != 2 && r->kind != 3)
+            return 0;
+        index_reg = r->index_reg;
+        table_base = r->addr;
+        entry_size = r->entry_size;
+        scale = r->scale;
+        sign_extend = r->sign_extend;
+        bound = r->bound;
+        if (r->kind == 3) {
+            has_add = 1;
+            add_base = r->add_base;
+        }
+    } else if (op->type == X86_OP_MEM) {
+        if (op->mem.index == X86_REG_INVALID)
+            return 0;
+        index_reg = reg_canon_idx(op->mem.index);
+        if (index_reg < 0)
+            return 0;
+        if (op->mem.base == X86_REG_RIP) {
+            table_base = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+        } else if (op->mem.base == X86_REG_INVALID) {
+            table_base = (uint64_t)op->mem.disp;
+        } else {
+            int bi = reg_canon_idx(op->mem.base);
+            if (bi < 0 || regs[bi].kind != 1)
+                return 0;
+            table_base = regs[bi].addr + (uint64_t)op->mem.disp;
+        }
+        entry_size = op->size;
+        scale = op->mem.scale ? (unsigned)op->mem.scale : entry_size;
+        sign_extend = 0;
+        bound = index_reg >= 0 && index_reg < 16 ? reg_bound[index_reg] : 0;
+    } else {
+        return 0;
+    }
+    if (entry_size != 4 && entry_size != 8)
+        return 0;
+    if (scale == 0)
+        scale = entry_size;
+    if (bound < 0 && lastcmp_reg == index_reg && lastcmp_val >= 0 && lastcmp_val <= 255)
+        bound = (int)lastcmp_val + 1;
+    else if (bound == 0 && lastcmp_reg == index_reg && lastcmp_val >= 0 && lastcmp_val <= 255)
+        bound = (int)lastcmp_val + 1;
+    if (bound <= 0 || bound > 256)
+        return 0;
+    uint32_t count = (uint32_t)bound;
+    uint64_t targets[256];
+    uint64_t cases[256];
+    memset(cases, 0, sizeof cases);
+    uint32_t ntargets = 0, ncases = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t foff = 0, avail = 0;
+        uint64_t loc = table_base + (uint64_t)i * scale;
+        if (!va_to_file(loc, &foff, &avail) || avail < entry_size)
+            break;
+        uint64_t entry = entry_size == 4 ? (uint64_t)rex_rd32(G.map + foff)
+                                        : rex_rd64(G.map + foff);
+        if (entry_size == 4 && sign_extend)
+            entry = (uint64_t)(int64_t)(int32_t)(uint32_t)entry;
+        uint64_t target = has_add ? add_base + entry : entry;
+        if (target < start || (hard_end && target >= hard_end) || !is_exec_va(target))
+            continue;
+        cases[i] = target;
+        ncases = i + 1;
+        int dup = 0;
+        for (uint32_t k = 0; k < ntargets; ++k)
+            if (targets[k] == target) { dup = 1; break; }
+        if (!dup)
+            targets[ntargets++] = target;
+    }
+    if (ntargets == 0)
+        return 0;
+    if (!cfg_add_jumptable(cfg, b->start, ci->address, table_base,
+                           index_reg < 0 ? 0xff : (uint8_t)index_reg,
+                           targets, ntargets, cases, ncases))
+        return 0;
+    for (uint32_t i = 0; i < ntargets; ++i) {
+        if (!wl_push(wl, targets[i])) {
+            cfg->stop = 1;
+            snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "allocation_failed");
+            break;
+        }
+    }
+    return 1;
+}
+
 static int insn_imm_target(const cs_insn *insn, uint64_t *target)
 {
     if (!insn->detail || insn->detail->x86.op_count == 0)
@@ -3787,6 +4318,24 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
         RBlock *b = cfg_new_block(cfg, bstart);
         if (!b)
             break;
+        JTReg jtregs[16];
+        memset(jtregs, 0, sizeof jtregs);
+        int reg_bound[16];
+        memset(reg_bound, 0, sizeof reg_bound);
+        for (size_t pi = 0; pi < cfg->nblocks; ++pi) {
+            const RBlock *pb = &cfg->blocks[pi];
+            if (!pb->cmp_valid || pb->start == bstart)
+                continue;
+            for (uint8_t e = 0; e < pb->succ_count; ++e) {
+                if (pb->succ_va[e] == bstart && pb->succ_kind[e] != 4) {
+                    int pi_reg = pb->cmp_reg;
+                    if (reg_bound[pi_reg] == 0 || pb->cmp_bound < reg_bound[pi_reg])
+                        reg_bound[pi_reg] = pb->cmp_bound;
+                }
+            }
+        }
+        int lastcmp_reg = -1;
+        int64_t lastcmp_val = 0;
         uint64_t va = bstart;
         int stop_block = 0;
         while (!stop_block && !cfg->stop) {
@@ -3858,6 +4407,7 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
 
             uint64_t target = 0;
             int has_target = insn_imm_target(ci, &target);
+            jt_step(ci, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
             if (insn_is_call(ci)) {
                 if (has_target) {
                     cfg_add_call(cfg, ri->va, target, 1);
@@ -3894,7 +4444,9 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
                             cfg_add_call(cfg, ri->va, target, 1);
                             if (cfg->ncalls) cfg->calls[cfg->ncalls - 1].tail = 1;
                         }
-                    } else {
+                    } else if (!cfg_try_jumptable(cfg, ci, b, jtregs, reg_bound,
+                                                   lastcmp_reg, lastcmp_val,
+                                                   &wl, start, hard_end)) {
                         uint64_t got = 0;
                         const GotRel *gr = NULL;
                         if (insn_rip_mem_target(ci, &got))
@@ -3936,6 +4488,11 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
             }
         }
         b->insn_count = (uint32_t)(cfg->ninsns - b->first_insn);
+        if (lastcmp_reg >= 0 && lastcmp_reg < 16 && reg_bound[lastcmp_reg] > 0) {
+            b->cmp_valid = 1;
+            b->cmp_reg = (uint8_t)lastcmp_reg;
+            b->cmp_bound = (uint16_t)reg_bound[lastcmp_reg];
+        }
         if (b->insn_count == 0) {
             cfg->nblocks--;
         }
@@ -4118,8 +4675,10 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg)
         buf_hex_field(out, "end", b->end, &bf);
         buf_key(out, "edges", &bf);
         buf_ch(out, '[');
+        int edge_first = 1;
         for (uint8_t e = 0; e < b->succ_count; ++e) {
-            if (e) buf_ch(out, ',');
+            if (!edge_first) buf_ch(out, ',');
+            edge_first = 0;
             buf_ch(out, '{');
             int ef = 1;
             buf_hex_field(out, "target", b->succ_va[e], &ef);
@@ -4130,7 +4689,28 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg)
             buf_json_cstr(out, kind, strlen(kind));
             buf_ch(out, '}');
         }
+        for (size_t jt = 0; jt < cfg->njtables; ++jt) {
+            const RJumpTable *t = &cfg->jtables[jt];
+            if (t->from != b->start)
+                continue;
+            for (uint32_t k = 0; k < t->count; ++k) {
+                if (!edge_first) buf_ch(out, ',');
+                edge_first = 0;
+                buf_ch(out, '{');
+                int ef = 1;
+                buf_hex_field(out, "target", t->targets[k], &ef);
+                buf_key(out, "kind", &ef);
+                buf_json_cstr(out, "jump_table", 10);
+                buf_ch(out, '}');
+            }
+        }
         buf_ch(out, ']');
+        for (size_t jt = 0; jt < cfg->njtables; ++jt) {
+            if (cfg->jtables[jt].from == b->start) {
+                buf_hex_field(out, "jump_table_base", cfg->jtables[jt].table_base, &bf);
+                break;
+            }
+        }
         if (b->unresolved_indirect) {
             buf_bool_field(out, "unresolved_indirect", 1, &bf);
         }
@@ -4141,6 +4721,7 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg)
     buf_ch(out, ']');
     buf_key(out, "calls", &first);
     emit_calls(out, cfg);
+    buf_dec_field(out, "jump_tables", cfg->njtables, &first);
     buf_key(out, "stop_reason", &first);
     buf_json_cstr(out, cfg->stop_reason, strlen(cfg->stop_reason));
     buf_bool_field(out, "indirect_calls", cfg->has_indirect_call, &first);
@@ -4154,39 +4735,41 @@ typedef struct {
     const uint8_t *strtab;
     uint64_t strsz;
     uint32_t name_off;
+    uint16_t source;
     uint8_t binding;
     uint8_t sym_type;
     uint8_t has_name;
-} FastSym;
+} FastRow;
+
+static void fast_row_merge_into(FastRow *dst, const FastRow *src)
+{
+    dst->source |= src->source;
+    if (src->end > dst->end)
+        dst->end = src->end;
+    if (src->sym_type > dst->sym_type)
+        dst->sym_type = src->sym_type;
+    if (src->has_name == 2) {
+        if (dst->has_name == 0) {
+            dst->strtab = src->strtab;
+            dst->strsz = src->strsz;
+            dst->has_name = 2;
+        }
+    } else if (src->has_name == 1) {
+        if (dst->has_name == 0
+            || (dst->has_name == 1 && src->binding > dst->binding)) {
+            dst->strtab = src->strtab;
+            dst->strsz = src->strsz;
+            dst->name_off = src->name_off;
+            dst->binding = src->binding;
+            dst->has_name = 1;
+        }
+    }
+}
 
 typedef struct {
     uint64_t addr;
     uint16_t source;
 } FastExtra;
-
-static void sym_radix_sort(FastSym *a, FastSym *tmp, size_t n)
-{
-    if (n < 2)
-        return;
-    size_t counts[65536];
-    for (int pass = 0; pass < 4; ++pass) {
-        memset(counts, 0, sizeof counts);
-        unsigned shift = (unsigned)pass * 16;
-        for (size_t i = 0; i < n; ++i)
-            counts[(a[i].addr >> shift) & 0xffffu]++;
-        size_t sum = 0;
-        for (size_t k = 0; k < 65536; ++k) {
-            size_t c = counts[k];
-            counts[k] = sum;
-            sum += c;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            unsigned key = (unsigned)((a[i].addr >> shift) & 0xffffu);
-            tmp[counts[key]++] = a[i];
-        }
-        memcpy(a, tmp, n * sizeof *a);
-    }
-}
 
 static int fast_extra_compare(const void *a, const void *b)
 {
@@ -4236,115 +4819,58 @@ static int write_fast_func_row(Buf *out, uint64_t addr, uint64_t end,
     return 1;
 }
 
-static uint64_t sym_hash64(uint64_t x)
-{
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ull;
-    x ^= x >> 33;
-    return x;
-}
-
-static FastSym *sym_hash_lookup(FastSym *syms, uint32_t *slots, size_t hslots, uint64_t addr)
-{
-    if (!slots || !hslots)
-        return NULL;
-    size_t mask = hslots - 1;
-    size_t pos = (size_t)(sym_hash64(addr) & mask);
-    for (size_t probes = 0; probes < hslots; ++probes) {
-        uint32_t v = slots[pos];
-        if (!v)
-            return NULL;
-        FastSym *s = &syms[v - 1];
-        if (s->addr == addr)
-            return s;
-        pos = (pos + 1) & mask;
-    }
-    return NULL;
-}
-
+/* Fast page listing: merge sorted .eh_frame_hdr starts, PLT stubs, seed
+   addresses and symbol starts into one page without building the full table. */
 typedef struct {
-    uint64_t addr;
-    uint64_t end;
-    const uint8_t *strtab;
+    const uint8_t *tab;
+    const uint8_t *str;
     uint64_t strsz;
-    uint32_t name_off;
-    uint16_t source;
-    uint8_t binding;
-    uint8_t has_name;
-    uint8_t sym_type;
-} FastRow;
+    uint64_t count;
+} FastSymTable;
 
-static int fast_row_compare(const void *a, const void *b)
+static int fast_key_compare(const void *a, const void *b)
 {
-    const FastRow *ra = a, *rb = b;
-    if (ra->addr < rb->addr) return -1;
-    if (ra->addr > rb->addr) return 1;
-    return 0;
+    uint64_t ka = *(const uint64_t *)a, kb = *(const uint64_t *)b;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
 }
 
-static void fast_row_merge_into(FastRow *dst, const FastRow *src)
-{
-    dst->source |= src->source;
-    if (src->end > dst->end)
-        dst->end = src->end;
-    if (src->sym_type > dst->sym_type)
-        dst->sym_type = src->sym_type;
-    if (src->has_name == 2) {
-        if (dst->has_name == 0) {
-            dst->strtab = src->strtab;
-            dst->strsz = src->strsz;
-            dst->has_name = 2;
-        }
-    } else if (src->has_name == 1) {
-        if (dst->has_name == 0
-            || (dst->has_name == 1 && src->binding > dst->binding)) {
-            dst->strtab = src->strtab;
-            dst->strsz = src->strsz;
-            dst->name_off = src->name_off;
-            dst->binding = src->binding;
-            dst->has_name = 1;
-        }
-    }
-}
-
-static void radix_sort_sym_indices(const FastSym *syms, uint32_t *idx,
-                                   uint32_t *tmp, size_t n)
+static void fast_keys_sort(uint64_t *keys, size_t n)
 {
     if (n < 2)
         return;
-    size_t counts[256];
-    for (int pass = 0; pass < 8; ++pass) {
-        memset(counts, 0, sizeof counts);
-        unsigned shift = (unsigned)pass * 8;
+    uint64_t *tmp = malloc(n * sizeof *tmp);
+    if (!tmp) {
+        qsort(keys, n, sizeof *keys, fast_key_compare);
+        return;
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        size_t counts[2048] = {0};
+        unsigned shift = 32u + (unsigned)pass * 11u;
         for (size_t i = 0; i < n; ++i)
-            counts[(syms[idx[i]].addr >> shift) & 0xffu]++;
+            counts[(keys[i] >> shift) & 0x7ffu]++;
         size_t sum = 0;
-        for (size_t k = 0; k < 256; ++k) {
+        for (size_t k = 0; k < 2048; ++k) {
             size_t c = counts[k];
             counts[k] = sum;
             sum += c;
         }
         for (size_t i = 0; i < n; ++i)
-            tmp[counts[(syms[idx[i]].addr >> shift) & 0xffu]++] = idx[i];
-        memcpy(idx, tmp, n * sizeof *idx);
+            tmp[counts[(keys[i] >> shift) & 0x7ffu]++] = keys[i];
+        memcpy(keys, tmp, n * sizeof *keys);
     }
+    free(tmp);
 }
 
-static size_t fast_sym_lower_bound(const FastSym *syms, const uint32_t *idx,
-                                   size_t n, uint64_t addr)
+static size_t fast_keys_lower_bound(const uint64_t *keys, size_t n, uint64_t addr)
 {
     size_t lo = 0, hi = n;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (syms[idx[mid]].addr < addr) lo = mid + 1; else hi = mid;
+        if ((keys[mid] >> 32) < addr) lo = mid + 1; else hi = mid;
     }
     return lo;
 }
 
-/* Fast page listing: gather one merged page from .eh_frame_hdr starts, PLT
-   and seed streams, then scan symbols once to annotate only those rows. */
 static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
                                  const uint8_t *name, size_t name_len)
 {
@@ -4359,31 +4885,150 @@ static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
     load_dynamic();
     load_plts();
 
-    FastExtra extras[64];
-    size_t nextras = 0;
-    if (G.e_entry && is_exec_va(G.e_entry))
-        extras[nextras++] = (FastExtra){ G.e_entry, FUNC_SRC_ENTRY };
+    FastExtra *extras = NULL;
+    size_t nextras = 0, capextras = 0;
+    int extra_oom = 0;
+    #define FAST_EXTRA_PUSH(ADDR, SRC) do { \
+        if (nextras == capextras) { \
+            size_t nc = capextras ? capextras * 2 : 64; \
+            FastExtra *np = realloc(extras, nc * sizeof *np); \
+            if (!np) { extra_oom = 1; break; } \
+            extras = np; \
+            capextras = nc; \
+        } \
+        extras[nextras++] = (FastExtra){ (ADDR), (SRC) }; \
+    } while (0)
+    if (G.e_entry)
+        FAST_EXTRA_PUSH(G.e_entry, FUNC_SRC_ENTRY);
     if (G.dyn.loaded) {
         uint64_t arrays[3] = { G.dyn.init_array, G.dyn.fini_array, G.dyn.preinit_array };
         uint64_t sizes[3] = { G.dyn.init_arraysz, G.dyn.fini_arraysz, G.dyn.preinit_arraysz };
-        for (int ai = 0; ai < 3; ++ai) {
+        for (int ai = 0; ai < 3 && !extra_oom; ++ai) {
             if (!arrays[ai] || !sizes[ai])
                 continue;
-            for (uint64_t off = 0; off + 8 <= sizes[ai] && nextras < 64; off += 8) {
+            for (uint64_t off = 0; off + 8 <= sizes[ai]; off += 8) {
                 uint64_t ptr = 0;
                 if (!read_u64_va(arrays[ai] + off, &ptr))
                     break;
-                if (ptr && ptr != UINT64_MAX && is_exec_va(ptr))
-                    extras[nextras++] = (FastExtra){ ptr, FUNC_SRC_INIT_ARRAY };
+                if (ptr && ptr != UINT64_MAX) {
+                    FAST_EXTRA_PUSH(ptr, FUNC_SRC_INIT_ARRAY);
+                    if (extra_oom)
+                        break;
+                }
             }
         }
-        if (G.dyn.init && is_exec_va(G.dyn.init) && nextras < 64)
-            extras[nextras++] = (FastExtra){ G.dyn.init, FUNC_SRC_INIT_ARRAY };
-        if (G.dyn.fini && is_exec_va(G.dyn.fini) && nextras < 64)
-            extras[nextras++] = (FastExtra){ G.dyn.fini, FUNC_SRC_INIT_ARRAY };
+        if (!extra_oom && G.dyn.init)
+            FAST_EXTRA_PUSH(G.dyn.init, FUNC_SRC_INIT_ARRAY);
+        if (!extra_oom && G.dyn.fini)
+            FAST_EXTRA_PUSH(G.dyn.fini, FUNC_SRC_INIT_ARRAY);
+    } else {
+        const RexSec *ia = find_section_name(".init_array");
+        if (ia && !extra_oom) {
+            for (uint64_t off = 0; off + 8 <= ia->size; off += 8) {
+                uint64_t ptr = 0;
+                if (!read_u64_va(ia->addr + off, &ptr))
+                    break;
+                if (ptr && ptr != UINT64_MAX) {
+                    FAST_EXTRA_PUSH(ptr, FUNC_SRC_INIT_ARRAY);
+                    if (extra_oom)
+                        break;
+                }
+            }
+        }
+        const RexSec *fa = find_section_name(".fini_array");
+        if (fa && !extra_oom) {
+            for (uint64_t off = 0; off + 8 <= fa->size; off += 8) {
+                uint64_t ptr = 0;
+                if (!read_u64_va(fa->addr + off, &ptr))
+                    break;
+                if (ptr && ptr != UINT64_MAX) {
+                    FAST_EXTRA_PUSH(ptr, FUNC_SRC_INIT_ARRAY);
+                    if (extra_oom)
+                        break;
+                }
+            }
+        }
+    }
+    #undef FAST_EXTRA_PUSH
+    if (extra_oom) {
+        free(extras);
+        return 0;
     }
     if (nextras > 1)
         qsort(extras, nextras, sizeof *extras, fast_extra_compare);
+
+    FastSymTable tabs[4];
+    size_t ntabs = 0;
+    uint64_t total_syms = 0;
+    if (G.sec_valid && G.secs) {
+        for (size_t si = 0; si < G.shnum; ++si) {
+            const RexSec *ss = &G.secs[si];
+            if (ss->type != 2 && ss->type != 11)
+                continue;
+            if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+                continue;
+            const RexSec *strsec = section_by_index(ss->link);
+            if (!strsec || strsec->type != 3 || strsec->off > G.size
+                || strsec->size > G.size - strsec->off)
+                continue;
+            uint64_t count = ss->size / 24;
+            if (ntabs >= 4 || count > (1ull << 29)) {
+                free(extras);
+                return 0;
+            }
+            tabs[ntabs++] = (FastSymTable){ G.map + ss->off, G.map + strsec->off,
+                                            strsec->size, count };
+            total_syms += count;
+        }
+    }
+    uint64_t *keys = NULL;
+    size_t nkeys = 0;
+    int all_low = 1;
+    if (total_syms > 0) {
+        if (total_syms > SIZE_MAX / sizeof *keys) {
+            free(extras);
+            return 0;
+        }
+        keys = malloc((size_t)total_syms * sizeof *keys);
+        if (!keys) {
+            free(extras);
+            return 0;
+        }
+        for (size_t ti = 0; ti < ntabs; ++ti) {
+            const FastSymTable *tb = &tabs[ti];
+            for (uint64_t i = 0; i < tb->count; ++i) {
+                const uint8_t *p = tb->tab + (size_t)i * 24;
+                uint8_t ty = p[4] & 15;
+                if (ty != 2 && ty != 10)
+                    continue;
+                uint16_t shndx = rex_rd16(p + 6);
+                if (shndx == 0)
+                    continue;
+                uint64_t val = rex_rd64(p + 8);
+                if (val == 0)
+                    continue;
+                if (G.sec_valid && shndx < G.shnum) {
+                    if (!(G.secs[shndx].flags & 4))
+                        continue;
+                } else if (!is_exec_va(val)) {
+                    continue;
+                }
+                if (val > 0xffffffffull) {
+                    all_low = 0;
+                    break;
+                }
+                keys[nkeys++] = (val << 32) | ((uint64_t)ti << 29) | i;
+            }
+            if (!all_low)
+                break;
+        }
+    }
+    if (!all_low) {
+        free(keys);
+        free(extras);
+        return 0; /* high addresses fall back to the complete table path */
+    }
+    fast_keys_sort(keys, nkeys);
 
     size_t iplt = 0;
     if (cursor) {
@@ -4408,297 +5053,105 @@ static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
         ihdr++;
         hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
     }
+    size_t ikeys = cursor ? fast_keys_lower_bound(keys, nkeys, cursor) : 0;
 
-    FastRow *rows = malloc((size_t)limit * sizeof *rows);
-    if (!rows)
-        return 0;
+    buf_lit(out, "{\"schema_version\":1,\"items\":[");
     size_t nrows = 0;
     while (nrows < limit) {
         uint64_t s_hdr = hdr_ok ? hdr_start : UINT64_MAX;
         uint64_t s_plt = iplt < G.nplts ? G.plts[iplt].stub : UINT64_MAX;
         uint64_t s_ext = iextra < nextras ? extras[iextra].addr : UINT64_MAX;
+        uint64_t s_sym = ikeys < nkeys ? (keys[ikeys] >> 32) : UINT64_MAX;
         uint64_t addr = s_hdr;
         if (s_plt < addr) addr = s_plt;
         if (s_ext < addr) addr = s_ext;
+        if (s_sym < addr) addr = s_sym;
         if (addr == UINT64_MAX)
             break;
-        FastRow *row = &rows[nrows];
-        memset(row, 0, sizeof *row);
-        row->addr = addr;
+        FastRow row;
+        memset(&row, 0, sizeof row);
+        row.addr = addr;
         if (s_hdr == addr) {
-            row->source |= FUNC_SRC_EH_FRAME;
-            uint64_t eo = 0, avail = 0;
-            if (va_to_file(hdr_fva, &eo, &avail)) {
-                EhCtx ctx = eh_ctx();
-                RexFde fde;
-                if (parse_fde(&ctx, eo, &fde) && fde.end > row->end)
-                    row->end = fde.end;
-            }
-            ihdr++;
-            hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
-            while (hdr_ok && hdr_start == 0) {
+            while (hdr_ok && hdr_start == addr) {
+                row.source |= FUNC_SRC_EH_FRAME;
+                uint64_t eo = 0, avail = 0;
+                if (va_to_file(hdr_fva, &eo, &avail)) {
+                    EhCtx ctx = eh_ctx();
+                    RexFde fde;
+                    if (parse_fde(&ctx, eo, &fde) && fde.end > row.end)
+                        row.end = fde.end;
+                }
                 ihdr++;
                 hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
+                while (hdr_ok && hdr_start == 0) {
+                    ihdr++;
+                    hdr_ok = ihdr < G.eh_hdr.count && eh_hdr_entry(&table, ihdr, &hdr_start, &hdr_fva);
+                }
             }
         }
         if (s_plt == addr) {
-            row->name_off = 0;
-            row->strtab = G.plts[iplt].name;
-            row->strsz = G.plts[iplt].name_len;
-            row->has_name = 2; /* marker: PLT name pointer fields */
-            row->source |= FUNC_SRC_PLT;
-            if (G.plts[iplt].end > row->end)
-                row->end = G.plts[iplt].end;
-            iplt++;
+            while (iplt < G.nplts && G.plts[iplt].stub == addr) {
+                if (row.has_name != 2) {
+                    row.strtab = G.plts[iplt].name;
+                    row.strsz = G.plts[iplt].name_len;
+                    row.has_name = 2; /* PLT name is stored as a pointer */
+                }
+                if (row.sym_type < 2)
+                    row.sym_type = 2;
+                row.source |= FUNC_SRC_PLT;
+                if (G.plts[iplt].end > row.end)
+                    row.end = G.plts[iplt].end;
+                iplt++;
+            }
         }
         if (s_ext == addr) {
-            row->source |= extras[iextra].source;
-            iextra++;
+            while (iextra < nextras && extras[iextra].addr == addr) {
+                row.source |= extras[iextra].source;
+                iextra++;
+            }
         }
-        if (nrows > 0 && rows[nrows - 1].addr == addr) {
-            /* Duplicate table entry: merge into previous row. */
-            rows[nrows - 1].source |= row->source;
-            if (row->end > rows[nrows - 1].end)
-                rows[nrows - 1].end = row->end;
-            continue;
+        if (s_sym == addr) {
+            while (ikeys < nkeys && (keys[ikeys] >> 32) == addr) {
+                uint64_t key = keys[ikeys++];
+                uint32_t ref = (uint32_t)key;
+                unsigned ti = ref >> 29;
+                uint32_t idx = ref & ((1u << 29) - 1);
+                const FastSymTable *tb = &tabs[ti];
+                const uint8_t *p = tb->tab + (size_t)idx * 24;
+                uint8_t info = p[4];
+                uint32_t name_off = rex_rd32(p);
+                uint64_t sz = rex_rd64(p + 16);
+                FastRow add;
+                memset(&add, 0, sizeof add);
+                add.addr = addr;
+                add.end = sz > 0 && sz < UINT64_MAX - addr ? addr + sz : 0;
+                add.strtab = tb->str;
+                add.strsz = tb->strsz;
+                add.name_off = name_off;
+                add.binding = info >> 4;
+                add.has_name = name_off != 0 ? 1 : 0;
+                add.sym_type = info & 15;
+                add.source = FUNC_SRC_SYMBOL;
+                fast_row_merge_into(&row, &add);
+            }
         }
+        const uint8_t *nm = NULL;
+        size_t nl = 0;
+        if (row.has_name == 2) {
+            nm = row.strtab;
+            nl = (size_t)row.strsz;
+        } else if (row.has_name == 1) {
+            str_at(row.strtab, (size_t)row.strsz, row.name_off, &nm, &nl);
+        }
+        write_fast_func_row(out, row.addr, row.end, nm, nl, row.source,
+                            row.sym_type, nrows == 0);
         nrows++;
     }
     uint64_t next = UINT64_MAX;
     if (hdr_ok && hdr_start < next) next = hdr_start;
     if (iplt < G.nplts && G.plts[iplt].stub < next) next = G.plts[iplt].stub;
     if (iextra < nextras && extras[iextra].addr < next) next = extras[iextra].addr;
-
-    /* Build a compact page index over the sorted .eh_frame_hdr starts so
-       symbol membership checks are O(1) page lookup + tiny binary search. */
-    const int hdr_fast3b = G.eh_hdr.table_enc == 0x3b && table.entry_size == 8;
-    const uint8_t *hdr_tab = table.table;
-    const uint64_t hdr_base = G.eh_hdr.hdr_addr;
-    uint64_t hdr_min = 0, hdr_max = 0;
-    unsigned page_shift = 12;
-    size_t npages = 0;
-    uint32_t *page_start = NULL, *page_end = NULL;
-    int page_index_ok = 0;
-    if (G.eh_hdr.count && eh_hdr_start_at(&table, 0, &hdr_min)
-        && eh_hdr_start_at(&table, G.eh_hdr.count - 1, &hdr_max) && hdr_max >= hdr_min) {
-        uint64_t span = hdr_max - hdr_min;
-        while (span > ((uint64_t)65535u << page_shift) && page_shift < 20)
-            page_shift++;
-        npages = (size_t)((span >> page_shift) + 1);
-        if (npages <= 65536) {
-            page_start = malloc(npages * sizeof *page_start);
-            page_end = malloc(npages * sizeof *page_end);
-            if (page_start && page_end) {
-                memset(page_start, 0xff, npages * sizeof *page_start);
-                memset(page_end, 0xff, npages * sizeof *page_end);
-                int ok = 1;
-                if (hdr_fast3b) {
-                    for (uint64_t i = 0; i < G.eh_hdr.count; ++i) {
-                        uint64_t st = hdr_base + (uint64_t)(int64_t)(int32_t)rex_rd32(hdr_tab + i * 8);
-                        size_t pg = (size_t)((st - hdr_min) >> page_shift);
-                        if (pg >= npages) { ok = 0; break; }
-                        if (page_start[pg] == UINT32_MAX)
-                            page_start[pg] = (uint32_t)i;
-                        page_end[pg] = (uint32_t)i;
-                    }
-                } else {
-                    for (uint64_t i = 0; i < G.eh_hdr.count; ++i) {
-                        uint64_t st = 0;
-                        if (!eh_hdr_start_at(&table, i, &st)) {
-                            ok = 0;
-                            break;
-                        }
-                        size_t pg = (size_t)((st - hdr_min) >> page_shift);
-                        if (pg >= npages) { ok = 0; break; }
-                        if (page_start[pg] == UINT32_MAX)
-                            page_start[pg] = (uint32_t)i;
-                        page_end[pg] = (uint32_t)i;
-                    }
-                }
-                if (ok)
-                    page_index_ok = 1;
-            }
-        }
-    }
-    if (!page_index_ok && G.eh_hdr.count) {
-        free(page_start);
-        free(page_end);
-        free(rows);
-        return 0;
-    }
-    size_t hslots = 1;
-    while (hslots < nrows * 2)
-        hslots <<= 1;
-    uint32_t *slots = nrows ? calloc(hslots, sizeof *slots) : NULL;
-    if (nrows && !slots) {
-        free(page_start); free(page_end); free(rows);
-        return 0;
-    }
-    size_t hmask = hslots ? hslots - 1 : 0;
-    for (size_t i = 0; i < nrows; ++i) {
-        size_t pos = (size_t)(sym_hash64(rows[i].addr) & hmask);
-        while (slots[pos])
-            pos = (pos + 1) & hmask;
-        slots[pos] = (uint32_t)(i + 1);
-    }
-    FastRow *symonly = NULL;
-    size_t nsymonly = 0, capsymonly = 0;
-    if (G.sec_valid && G.secs) {
-        for (size_t si = 0; si < G.shnum; ++si) {
-            const RexSec *ss = &G.secs[si];
-            if (ss->type != 2 && ss->type != 11)
-                continue;
-            if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
-                continue;
-            const RexSec *strsec = section_by_index(ss->link);
-            if (!strsec || strsec->type != 3 || strsec->off > G.size
-                || strsec->size > G.size - strsec->off)
-                continue;
-            uint64_t count = ss->size / 24;
-            const uint8_t *tab = G.map + ss->off;
-            for (uint64_t i = 0; i < count; ++i) {
-                const uint8_t *p = tab + i * 24;
-                uint8_t info = p[4];
-                uint8_t ty = info & 15;
-                if (ty != 2 && ty != 10)
-                    continue;
-                uint16_t shndx = rex_rd16(p + 6);
-                if (shndx == 0)
-                    continue;
-                uint64_t val = rex_rd64(p + 8);
-                if (val == 0)
-                    continue;
-                if (G.sec_valid && shndx < G.shnum) {
-                    if (!(G.secs[shndx].flags & 4))
-                        continue;
-                } else if (!is_exec_va(val)) {
-                    continue;
-                }
-                FastRow add;
-                memset(&add, 0, sizeof add);
-                add.addr = val;
-                uint64_t sz = rex_rd64(p + 16);
-                add.end = sz > 0 && sz < UINT64_MAX - val ? val + sz : 0;
-                add.strtab = G.map + strsec->off;
-                add.strsz = strsec->size;
-                add.name_off = rex_rd32(p);
-                add.binding = info >> 4;
-                add.has_name = add.name_off != 0 ? 1 : 0;
-                add.sym_type = ty;
-                add.source = FUNC_SRC_SYMBOL;
-                int matched = 0;
-                if (nrows) {
-                    size_t pos = (size_t)(sym_hash64(val) & hmask);
-                    for (;;) {
-                        uint32_t v = slots[pos];
-                        if (!v) break;
-                        if (rows[v - 1].addr == val) {
-                            fast_row_merge_into(&rows[v - 1], &add);
-                            matched = 1;
-                            break;
-                        }
-                        pos = (pos + 1) & hmask;
-                    }
-                }
-                if (matched || val < cursor)
-                    continue;
-                int in_hdr = 0;
-                if (val >= hdr_min && val <= hdr_max) {
-                    size_t pg = (size_t)((val - hdr_min) >> page_shift);
-                    if (pg < npages && page_start[pg] != UINT32_MAX) {
-                        uint64_t lo = page_start[pg], hi = (uint64_t)page_end[pg] + 1;
-                        if (hdr_fast3b) {
-                            while (lo < hi) {
-                                uint64_t mid = lo + (hi - lo) / 2;
-                                uint64_t st = hdr_base + (uint64_t)(int64_t)(int32_t)rex_rd32(hdr_tab + mid * 8);
-                                if (st < val) lo = mid + 1; else hi = mid;
-                            }
-                            if (lo <= page_end[pg]) {
-                                uint64_t st = hdr_base + (uint64_t)(int64_t)(int32_t)rex_rd32(hdr_tab + lo * 8);
-                                if (st == val)
-                                    in_hdr = 1;
-                            }
-                        } else {
-                            while (lo < hi) {
-                                uint64_t mid = lo + (hi - lo) / 2;
-                                uint64_t st = 0;
-                                if (!eh_hdr_start_at(&table, mid, &st)) break;
-                                if (st < val) lo = mid + 1; else hi = mid;
-                            }
-                            if (lo <= page_end[pg]) {
-                                uint64_t st = 0;
-                                if (eh_hdr_start_at(&table, lo, &st) && st == val)
-                                    in_hdr = 1;
-                            }
-                        }
-                    }
-                }
-                if (in_hdr)
-                    continue;
-                if (nsymonly >= 8192) {
-                    free(symonly); free(slots); free(page_start); free(page_end); free(rows);
-                    return 0;
-                }
-                if (nsymonly == capsymonly) {
-                    size_t nc = capsymonly ? capsymonly * 2 : 16;
-                    FastRow *next_sym = realloc(symonly, nc * sizeof *next_sym);
-                    if (!next_sym) {
-                        free(symonly); free(slots); free(page_start); free(page_end); free(rows);
-                        return 0;
-                    }
-                    symonly = next_sym;
-                    capsymonly = nc;
-                }
-                symonly[nsymonly++] = add;
-            }
-        }
-    }
-    free(slots);
-    free(page_start);
-    free(page_end);
-    if (nsymonly) {
-        size_t total = nrows + nsymonly;
-        FastRow *all = malloc(total * sizeof *all);
-        if (!all) {
-            free(symonly); free(rows);
-            return 0;
-        }
-        memcpy(all, rows, nrows * sizeof *all);
-        memcpy(all + nrows, symonly, nsymonly * sizeof *all);
-        qsort(all, total, sizeof *all, fast_row_compare);
-        size_t merged = 0;
-        for (size_t i = 0; i < total; ++i) {
-            if (merged > 0 && all[merged - 1].addr == all[i].addr) {
-                fast_row_merge_into(&all[merged - 1], &all[i]);
-                continue;
-            }
-            all[merged++] = all[i];
-        }
-        if (merged > limit) {
-            if (all[limit].addr < next)
-                next = all[limit].addr;
-            merged = limit;
-        }
-        free(rows);
-        rows = all;
-        nrows = merged;
-        free(symonly);
-    }
-    buf_lit(out, "{\"schema_version\":1,\"items\":[");
-    for (size_t i = 0; i < nrows; ++i) {
-        FastRow *row = &rows[i];
-        const uint8_t *nm = NULL;
-        size_t nl = 0;
-        if (row->has_name == 2) {
-            /* PLT name was stored as a pointer in strtab/strsz. */
-            nm = row->strtab;
-            nl = (size_t)row->strsz;
-        } else if (row->has_name == 1) {
-            str_at(row->strtab, (size_t)row->strsz, row->name_off, &nm, &nl);
-        }
-        write_fast_func_row(out, row->addr, row->end, nm, nl, row->source,
-                            row->sym_type, i == 0);
-    }
+    if (ikeys < nkeys && (keys[ikeys] >> 32) < next) next = keys[ikeys] >> 32;
     int more = next != UINT64_MAX;
     buf_lit(out, "],\"stop_reason\":");
     buf_ch(out, '"');
@@ -4710,7 +5163,8 @@ static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
         buf_ch(out, '"');
     }
     buf_ch(out, '}');
-    free(rows);
+    free(keys);
+    free(extras);
     return 1;
 }
 
@@ -4790,7 +5244,7 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
     uint64_t end = fcopy.end;
     CFG cfg;
     if (!cfg_parse(start, end, &cfg)) {
-        free(cfg.blocks); free(cfg.insns); free(cfg.calls);
+        cfg_free(&cfg);
         return AN_ERR_NOT_FOUND;
     }
     if (fcopy.end == 0) fcopy.end = cfg.computed_end;
@@ -4816,8 +5270,11 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
         uint64_t edge_count = 0;
         for (size_t i = 0; i < cfg.nblocks; ++i)
             edge_count += cfg.blocks[i].succ_count;
+        for (size_t i = 0; i < cfg.njtables; ++i)
+            edge_count += cfg.jtables[i].count;
         buf_dec_field(out, "edges", edge_count, &first);
         buf_dec_field(out, "calls", cfg.ncalls, &first);
+        buf_dec_field(out, "jump_tables", cfg.njtables, &first);
         buf_key(out, "call_targets", &first);
         emit_calls(out, &cfg);
         buf_key(out, "stop_reason", &first);
@@ -4826,9 +5283,7 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
         buf_bool_field(out, "unresolved_jumps", cfg.has_unresolved_jump, &first);
         buf_ch(out, '}');
     }
-    free(cfg.blocks);
-    free(cfg.insns);
-    free(cfg.calls);
+    cfg_free(&cfg);
     return AN_OK;
 }
 
@@ -4885,7 +5340,7 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             continue;
         CFG cfg;
         if (!cfg_parse(fcopy.addr, fcopy.end, &cfg)) {
-            free(cfg.blocks); free(cfg.insns); free(cfg.calls);
+            cfg_free(&cfg);
             continue;
         }
         for (size_t ci = 0; ci < cfg.ncalls; ++ci) {
@@ -4944,9 +5399,7 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             }
             edges[nedges++] = e;
         }
-        free(cfg.blocks);
-        free(cfg.insns);
-        free(cfg.calls);
+        cfg_free(&cfg);
     }
     buf_ch(out, '{');
     int first = 1;
@@ -5063,16 +5516,30 @@ static const RexSec *section_for_va(uint64_t va)
     return NULL;
 }
 
-static void emit_reloc_ref_row(Buf *out, uint64_t from, const char *kind,
-                               const uint8_t *symbol, size_t symbol_len,
-                               const RexSec *relsec, const RexSec *targetsec,
-                               int *rows, int limit, int *truncated)
+typedef struct {
+    int rows;
+    int limit;
+    int truncated;
+    int scan_limited;
+    int nseen;
+    uint64_t seen[512];
+} DataRefState;
+
+static int emit_data_ref_row(Buf *out, DataRefState *st, uint64_t from,
+                             const char *kind,
+                             const uint8_t *symbol, size_t symbol_len,
+                             const RexSec *relsec, const RexSec *srcsec,
+                             const RexSec *targetsec)
 {
-    if (*rows >= limit) {
-        *truncated = 1;
-        return;
+    if (st->rows >= st->limit) {
+        st->truncated = 1;
+        return 0;
     }
-    if (*rows) buf_ch(out, ',');
+    for (int i = 0; i < st->nseen; ++i) {
+        if (st->seen[i] == from)
+            return 0;
+    }
+    if (st->rows) buf_ch(out, ',');
     buf_ch(out, '{');
     int f = 1;
     buf_hex_field(out, "from", from, &f);
@@ -5082,21 +5549,29 @@ static void emit_reloc_ref_row(Buf *out, uint64_t from, const char *kind,
         buf_str_field(out, "symbol", symbol, symbol_len, &f);
     if (relsec && relsec->name_len)
         buf_str_field(out, "relocation_section", relsec->name, relsec->name_len, &f);
+    if (srcsec && srcsec->name_len)
+        buf_str_field(out, "source_section", srcsec->name, srcsec->name_len, &f);
     if (targetsec && targetsec->name_len)
         buf_str_field(out, "target_section", targetsec->name, targetsec->name_len, &f);
     buf_ch(out, '}');
-    (*rows)++;
+    if (st->nseen < (int)(sizeof st->seen / sizeof st->seen[0]))
+        st->seen[st->nseen++] = from;
+    st->rows++;
+    return 1;
 }
 
-/* Relocation-based references are data pointers whose target is encoded in
-   ELF relocation metadata (RELA/REL sections and RELR bitmaps). */
+/* References from data are relocation metadata (RELA/REL/RELR) plus direct
+   absolute pointer values stored in allocated non-executable sections. */
 static int emit_data_refs(Buf *out, uint64_t target, int limit)
 {
     load_sections();
-    int rows = 0, truncated = 0;
+    DataRefState st;
+    memset(&st, 0, sizeof st);
+    st.limit = limit;
     buf_ch(out, '[');
+    const RexSec *targetsec = section_for_va(target);
     if (G.sec_valid && G.secs) {
-        for (size_t si = 0; si < G.shnum && !truncated; ++si) {
+        for (size_t si = 0; si < G.shnum && !st.truncated; ++si) {
             const RexSec *rs = &G.secs[si];
             if (rs->type == 4 || rs->type == 9) {
                 int rela = rs->type == 4;
@@ -5109,9 +5584,9 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                 const uint8_t *strtab = NULL;
                 uint64_t strsz = 0, nsyms = 0;
                 symtab_for_reloc(rs, &symsec, &strtab, &strsz, &nsyms);
-                const RexSec *targetsec = section_by_index(rs->info);
+                const RexSec *rel_targetsec = section_by_index(rs->info);
                 uint64_t n = rs->size / esz;
-                for (uint64_t j = 0; j < n && !truncated; ++j) {
+                for (uint64_t j = 0; j < n && !st.truncated; ++j) {
                     const uint8_t *p = G.map + rs->off + j * esz;
                     uint64_t roff = rex_rd64(p);
                     uint64_t info = rex_rd64(p + 8);
@@ -5123,9 +5598,8 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                             addend = (int64_t)rex_rd64(G.map + voff);
                     }
                     if ((rtype == 8 || rtype == 37) && (uint64_t)addend == target) {
-                        emit_reloc_ref_row(out, roff, "relative_relocation",
-                                           NULL, 0, rs, targetsec,
-                                           &rows, limit, &truncated);
+                        emit_data_ref_row(out, &st, roff, "relative_relocation",
+                                          NULL, 0, rs, NULL, rel_targetsec);
                         continue;
                     }
                     uint32_t symidx = (uint32_t)(info >> 32);
@@ -5136,18 +5610,18 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                         const uint8_t *nm = NULL;
                         size_t nl = 0;
                         str_at(strtab, (size_t)strsz, sym.name_off, &nm, &nl);
-                        emit_reloc_ref_row(out, roff, "symbol_relocation",
-                                           nm, nl, rs, targetsec,
-                                           &rows, limit, &truncated);
+                        emit_data_ref_row(out, &st, roff, "symbol_relocation",
+                                          nm, nl, rs, NULL, rel_targetsec);
                     }
                 }
-            } else if (rs->type == 19 && rs->off <= G.size && rs->size <= G.size - rs->off) {
+            } else if (rs->type == 19 && rs->off <= G.size
+                       && rs->size <= G.size - rs->off) {
                 /* SHT_RELR: even entries give a base address; odd entries are
                    63-bit bitmaps over following 8-byte slots. */
                 uint64_t n = rs->size / 8;
                 uint64_t loc = 0;
                 int have_base = 0;
-                for (uint64_t j = 0; j < n && !truncated; ++j) {
+                for (uint64_t j = 0; j < n && !st.truncated; ++j) {
                     uint64_t e = rex_rd64(G.map + rs->off + j * 8);
                     if (!(e & 1)) {
                         loc = e;
@@ -5155,20 +5629,20 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                         uint64_t foff = 0, avail = 0;
                         if (va_to_file(loc, &foff, &avail) && avail >= 8
                             && rex_rd64(G.map + foff) == target) {
-                            emit_reloc_ref_row(out, loc, "relative_relocation",
-                                               NULL, 0, rs, NULL, &rows, limit, &truncated);
+                            emit_data_ref_row(out, &st, loc, "relative_relocation",
+                                              NULL, 0, rs, NULL, targetsec);
                         }
                         loc += 8;
                     } else if (have_base) {
-                        for (unsigned bit = 1; bit < 64 && !truncated; ++bit) {
+                        for (unsigned bit = 1; bit < 64 && !st.truncated; ++bit) {
                             if (e & (1ull << bit)) {
                                 uint64_t where = loc + (uint64_t)(bit - 1) * 8;
                                 uint64_t foff = 0, avail = 0;
                                 if (va_to_file(where, &foff, &avail) && avail >= 8
                                     && rex_rd64(G.map + foff) == target) {
-                                    emit_reloc_ref_row(out, where, "relative_relocation",
-                                                       NULL, 0, rs, NULL,
-                                                       &rows, limit, &truncated);
+                                    emit_data_ref_row(out, &st, where,
+                                                      "relative_relocation",
+                                                      NULL, 0, rs, NULL, targetsec);
                                 }
                             }
                         }
@@ -5178,11 +5652,46 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
             }
         }
     }
-    buf_ch(out, ']');
-    if (truncated) {
-        buf_lit(out, ",\"data_refs_truncated\":true");
+    if (!st.truncated && target != 0) {
+        uint64_t budget = 64ull * 1024 * 1024;
+        for (size_t si = 0; si < G.shnum && !st.truncated; ++si) {
+            const RexSec *sc = &G.secs[si];
+            if (!(sc->flags & 2) || (sc->flags & 4) || sc->type == 8)
+                continue;
+            if (sc->size < 8 || sc->off > G.size || sc->size > G.size - sc->off)
+                continue;
+            if (budget < 8) {
+                st.scan_limited = 1;
+                break;
+            }
+            uint64_t len = sc->size;
+            if (len > budget) {
+                len = budget & ~7ull;
+                st.scan_limited = 1;
+            }
+            uint64_t off = sc->off, va = sc->addr;
+            while (len >= 8 && (va & 7)) {
+                va++;
+                off++;
+                len--;
+            }
+            for (uint64_t p = 0; p + 8 <= len; p += 8) {
+                uint64_t val = rex_rd64(G.map + off + p);
+                if (val != target)
+                    continue;
+                if (!emit_data_ref_row(out, &st, va + p, "pointer", NULL, 0,
+                                       NULL, sc, targetsec))
+                    break;
+            }
+            budget -= sc->size < budget ? sc->size : budget;
+        }
     }
-    return rows;
+    buf_ch(out, ']');
+    if (st.truncated)
+        buf_lit(out, ",\"data_refs_truncated\":true");
+    if (st.scan_limited)
+        buf_lit(out, ",\"data_scan_limited\":true");
+    return st.rows;
 }
 
 static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t limit)
@@ -5504,6 +6013,130 @@ static int parse_hex_pattern(const uint8_t *s, size_t n, uint8_t *dst, size_t ca
     }
     *out_len = n / 2;
     return 1;
+}
+
+static int emit_wstrings_query(Buf *out, uint64_t cursor, uint64_t limit)
+{
+    if (limit == 0 || limit > AN_MAX_PAGE)
+        return AN_ERR_ARGS;
+    if (cursor >= G.size)
+        cursor = G.size;
+    uint64_t pos = cursor;
+    uint64_t scanned = 0;
+    uint64_t rows = 0;
+    uint64_t budget = 4ull * 1024 * 1024;
+    const char *stop = "end";
+    uint64_t next = 0;
+    buf_lit(out, "{\"schema_version\":1,\"items\":[");
+    int before_run = 0;
+    if (cursor >= 2) {
+        uint8_t lo = G.map[cursor - 2], hi = G.map[cursor - 1];
+        before_run = lo >= 32 && lo <= 126 && hi == 0;
+    }
+    while (pos + 1 < G.size) {
+        if (scanned >= budget) {
+            stop = "scan_limit";
+            next = pos;
+            break;
+        }
+        uint8_t lo = G.map[pos], hi = G.map[pos + 1];
+        if (!(lo >= 32 && lo <= 126 && hi == 0)) {
+            pos += 2;
+            scanned += 2;
+            continue;
+        }
+        uint64_t start = pos;
+        uint64_t chars = 0;
+        uint8_t preview[160];
+        uint64_t preview_len = 0;
+        int truncated = 0;
+        int run_before = (start == cursor) && before_run;
+        int generated = 0;
+        while (pos + 1 < G.size) {
+            lo = G.map[pos];
+            hi = G.map[pos + 1];
+            if (!(lo >= 32 && lo <= 126 && hi == 0))
+                break;
+            if (chars < 160) {
+                preview[chars] = lo;
+                preview_len = chars + 1;
+            } else {
+                truncated = 1;
+            }
+            chars++;
+            pos += 2;
+            scanned += 2;
+            if (chars > 1024 * 1024) {
+                truncated = 1;
+                break;
+            }
+        }
+        if (chars < 4) {
+            if (pos + 1 < G.size) {
+                pos += 2;
+                scanned += 2;
+            }
+            continue;
+        }
+        if (rows == limit) {
+            stop = "page_limit";
+            next = start;
+            break;
+        }
+        if (rows) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int f = 1;
+        buf_hex_field(out, "file_offset", start, &f);
+        buf_key(out, "text", &f);
+        buf_json_str(out, preview, (size_t)preview_len);
+        if (truncated) {
+            buf_key(out, "length", &f);
+            buf_dec(out, chars);
+            buf_key(out, "preview_truncated", &f);
+            buf_lit(out, "true");
+        }
+        if (run_before) {
+            buf_key(out, "continues_before", &f);
+            buf_lit(out, "true");
+        }
+        buf_ch(out, '}');
+        rows++;
+        generated = 1;
+        (void)generated;
+        if (pos + 1 >= G.size)
+            break;
+        if (rows >= limit) {
+            /* Look at the next printable pair; if none, finish cleanly. */
+            uint64_t p2 = pos;
+            while (p2 + 1 < G.size) {
+                uint8_t l2 = G.map[p2], h2 = G.map[p2 + 1];
+                if (l2 >= 32 && l2 <= 126 && h2 == 0)
+                    break;
+                p2 += 2;
+            }
+            if (p2 + 1 < G.size) {
+                stop = "page_limit";
+                next = p2;
+            }
+            break;
+        }
+        if (scanned >= budget) {
+            stop = "scan_limit";
+            next = pos;
+            break;
+        }
+    }
+    buf_lit(out, "],\"stop_reason\":");
+    buf_ch(out, '"');
+    buf_lit(out, stop);
+    buf_ch(out, '"');
+    if (next) {
+        buf_lit(out, ",\"next_cursor\":\"");
+        buf_hex(out, next);
+        buf_ch(out, '"');
+    }
+    buf_ch(out, '}');
+    return AN_OK;
 }
 
 static int emit_search_query(Buf *out, uint64_t mode, uint64_t cursor, uint64_t limit,
@@ -6252,6 +6885,997 @@ static int emit_line_query(Buf *out, uint64_t va)
 }
 
 typedef struct {
+    uint64_t name;
+    uint64_t form;
+    int64_t implicit_const;
+} DAbbrevAttr;
+
+typedef struct {
+    uint64_t code;
+    uint64_t tag;
+    uint8_t children;
+    DAbbrevAttr *attrs;
+    size_t nattrs, capattrs;
+} DAbbrev;
+
+typedef struct {
+    DAbbrev *items;
+    size_t n, cap;
+} DAbbrevTable;
+
+typedef struct {
+    const uint8_t *unit_start;
+    const uint8_t *unit_end;
+    const uint8_t *strsec;
+    size_t strsz;
+    const uint8_t *linesec;
+    size_t linesz;
+    const uint8_t *stroffsec;
+    size_t stroffsz;
+    const uint8_t *addrsec;
+    size_t addrsz;
+    uint64_t cu_off;
+    uint64_t debug_info_off;
+    uint64_t str_offsets_base;
+    uint64_t addr_base;
+    unsigned offset_size;
+    unsigned addr_size;
+    unsigned version;
+} DInfoCtx;
+
+typedef struct {
+    const uint8_t *str;
+    size_t len;
+    uint64_t u;
+    const uint8_t *block;
+    size_t block_len;
+    uint64_t ref_off;
+    uint8_t is_str;
+    uint8_t is_addr;
+    uint8_t is_ref;
+    uint8_t is_block;
+} DInfoValue;
+
+static void dabbrev_free(DAbbrevTable *t)
+{
+    for (size_t i = 0; i < t->n; ++i)
+        free(t->items[i].attrs);
+    free(t->items);
+    memset(t, 0, sizeof *t);
+}
+
+static int dabbrev_parse(uint64_t off, DAbbrevTable *t)
+{
+    memset(t, 0, sizeof *t);
+    const RexSec *sec = find_section_name(".debug_abbrev");
+    if (!sec || sec->off > G.size || sec->size > G.size - sec->off || off >= sec->size)
+        return 0;
+    const uint8_t *p = G.map + sec->off + off;
+    const uint8_t *end = G.map + sec->off + sec->size;
+    for (;;) {
+        uint64_t code = 0, tag = 0;
+        if (!read_uleb(&p, end, &code)) break;
+        if (code == 0) break;
+        if (!read_uleb(&p, end, &tag) || p >= end) break;
+        uint8_t children = *p++;
+        if (t->n == t->cap) {
+            size_t nc = t->cap ? t->cap * 2 : 32;
+            DAbbrev *next = realloc(t->items, nc * sizeof *next);
+            if (!next) { dabbrev_free(t); return 0; }
+            t->items = next;
+            t->cap = nc;
+        }
+        DAbbrev *a = &t->items[t->n++];
+        memset(a, 0, sizeof *a);
+        a->code = code;
+        a->tag = tag;
+        a->children = children;
+        for (;;) {
+            uint64_t an = 0, af = 0;
+            if (!read_uleb(&p, end, &an) || !read_uleb(&p, end, &af)) goto fail;
+            if (an == 0 && af == 0)
+                break;
+            int64_t ic = 0;
+            if (af == 0x21 && !read_sleb(&p, end, &ic))
+                goto fail;
+            if (a->nattrs == a->capattrs) {
+                size_t nc = a->capattrs ? a->capattrs * 2 : 8;
+                DAbbrevAttr *next = realloc(a->attrs, nc * sizeof *next);
+                if (!next) goto fail;
+                a->attrs = next;
+                a->capattrs = nc;
+            }
+            a->attrs[a->nattrs].name = an;
+            a->attrs[a->nattrs].form = af;
+            a->attrs[a->nattrs].implicit_const = ic;
+            a->nattrs++;
+        }
+    }
+    return t->n > 0;
+fail:
+    dabbrev_free(t);
+    return 0;
+}
+
+static const DAbbrev *dabbrev_find(const DAbbrevTable *t, uint64_t code)
+{
+    for (size_t i = 0; i < t->n; ++i)
+        if (t->items[i].code == code)
+            return &t->items[i];
+    return NULL;
+}
+
+static int dinfo_str_at(const uint8_t *base, size_t sz, uint64_t off,
+                        const uint8_t **s, size_t *n)
+{
+    if (!base || off >= sz)
+        return 0;
+    const uint8_t *p = base + off;
+    const uint8_t *nul = memchr(p, 0, sz - (size_t)off);
+    size_t len = nul ? (size_t)(nul - p) : sz - (size_t)off;
+    *s = p;
+    *n = len;
+    return 1;
+}
+
+static int dinfo_read_strx(const DInfoCtx *ctx, uint64_t idx,
+                           const uint8_t **s, size_t *n)
+{
+    if (!ctx->stroffsec || idx > (1u << 24))
+        return 0;
+    uint64_t base = ctx->str_offsets_base;
+    if (base == 0)
+        base = 8; /* DWARF5 .debug_str_offsets header */
+    uint64_t at = base + idx * ctx->offset_size;
+    if (at + ctx->offset_size > ctx->stroffsz)
+        return 0;
+    uint64_t off = ctx->offset_size == 8 ? rex_rd64(ctx->stroffsec + at)
+                                         : rex_rd32(ctx->stroffsec + at);
+    return dinfo_str_at(ctx->strsec, ctx->strsz, off, s, n);
+}
+
+static int dinfo_read_addrx(const DInfoCtx *ctx, uint64_t idx, uint64_t *va)
+{
+    if (!ctx->addrsec || idx > (1u << 24))
+        return 0;
+    uint64_t base = ctx->addr_base;
+    if (base == 0)
+        base = 8;
+    uint64_t at = base + idx * ctx->addr_size;
+    if (at + ctx->addr_size > ctx->addrsz)
+        return 0;
+    uint64_t v = 0;
+    for (unsigned b = 0; b < ctx->addr_size && b < 8; ++b)
+        v |= (uint64_t)ctx->addrsec[at + b] << (b * 8);
+    *va = v;
+    return 1;
+}
+
+static int dinfo_read_attr(const DInfoCtx *ctx, const uint8_t **pp, const uint8_t *end,
+                           const DAbbrevAttr *spec, DInfoValue *v)
+{
+    memset(v, 0, sizeof *v);
+    const uint8_t *p = *pp;
+    uint64_t form = spec->form;
+    if (form == 0x16) { /* DW_FORM_indirect */
+        if (!read_uleb(&p, end, &form))
+            return 0;
+    }
+    if (form == 0x21) {
+        v->u = (uint64_t)spec->implicit_const;
+        *pp = p;
+        return 1;
+    }
+    switch (form) {
+    case 0x01: { /* addr */
+        if (p + ctx->addr_size > end) return 0;
+        uint64_t x = 0;
+        for (unsigned b = 0; b < ctx->addr_size && b < 8; ++b)
+            x |= (uint64_t)p[b] << (b * 8);
+        p += ctx->addr_size;
+        v->u = x; v->is_addr = 1;
+        break;
+    }
+    case 0x03: { /* block2 */
+        if (p + 2 > end) return 0;
+        uint64_t n = rex_rd16(p); p += 2;
+        if (n > (uint64_t)(end - p)) return 0;
+        v->block = p; v->block_len = (size_t)n; v->is_block = 1; p += n;
+        break;
+    }
+    case 0x04: { /* block4 */
+        if (p + 4 > end) return 0;
+        uint64_t n = rex_rd32(p); p += 4;
+        if (n > (uint64_t)(end - p)) return 0;
+        v->block = p; v->block_len = (size_t)n; v->is_block = 1; p += n;
+        break;
+    }
+    case 0x09: { /* block */
+        uint64_t n = 0;
+        if (!read_uleb(&p, end, &n) || n > (uint64_t)(end - p)) return 0;
+        v->block = p; v->block_len = (size_t)n; v->is_block = 1; p += n;
+        break;
+    }
+    case 0x0a: { /* block1 */
+        if (p >= end) return 0;
+        uint64_t n = *p++;
+        if (n > (uint64_t)(end - p)) return 0;
+        v->block = p; v->block_len = (size_t)n; v->is_block = 1; p += n;
+        break;
+    }
+    case 0x18: { /* exprloc */
+        uint64_t n = 0;
+        if (!read_uleb(&p, end, &n) || n > (uint64_t)(end - p)) return 0;
+        v->block = p; v->block_len = (size_t)n; v->is_block = 1; p += n;
+        break;
+    }
+    case 0x05: if (p + 2 > end) return 0; v->u = rex_rd16(p); p += 2; break;
+    case 0x06: if (p + 4 > end) return 0; v->u = rex_rd32(p); p += 4; break;
+    case 0x07: if (p + 8 > end) return 0; v->u = rex_rd64(p); p += 8; break;
+    case 0x0b: if (p + 1 > end) return 0; v->u = *p++; break;
+    case 0x0c: if (p + 1 > end) return 0; v->u = *p++; break;
+    case 0x0d: { int64_t sv = 0; if (!read_sleb(&p, end, &sv)) return 0; v->u = (uint64_t)sv; break; }
+    case 0x0f: if (!read_uleb(&p, end, &v->u)) return 0; break;
+    case 0x08: { /* string */
+        const uint8_t *s = NULL; size_t n = 0;
+        if (!dwarf_read_cstr(&p, end, &s, &n)) return 0;
+        v->is_str = 1; v->str = s; v->len = n;
+        break;
+    }
+    case 0x0e: { /* strp */
+        if (p + ctx->offset_size > end) return 0;
+        uint64_t off = ctx->offset_size == 8 ? rex_rd64(p) : rex_rd32(p);
+        p += ctx->offset_size;
+        if (!dinfo_str_at(ctx->strsec, ctx->strsz, off, &v->str, &v->len)) return 0;
+        v->is_str = 1;
+        break;
+    }
+    case 0x1f: { /* line_strp */
+        if (p + ctx->offset_size > end) return 0;
+        uint64_t off = ctx->offset_size == 8 ? rex_rd64(p) : rex_rd32(p);
+        p += ctx->offset_size;
+        if (!dinfo_str_at(ctx->linesec, ctx->linesz, off, &v->str, &v->len)) return 0;
+        v->is_str = 1;
+        break;
+    }
+    case 0x11: if (p + 1 > end) return 0; v->u = *p++; v->is_ref = 1; v->ref_off = ctx->cu_off + v->u; break;
+    case 0x12: if (p + 2 > end) return 0; v->u = rex_rd16(p); p += 2; v->is_ref = 1; v->ref_off = ctx->cu_off + v->u; break;
+    case 0x13: if (p + 4 > end) return 0; v->u = rex_rd32(p); p += 4; v->is_ref = 1; v->ref_off = ctx->cu_off + v->u; break;
+    case 0x14: if (p + 8 > end) return 0; v->u = rex_rd64(p); p += 8; v->is_ref = 1; v->ref_off = ctx->cu_off + v->u; break;
+    case 0x15: if (!read_uleb(&p, end, &v->u)) return 0; v->is_ref = 1; v->ref_off = ctx->cu_off + v->u; break;
+    case 0x10: { /* ref_addr */
+        uint64_t sz = ctx->version == 2 ? ctx->addr_size : ctx->offset_size;
+        if (p + sz > end) return 0;
+        v->u = sz == 8 ? rex_rd64(p) : sz == 4 ? rex_rd32(p) : sz == 2 ? rex_rd16(p) : *p;
+        p += sz;
+        v->is_ref = 1; v->ref_off = ctx->debug_info_off + v->u;
+        break;
+    }
+    case 0x17: /* sec_offset */
+        if (p + ctx->offset_size > end) return 0;
+        v->u = ctx->offset_size == 8 ? rex_rd64(p) : rex_rd32(p);
+        p += ctx->offset_size;
+        break;
+    case 0x19: v->u = 1; break;
+    case 0x1e: if (p + 16 > end) return 0; p += 16; break;
+    case 0x20: if (p + 8 > end) return 0; v->u = rex_rd64(p); p += 8; break;
+    case 0x1c: if (p + 4 > end) return 0; v->u = rex_rd32(p); p += 4; break;
+    case 0x24: if (p + 8 > end) return 0; v->u = rex_rd64(p); p += 8; break;
+    case 0x1d: if (p + ctx->offset_size > end) return 0; v->u = ctx->offset_size == 8 ? rex_rd64(p) : rex_rd32(p); p += ctx->offset_size; break;
+    case 0x1a: case 0x25: case 0x26: case 0x27: case 0x28: { /* strx */
+        uint64_t idx = 0;
+        if (form == 0x1a) {
+            if (!read_uleb(&p, end, &idx)) return 0;
+        } else {
+            unsigned sz = (unsigned)(form - 0x24);
+            if (p + sz > end) return 0;
+            for (unsigned b = 0; b < sz; ++b) idx |= (uint64_t)p[b] << (b * 8);
+            p += sz;
+        }
+        if (!dinfo_read_strx(ctx, idx, &v->str, &v->len)) return 0;
+        v->is_str = 1;
+        break;
+    }
+    case 0x1b: case 0x29: case 0x2a: case 0x2b: case 0x2c: { /* addrx */
+        uint64_t idx = 0;
+        if (form == 0x1b) {
+            if (!read_uleb(&p, end, &idx)) return 0;
+        } else {
+            unsigned sz = (unsigned)(form - 0x28);
+            if (p + sz > end) return 0;
+            for (unsigned b = 0; b < sz; ++b) idx |= (uint64_t)p[b] << (b * 8);
+            p += sz;
+        }
+        if (!dinfo_read_addrx(ctx, idx, &v->u)) return 0;
+        v->is_addr = 1;
+        break;
+    }
+    case 0x22: case 0x23: { /* loclistx/rnglistx */
+        if (!read_uleb(&p, end, &v->u)) return 0;
+        break;
+    }
+    default:
+        return 0;
+    }
+    *pp = p;
+    return 1;
+}
+
+static int dwarf_stream_offset(const uint8_t *base, uint64_t off, uint64_t *v)
+{
+    if (off + 8 <= G.size) { *v = rex_rd64(base + off); return 1; }
+    return 0;
+}
+
+static uint32_t dwarf_type_append(uint16_t tag, const DInfoValue *name, uint32_t cu)
+{
+    if (G.ndtypes == G.capdtypes) {
+        size_t nc = G.capdtypes ? G.capdtypes * 2 : 128;
+        RexDwarfType *next = realloc(G.dtypes, nc * sizeof *next);
+        if (!next) return UINT32_MAX;
+        G.dtypes = next;
+        G.capdtypes = nc;
+    }
+    RexDwarfType *t = &G.dtypes[G.ndtypes];
+    memset(t, 0, sizeof *t);
+    t->tag = tag;
+    t->cu = cu;
+    if (name && name->is_str) {
+        t->name = name->str;
+        t->name_len = name->len;
+        t->has_name = 1;
+    }
+    return (uint32_t)G.ndtypes++;
+}
+
+static void dwarf_type_add_member(uint32_t ti, const DInfoValue *name,
+                                  uint64_t type_off, int has_type,
+                                  int64_t off_bits, int has_off,
+                                  int64_t cval, int has_const, int enumerator)
+{
+    if (ti == UINT32_MAX || ti >= G.ndtypes)
+        return;
+    RexDwarfType *t = &G.dtypes[ti];
+    if (t->nmembers == t->capmembers) {
+        size_t nc = t->capmembers ? t->capmembers * 2 : 8;
+        RexDwarfMember *next = realloc(t->members, nc * sizeof *next);
+        if (!next) return;
+        t->members = next;
+        t->capmembers = nc;
+    }
+    RexDwarfMember *m = &t->members[t->nmembers++];
+    memset(m, 0, sizeof *m);
+    if (name && name->is_str) {
+        m->name = name->str;
+        m->name_len = name->len;
+    }
+    if (has_type) {
+        m->has_type = 1;
+        m->type_off = type_off;
+    }
+    if (has_off) {
+        m->has_offset = 1;
+        m->offset_bits = (uint64_t)off_bits;
+    }
+    if (has_const) {
+        m->has_const = 1;
+        m->const_value = cval;
+    }
+    m->is_enumerator = (uint8_t)enumerator;
+}
+
+static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
+                             unsigned offset_size, unsigned version, unsigned addr_size,
+                             uint64_t abbrev_off, uint64_t cu_file_off, uint32_t cu_idx,
+                             const uint8_t *strsec, size_t strsz,
+                             const uint8_t *linesec, size_t linesz,
+                             const uint8_t *stroffsec, size_t stroffsz,
+                             const uint8_t *addrsec, size_t addrsz,
+                             uint64_t debug_info_off)
+{
+    DAbbrevTable tab;
+    if (!dabbrev_parse(abbrev_off, &tab)) {
+        dabbrev_free(&tab);
+        return;
+    }
+    DInfoCtx ctx = {
+        .unit_start = unit,
+        .unit_end = unit_end,
+        .strsec = strsec, .strsz = strsz,
+        .linesec = linesec, .linesz = linesz,
+        .stroffsec = stroffsec, .stroffsz = stroffsz,
+        .addrsec = addrsec, .addrsz = addrsz,
+        .cu_off = cu_file_off,
+        .debug_info_off = debug_info_off,
+        .offset_size = offset_size,
+        .addr_size = addr_size,
+        .version = version,
+    };
+    const uint8_t *p = unit;
+    struct { int32_t type_idx; uint16_t tag; } stack[128];
+    size_t depth = 0;
+    int first = 1;
+    while (p < unit_end) {
+        uint64_t die_file_off = (uint64_t)(p - G.map);
+        uint64_t code = 0;
+        if (!read_uleb(&p, unit_end, &code))
+            break;
+        if (code == 0) {
+            if (depth > 0) {
+                depth--;
+                if (depth == 0)
+                    break;
+                continue;
+            }
+            break;
+        }
+        const DAbbrev *ab = dabbrev_find(&tab, code);
+        if (!ab)
+            break;
+        DInfoCtx saved_ctx = ctx;
+        DInfoValue name = {0}, comp_dir = {0}, producer = {0}, typeval = {0};
+        DInfoValue low_pc = {0}, high_pc = {0}, byte_size = {0};
+        DInfoValue data_member = {0}, bit_offset = {0}, const_val = {0};
+        DInfoValue str_off_base = {0}, addr_base = {0}, origin = {0};
+        DInfoValue location = {0}, decl_file = {0}, decl_line = {0};
+        int have_byte_size = 0, have_type = 0, have_data_member = 0;
+        int have_bit_offset = 0, have_const = 0, have_low_pc = 0, have_high_pc = 0;
+        int have_origin = 0, have_location = 0, have_decl_file = 0, have_decl_line = 0;
+        for (size_t ai = 0; ai < ab->nattrs; ++ai) {
+            DInfoValue v;
+            if (!dinfo_read_attr(&ctx, &p, unit_end, &ab->attrs[ai], &v)) {
+                p = unit_end;
+                break;
+            }
+            uint64_t an = ab->attrs[ai].name;
+            switch (an) {
+            case 0x03: name = v; break;
+            case 0x1b: comp_dir = v; break;
+            case 0x25: producer = v; break;
+            case 0x11: low_pc = v; have_low_pc = 1; break;
+            case 0x12: high_pc = v; have_high_pc = 1; break;
+            case 0x0b: byte_size = v; have_byte_size = 1; break;
+            case 0x49: typeval = v; have_type = 1; break;
+            case 0x38: data_member = v; have_data_member = 1; break;
+            case 0x0c: bit_offset = v; have_bit_offset = 1; break;
+            case 0x1c: const_val = v; have_const = 1; break;
+            case 0x72: str_off_base = v; break;
+            case 0x73: addr_base = v; break;
+            case 0x31: origin = v; have_origin = 1; break;
+            case 0x47: origin = v; have_origin = 1; break;
+            case 0x02: location = v; have_location = 1; break;
+            case 0x3a: decl_file = v; have_decl_file = 1; break;
+            case 0x3b: decl_line = v; have_decl_line = 1; break;
+            default: break;
+            }
+        }
+        if (p >= unit_end && first)
+            break;
+        if (first) {
+            RexDwarfUnit *u = NULL;
+            if (G.ndunits == G.capdunits) {
+                size_t nc = G.capdunits ? G.capdunits * 2 : 8;
+                RexDwarfUnit *next = realloc(G.dunits, nc * sizeof *next);
+                if (next) { G.dunits = next; G.capdunits = nc; }
+            }
+            if (G.ndunits < G.capdunits) {
+                u = &G.dunits[G.ndunits++];
+                memset(u, 0, sizeof *u);
+                u->offset = cu_file_off;
+                u->version = (uint16_t)version;
+                u->addr_size = (uint8_t)addr_size;
+                u->is_dwarf64 = offset_size == 8;
+                if (name.is_str) { u->name = name.str; u->name_len = name.len; }
+                if (comp_dir.is_str) { u->comp_dir = comp_dir.str; u->comp_dir_len = comp_dir.len; }
+                if (producer.is_str) { u->producer = producer.str; u->producer_len = producer.len; }
+                if (have_low_pc) u->low_pc = low_pc.u;
+                u->str_offsets_base = str_off_base.u;
+                u->addr_base = addr_base.u;
+            }
+            if (str_off_base.u) ctx.str_offsets_base = str_off_base.u;
+            if (addr_base.u) ctx.addr_base = addr_base.u;
+            if (ab->children && depth < 128) {
+                stack[depth].type_idx = -1;
+                stack[depth].tag = (uint16_t)ab->tag;
+                depth++;
+            } else if (!ab->children) {
+                break;
+            }
+            first = 0;
+            continue;
+        }
+        int32_t new_type = -1;
+        uint16_t tag = (uint16_t)ab->tag;
+        int is_type = (tag == 0x13 || tag == 0x02 || tag == 0x17 || tag == 0x04
+                       || tag == 0x16 || tag == 0x24 || tag == 0x0f || tag == 0x10
+                       || tag == 0x26 || tag == 0x35 || tag == 0x37 || tag == 0x01
+                       || tag == 0x21 || tag == 0x2e || tag == 0x34);
+        if (is_type) {
+            uint32_t ti = dwarf_type_append(tag, &name, cu_idx);
+            if (ti != UINT32_MAX) {
+                new_type = (int32_t)ti;
+                RexDwarfType *t = &G.dtypes[ti];
+                t->die_off = die_file_off;
+                if (have_byte_size) {
+                    t->byte_size = byte_size.u;
+                    t->has_size = 1;
+                }
+                if (have_type && typeval.is_ref) {
+                    t->type_off = typeval.ref_off;
+                    t->has_type = 1;
+                }
+                if (have_origin && origin.is_ref) {
+                    t->origin_off = origin.ref_off;
+                    t->has_origin = 1;
+                }
+                if (have_low_pc) {
+                    t->low_pc = low_pc.u;
+                    t->has_low_pc = 1;
+                    if (have_high_pc) {
+                        if (high_pc.is_addr)
+                            t->high_pc = high_pc.u;
+                        else
+                            t->high_pc = low_pc.u + high_pc.u;
+                    }
+                }
+                if (have_location && location.is_block && location.block_len) {
+                    t->loc = location.block;
+                    t->loc_len = location.block_len;
+                    t->has_loc = 1;
+                    if (location.block_len >= 1 + addr_size && location.block[0] == 0x03) {
+                        uint64_t a = 0;
+                        for (unsigned b = 0; b < addr_size && b < 8; ++b)
+                            a |= (uint64_t)location.block[1 + b] << (b * 8);
+                        t->loc_addr = a;
+                        t->has_loc_addr = 1;
+                    } else if (location.block[0] == 0xa1) {
+                        const uint8_t *lp = location.block + 1;
+                        uint64_t idx = 0, a = 0;
+                        if (read_uleb(&lp, location.block + location.block_len, &idx)
+                            && dinfo_read_addrx(&ctx, idx, &a)) {
+                            t->loc_addr = a;
+                            t->has_loc_addr = 1;
+                        }
+                    }
+                }
+                if (have_decl_file && !decl_file.is_str) {
+                    t->decl_file = decl_file.u;
+                    t->has_decl_file = 1;
+                }
+                if (have_decl_line && !decl_line.is_str) {
+                    t->decl_line = decl_line.u;
+                    t->has_decl_line = 1;
+                }
+            }
+        }
+        if ((tag == 0x0d || tag == 0x28 || tag == 0x05) && depth > 0
+            && !(tag == 0x05 && !name.is_str && !have_type)) {
+            int32_t parent = -1;
+            for (size_t k = depth; k > 0; --k) {
+                if (stack[k - 1].type_idx >= 0) {
+                    parent = stack[k - 1].type_idx;
+                    break;
+                }
+            }
+            int has_off = 0;
+            int64_t off_bits = 0;
+            if (have_data_member && data_member.is_block && data_member.block_len >= 2
+                && data_member.block[0] == 0x23) {
+                const uint8_t *bp = data_member.block + 1;
+                uint64_t val = 0;
+                if (read_uleb(&bp, data_member.block + data_member.block_len, &val)) {
+                    has_off = 1;
+                    off_bits = (int64_t)(val * 8);
+                }
+            } else if (have_data_member && !data_member.is_str) {
+                has_off = 1;
+                off_bits = (int64_t)data_member.u * 8;
+            }
+            if (have_bit_offset) {
+                has_off = 1;
+                off_bits = (int64_t)bit_offset.u;
+            }
+            dwarf_type_add_member((uint32_t)parent, &name,
+                                  typeval.ref_off, have_type && typeval.is_ref,
+                                  off_bits, has_off,
+                                  (int64_t)const_val.u, have_const || tag == 0x28,
+                                  tag == 0x28);
+        }
+        if (ab->children && depth < 128) {
+            stack[depth].type_idx = new_type;
+            stack[depth].tag = tag;
+            depth++;
+        }
+        (void)saved_ctx;
+    }
+    dabbrev_free(&tab);
+}
+
+static void ensure_dwarf_loaded(void)
+{
+    if (G.dwarf_loaded)
+        return;
+    G.dwarf_loaded = 1;
+    G.dwarf_valid = 0;
+    const RexSec *di = find_section_name(".debug_info");
+    if (!di || di->size == 0 || di->off > G.size || di->size > G.size - di->off)
+        return;
+    const RexSec *ss = find_section_name(".debug_str");
+    const RexSec *lss = find_section_name(".debug_line_str");
+    const RexSec *sos = find_section_name(".debug_str_offsets");
+    const RexSec *ads = find_section_name(".debug_addr");
+    const uint8_t *strsec = NULL, *linesec = NULL, *stroffsec = NULL, *addrsec = NULL;
+    size_t strsz = 0, linesz = 0, stroffsz = 0, addrsz = 0;
+    if (ss && ss->off <= G.size && ss->size <= G.size - ss->off) { strsec = G.map + ss->off; strsz = ss->size; }
+    if (lss && lss->off <= G.size && lss->size <= G.size - lss->off) { linesec = G.map + lss->off; linesz = lss->size; }
+    if (sos && sos->off <= G.size && sos->size <= G.size - sos->off) { stroffsec = G.map + sos->off; stroffsz = sos->size; }
+    if (ads && ads->off <= G.size && ads->size <= G.size - ads->off) { addrsec = G.map + ads->off; addrsz = ads->size; }
+    const uint8_t *base = G.map + di->off;
+    const uint8_t *end = base + di->size;
+    const uint8_t *p = base;
+    uint32_t cu_idx = 0;
+    while (p + 4 <= end) {
+        const uint8_t *unit = p;
+        uint64_t len = rex_rd32(p);
+        p += 4;
+        unsigned offset_size = 4;
+        if (len == 0xffffffffu) {
+            if (p + 8 > end) break;
+            len = rex_rd64(p);
+            p += 8;
+            offset_size = 8;
+        }
+        if (len == 0 || len > (uint64_t)(end - p)) break;
+        const uint8_t *unit_end = p + len;
+        if (p + 2 > unit_end) break;
+        uint16_t version = rex_rd16(p);
+        p += 2;
+        if (version < 2 || version > 5) { p = unit_end; continue; }
+        uint8_t unit_type = 1;
+        unsigned addr_size = 8;
+        if (version >= 5) {
+            if (p + 2 > unit_end) { p = unit_end; continue; }
+            unit_type = *p++;
+            addr_size = *p++;
+        }
+        if (version >= 5 && unit_type != 1 && unit_type != 3) {
+            p = unit_end;
+            continue;
+        }
+        if (p + offset_size > unit_end) { p = unit_end; continue; }
+        uint64_t abbrev_off = offset_size == 8 ? rex_rd64(p) : rex_rd32(p);
+        p += offset_size;
+        if (version <= 4) {
+            if (p >= unit_end) { p = unit_end; continue; }
+            addr_size = *p++;
+        }
+        uint64_t cu_file_off = (uint64_t)(unit - G.map);
+        dwarf_parse_unit(p, unit_end, offset_size, version, addr_size,
+                         abbrev_off, cu_file_off, cu_idx,
+                         strsec, strsz, linesec, linesz,
+                         stroffsec, stroffsz, addrsec, addrsz,
+                         di->off);
+        cu_idx++;
+        p = unit_end;
+    }
+    G.dwarf_valid = G.ndtypes > 0 || G.ndunits > 0;
+}
+
+static const RexDwarfType *dwarf_type_by_off(uint64_t off)
+{
+    size_t lo = 0, hi = G.ndtypes;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.dtypes[mid].die_off < off) lo = mid + 1; else hi = mid;
+    }
+    if (lo < G.ndtypes && G.dtypes[lo].die_off == off)
+        return &G.dtypes[lo];
+    return NULL;
+}
+
+static void dwarf_type_label_into(uint64_t off, Buf *b, int depth)
+{
+    if (depth > 8)
+        return;
+    const RexDwarfType *t = dwarf_type_by_off(off);
+    if (!t)
+        return;
+    if (t->has_name) {
+        buf_put(b, t->name, t->name_len);
+        return;
+    }
+    switch (t->tag) {
+    case 0x0f: /* pointer */
+        dwarf_type_label_into(t->type_off, b, depth + 1);
+        if (b->len == 0) buf_lit(b, "void");
+        buf_ch(b, '*');
+        break;
+    case 0x10: /* reference */
+        dwarf_type_label_into(t->type_off, b, depth + 1);
+        if (b->len == 0) buf_lit(b, "void");
+        buf_ch(b, '&');
+        break;
+    case 0x26: /* const */
+        buf_lit(b, "const ");
+        dwarf_type_label_into(t->type_off, b, depth + 1);
+        break;
+    case 0x35: /* volatile */
+        buf_lit(b, "volatile ");
+        dwarf_type_label_into(t->type_off, b, depth + 1);
+        break;
+    case 0x16: /* typedef */
+    case 0x37: /* restrict */
+        dwarf_type_label_into(t->type_off, b, depth + 1);
+        break;
+    case 0x01: /* array */
+        dwarf_type_label_into(t->type_off, b, depth + 1);
+        buf_lit(b, "[]");
+        break;
+    default:
+        break;
+    }
+}
+
+static const RexDwarfType *dwarf_metadata_type(const RexDwarfType *t)
+{
+    for (int depth = 0; t && depth < 8; ++depth) {
+        if (t->has_name && t->has_type)
+            return t;
+        if (!t->has_origin)
+            return t;
+        const RexDwarfType *o = dwarf_type_by_off(t->origin_off);
+        if (!o)
+            return t;
+        t = o;
+    }
+    return t;
+}
+
+static const RexDwarfType *dwarf_subprogram_at(uint64_t addr)
+{
+    for (size_t i = 0; i < G.ndtypes; ++i) {
+        const RexDwarfType *t = &G.dtypes[i];
+        if (t->tag != 0x2e || !t->has_low_pc || t->high_pc <= t->low_pc)
+            continue;
+        if (addr >= t->low_pc && addr < t->high_pc)
+            return t;
+    }
+    return NULL;
+}
+
+static const char *dwarf_tag_name(uint16_t tag)
+{
+    switch (tag) {
+    case 0x13: return "struct";
+    case 0x02: return "class";
+    case 0x17: return "union";
+    case 0x04: return "enum";
+    case 0x16: return "typedef";
+    case 0x24: return "base";
+    case 0x0f: return "pointer";
+    case 0x10: return "reference";
+    case 0x26: return "const";
+    case 0x35: return "volatile";
+    case 0x37: return "restrict";
+    case 0x01: return "array";
+    case 0x21: return "subrange";
+    case 0x05: return "formal_parameter";
+    case 0x2e: return "subprogram";
+    case 0x34: return "variable";
+    default: return "other";
+    }
+}
+
+static const char *dwarf_x86_reg_name(unsigned n)
+{
+    static const char *const names[17] = {
+        "rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip"
+    };
+    return n < 17 ? names[n] : NULL;
+}
+
+static int dwarf_format_location(const RexDwarfType *t, const char **kind_out, Buf *b)
+{
+    if (!t->has_loc || !t->loc_len)
+        return 0;
+    const uint8_t *p = t->loc;
+    const uint8_t *end = p + t->loc_len;
+    if (t->has_loc_addr) {
+        *kind_out = "address";
+        buf_hex(b, t->loc_addr);
+        return 1;
+    }
+    if (p < end && *p >= 0x50 && *p <= 0x6f) {
+        const char *rn = dwarf_x86_reg_name((unsigned)(*p - 0x50));
+        if (rn) {
+            *kind_out = "reg";
+            buf_lit(b, rn);
+            return 1;
+        }
+    }
+    if (p < end && *p >= 0x70 && *p <= 0x8f) {
+        unsigned rn = (unsigned)(*p - 0x70);
+        const char *name = dwarf_x86_reg_name(rn);
+        p++;
+        int64_t off = 0;
+        if (p >= end || !read_sleb(&p, end, &off))
+            return 0;
+        *kind_out = "breg";
+        if (name) buf_lit(b, name);
+        else { buf_lit(b, "reg"); buf_dec(b, rn); }
+        if (off >= 0) { buf_ch(b, '+'); buf_dec(b, (uint64_t)off); }
+        else { buf_ch(b, '-'); buf_dec(b, (uint64_t)(-(off + 1)) + 1); }
+        return 1;
+    }
+    if (p < end && *p == 0x91) {
+        p++;
+        int64_t off = 0;
+        if (p >= end || !read_sleb(&p, end, &off))
+            return 0;
+        *kind_out = "fbreg";
+        buf_i64(b, off);
+        return 1;
+    }
+    if (p < end && *p == 0x9c) {
+        *kind_out = "cfa";
+        buf_lit(b, "cfa");
+        return 1;
+    }
+    static const char hx[] = "0123456789abcdef";
+    *kind_out = "expr";
+    size_t n = t->loc_len < 64 ? t->loc_len : 64;
+    for (size_t i = 0; i < n; ++i) {
+        buf_ch(b, hx[t->loc[i] >> 4]);
+        buf_ch(b, hx[t->loc[i] & 15]);
+    }
+    return 1;
+}
+
+static int emit_dwarf_query(Buf *out, uint64_t cursor, uint64_t limit,
+                            const uint8_t *name, size_t name_len)
+{
+    if (limit == 0 || limit > 512)
+        return AN_ERR_ARGS;
+    ensure_dwarf_loaded();
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_bool_field(out, "available", G.dwarf_valid, &first);
+    buf_key(out, "units", &first);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < G.ndunits; ++i) {
+        const RexDwarfUnit *u = &G.dunits[i];
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int uf = 1;
+        buf_hex_field(out, "offset", u->offset, &uf);
+        buf_dec_field(out, "version", u->version, &uf);
+        buf_dec_field(out, "address_size", u->addr_size, &uf);
+        if (u->name) buf_str_field(out, "name", u->name, u->name_len, &uf);
+        if (u->comp_dir) buf_str_field(out, "comp_dir", u->comp_dir, u->comp_dir_len, &uf);
+        if (u->producer) buf_str_field(out, "producer", u->producer, u->producer_len, &uf);
+        if (u->low_pc) buf_hex_field(out, "low_pc", u->low_pc, &uf);
+        if (u->str_offsets_base) buf_hex_field(out, "str_offsets_base", u->str_offsets_base, &uf);
+        if (u->addr_base) buf_hex_field(out, "addr_base", u->addr_base, &uf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "type_count", G.ndtypes, &first);
+    buf_key(out, "types", &first);
+    buf_ch(out, '[');
+    Buf tbuf = {0};
+    size_t i = cursor < G.ndtypes ? (size_t)cursor : G.ndtypes;
+    uint64_t rows = 0;
+    int more = 0;
+    uint64_t next = 0;
+    while (i < G.ndtypes) {
+        const RexDwarfType *t = &G.dtypes[i];
+        const RexDwarfType *meta = dwarf_metadata_type(t);
+        int match = 1;
+        if (name_len > 0) {
+            match = 0;
+            if (meta->has_name && meta->name_len >= name_len) {
+                for (size_t k = 0; k + name_len <= meta->name_len; ++k) {
+                    if (memcmp(meta->name + k, name, name_len) == 0) {
+                        match = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!match) {
+            i++;
+            continue;
+        }
+        if (rows == limit) {
+            more = 1;
+            next = i;
+            break;
+        }
+        if (rows) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int tf = 1;
+        if (meta->has_name)
+            buf_str_field(out, "name", meta->name, meta->name_len, &tf);
+        buf_key(out, "kind", &tf);
+        const char *kn = dwarf_tag_name(t->tag);
+        buf_json_cstr(out, kn, strlen(kn));
+        buf_hex_field(out, "offset", t->die_off, &tf);
+        if (t->has_size) buf_hex_field(out, "size", t->byte_size, &tf);
+        buf_dec_field(out, "cu", t->cu, &tf);
+        if (t->has_low_pc) {
+            buf_hex_field(out, "low_pc", t->low_pc, &tf);
+            if (t->high_pc > t->low_pc)
+                buf_hex_field(out, "high_pc", t->high_pc, &tf);
+        }
+        if (t->has_decl_file) buf_dec_field(out, "decl_file", t->decl_file, &tf);
+        if (t->has_decl_line) buf_dec_field(out, "decl_line", t->decl_line, &tf);
+        if (t->has_loc) {
+            const char *lk = NULL;
+            Buf lb = {0};
+            if (dwarf_format_location(t, &lk, &lb) && lk) {
+                buf_key(out, "location_kind", &tf);
+                buf_json_cstr(out, lk, strlen(lk));
+                buf_key(out, "location", &tf);
+                buf_json_str(out, lb.data, lb.len);
+            }
+            free(lb.data);
+        }
+        if (meta->has_type) {
+            buf_reset(&tbuf);
+            dwarf_type_label_into(meta->type_off, &tbuf, 0);
+            if (tbuf.len)
+                buf_str_field(out, "type", tbuf.data, tbuf.len, &tf);
+            else
+                buf_hex_field(out, "type_offset", meta->type_off, &tf);
+        }
+        if (meta->nmembers) {
+            buf_key(out, "members", &tf);
+            buf_ch(out, '[');
+            for (size_t mi = 0; mi < meta->nmembers; ++mi) {
+                const RexDwarfMember *m = &meta->members[mi];
+                if (mi) buf_ch(out, ',');
+                buf_ch(out, '{');
+                int mf = 1;
+                if (m->name)
+                    buf_str_field(out, "name", m->name, m->name_len, &mf);
+                buf_dec_field(out, "kind", m->is_enumerator ? 1 : 0, &mf);
+                if (m->has_type) {
+                    buf_reset(&tbuf);
+                    dwarf_type_label_into(m->type_off, &tbuf, 0);
+                    if (tbuf.len)
+                        buf_str_field(out, "type", tbuf.data, tbuf.len, &mf);
+                    else
+                        buf_hex_field(out, "type_offset", m->type_off, &mf);
+                }
+                if (m->has_offset) buf_dec_field(out, "offset_bits", m->offset_bits, &mf);
+                if (m->has_const) {
+                    buf_key(out, "value", &mf);
+                    buf_i64(out, m->const_value);
+                }
+                buf_ch(out, '}');
+            }
+            buf_ch(out, ']');
+        }
+        buf_ch(out, '}');
+        rows++;
+        i++;
+    }
+    buf_ch(out, ']');
+    buf_key(out, "stop_reason", &first);
+    buf_json_cstr(out, more ? "page_limit" : "end", more ? 10 : 3);
+    if (more) {
+        buf_lit(out, ",\"next_cursor\":\"");
+        buf_hex(out, next);
+        buf_ch(out, '"');
+    }
+    buf_ch(out, '}');
+    free(tbuf.data);
+    return AN_OK;
+}
+
+typedef struct {
     int valid;
     int kind; /* 0 = compare lhs vs rhs, 1 = result expression, 2 = bitwise test */
     char lhs[256];
@@ -6288,8 +7912,92 @@ static void dec_put_imm(Buf *b, int64_t v)
     }
 }
 
+static const RexDwarfType *dwarf_resolve_qual(uint64_t off)
+{
+    const RexDwarfType *t = dwarf_type_by_off(off);
+    for (int depth = 0; t && depth < 12; ++depth) {
+        if (t->has_origin) {
+            const RexDwarfType *o = dwarf_type_by_off(t->origin_off);
+            if (o && o != t) { t = o; continue; }
+        }
+        if ((t->tag == 0x16 || t->tag == 0x26 || t->tag == 0x35 || t->tag == 0x37)
+            && t->has_type) {
+            const RexDwarfType *nt = dwarf_type_by_off(t->type_off);
+            if (nt && nt != t) { t = nt; continue; }
+        }
+        break;
+    }
+    return t;
+}
+
+static const RexDwarfType *dwarf_pointee_struct(uint64_t type_off)
+{
+    const RexDwarfType *t = dwarf_resolve_qual(type_off);
+    if (t && t->tag == 0x0f && t->has_type)
+        t = dwarf_resolve_qual(t->type_off);
+    if (t && (t->tag == 0x13 || t->tag == 0x02 || t->tag == 0x17))
+        return t;
+    return NULL;
+}
+
+static const RexDwarfMember *dwarf_member_at(const RexDwarfType *st, uint64_t byte_off)
+{
+    if (!st)
+        return NULL;
+    for (size_t i = 0; i < st->nmembers; ++i) {
+        const RexDwarfMember *m = &st->members[i];
+        if (!m->is_enumerator && m->has_offset
+            && (m->offset_bits >> 3) == byte_off)
+            return m;
+    }
+    return NULL;
+}
+
+static int dwarf_type_is_array(uint64_t type_off)
+{
+    const RexDwarfType *t = dwarf_resolve_qual(type_off);
+    return t && t->tag == 0x01;
+}
+
+static const RexDwarfType *dwarf_variable_at_addr(uint64_t addr)
+{
+    for (size_t i = 0; i < G.ndtypes; ++i) {
+        const RexDwarfType *t = &G.dtypes[i];
+        if (t->tag == 0x34 && t->has_loc_addr && t->loc_addr == addr) {
+            const RexDwarfType *meta = dwarf_metadata_type(t);
+            return meta && meta->has_name ? meta : t;
+        }
+    }
+    return NULL;
+}
+
+static char dec_alias_buf[16][96];
+static const char *dec_alias_name[16];
+static const RexDwarfType *dec_alias_struct[16];
+static const char *const dec_canon_reg_names[16] = {
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+};
+
+static void dec_put_canon_reg(Buf *b, unsigned idx)
+{
+    if (idx < 16 && dec_alias_name[idx]) {
+        buf_lit(b, dec_alias_name[idx]);
+        return;
+    }
+    if (idx < 16)
+        buf_lit(b, dec_canon_reg_names[idx]);
+    else
+        buf_lit(b, "reg");
+}
+
 static void dec_put_reg(Buf *b, unsigned reg)
 {
+    int ci = reg_canon_idx(reg);
+    if (ci >= 0 && dec_alias_name[ci]) {
+        buf_lit(b, dec_alias_name[ci]);
+        return;
+    }
     const char *name = cs_reg_name(G.cfg_handle, reg);
     if (name && *name)
         buf_lit(b, name);
@@ -6346,6 +8054,21 @@ static void dec_put_mem_addr(Buf *b, const cs_x86_op *op, const cs_insn *insn)
     }
 }
 
+static int dec_mem_abs_addr(const cs_x86_op *op, const cs_insn *insn, uint64_t *out)
+{
+    if (op->type != X86_OP_MEM)
+        return 0;
+    if (op->mem.base == X86_REG_RIP) {
+        *out = (uint64_t)(insn->address + insn->size + (uint64_t)op->mem.disp);
+        return 1;
+    }
+    if (op->mem.base == X86_REG_INVALID && op->mem.index == X86_REG_INVALID) {
+        *out = (uint64_t)op->mem.disp;
+        return 1;
+    }
+    return 0;
+}
+
 static void dec_render_op(Buf *b, const cs_x86_op *op, const cs_insn *insn, int address_only)
 {
     if (op->type == X86_OP_REG) {
@@ -6353,6 +8076,32 @@ static void dec_render_op(Buf *b, const cs_x86_op *op, const cs_insn *insn, int 
     } else if (op->type == X86_OP_IMM) {
         dec_put_imm(b, op->imm);
     } else if (op->type == X86_OP_MEM) {
+        if (G.dwarf_loaded && G.dwarf_valid) {
+            uint64_t abs_addr = 0;
+            if (dec_mem_abs_addr(op, insn, &abs_addr)) {
+                const RexDwarfType *gv = dwarf_variable_at_addr(abs_addr);
+                if (gv && gv->has_name) {
+                    if (address_only) buf_ch(b, '&');
+                    buf_put(b, gv->name, gv->name_len);
+                    return;
+                }
+            }
+            if (op->mem.base != X86_REG_INVALID && op->mem.index == X86_REG_INVALID
+                && op->mem.disp >= 0) {
+                int bi = reg_canon_idx(op->mem.base);
+                const RexDwarfType *st = bi >= 0 ? dec_alias_struct[bi] : NULL;
+                const RexDwarfMember *m = st ? dwarf_member_at(st, (uint64_t)op->mem.disp) : NULL;
+                if (m && m->name_len) {
+                    if (address_only) buf_ch(b, '&');
+                    dec_put_reg(b, op->mem.base);
+                    buf_lit(b, "->");
+                    buf_put(b, m->name, m->name_len);
+                    if (m->has_type && dwarf_type_is_array(m->type_off))
+                        buf_lit(b, "[0]");
+                    return;
+                }
+            }
+        }
         if (address_only) {
             dec_put_mem_addr(b, op, insn);
         } else {
@@ -6522,12 +8271,14 @@ static void dec_put_name(Buf *b, uint64_t target)
 
 static int emit_decompile_query(Buf *out, uint64_t va)
 {
+    memset(dec_alias_name, 0, sizeof dec_alias_name);
+    memset(dec_alias_struct, 0, sizeof dec_alias_struct);
     RexFunc fcopy;
     if (!fast_resolve_func(va, &fcopy, 1))
         return AN_ERR_NOT_FOUND;
     CFG cfg;
     if (!cfg_parse(fcopy.addr, fcopy.end, &cfg)) {
-        free(cfg.blocks); free(cfg.insns); free(cfg.calls);
+        cfg_free(&cfg);
         return AN_ERR_NOT_FOUND;
     }
     if (fcopy.end == 0)
@@ -6539,7 +8290,7 @@ static int emit_decompile_query(Buf *out, uint64_t va)
     int truncated = 0;
     int first_line = 1;
     if (!cfg_ensure_handle()) {
-        free(cfg.blocks); free(cfg.insns); free(cfg.calls);
+        cfg_free(&cfg);
         return AN_ERR_OOM;
     }
     buf_ch(out, '{');
@@ -6557,14 +8308,83 @@ static int emit_decompile_query(Buf *out, uint64_t va)
     buf_bool_field(out, "heuristic", 1, &first);
     buf_key(out, "signature", &first);
     Buf sig = {0};
-    buf_lit(&sig, "u64 ");
-    if (fcopy.name && fcopy.name_len)
-        buf_put(&sig, fcopy.name, fcopy.name_len);
-    else
-        dec_put_name(&sig, fcopy.addr);
-    buf_lit(&sig, "(u64 rdi, u64 rsi, u64 rdx, u64 rcx, u64 r8, u64 r9)");
+    const RexDwarfType *sp = NULL;
+    if (find_section_name(".debug_info")) {
+        ensure_dwarf_loaded();
+        sp = dwarf_subprogram_at(fcopy.addr);
+    }
+    if (sp) {
+        const RexDwarfType *meta = dwarf_metadata_type(sp);
+        Buf rtype = {0};
+        dwarf_type_label_into(meta->type_off, &rtype, 0);
+        if (rtype.len)
+            buf_put(&sig, rtype.data, rtype.len);
+        else
+            buf_lit(&sig, "u64");
+        free(rtype.data);
+        buf_ch(&sig, ' ');
+        if (fcopy.name && fcopy.name_len)
+            buf_put(&sig, fcopy.name, fcopy.name_len);
+        else
+            dec_put_name(&sig, fcopy.addr);
+        buf_ch(&sig, '(');
+        int nparams = 0;
+        for (size_t mi = 0; mi < meta->nmembers; ++mi) {
+            const RexDwarfMember *m = &meta->members[mi];
+            if (m->is_enumerator)
+                continue;
+            if (nparams) buf_lit(&sig, ", ");
+            Buf ptype = {0};
+            dwarf_type_label_into(m->type_off, &ptype, 0);
+            if (ptype.len)
+                buf_put(&sig, ptype.data, ptype.len);
+            else
+                buf_lit(&sig, "u64");
+            free(ptype.data);
+            if (m->name_len) {
+                buf_ch(&sig, ' ');
+                buf_put(&sig, m->name, m->name_len);
+            } else {
+                buf_lit(&sig, " arg");
+                buf_dec(&sig, (uint64_t)nparams);
+            }
+            nparams++;
+        }
+        if (nparams == 0)
+            buf_lit(&sig, "void");
+        buf_ch(&sig, ')');
+    } else {
+        buf_lit(&sig, "u64 ");
+        if (fcopy.name && fcopy.name_len)
+            buf_put(&sig, fcopy.name, fcopy.name_len);
+        else
+            dec_put_name(&sig, fcopy.addr);
+        buf_lit(&sig, "(u64 rdi, u64 rsi, u64 rdx, u64 rcx, u64 r8, u64 r9)");
+    }
     buf_json_str(out, sig.data, sig.len);
     free(sig.data);
+    if (sp) {
+        const RexDwarfType *meta = dwarf_metadata_type(sp);
+        static const int arg_regs[6] = { 5, 4, 3, 2, 8, 9 };
+        size_t pi = 0;
+        for (size_t mi = 0; mi < meta->nmembers && pi < 6; ++mi) {
+            const RexDwarfMember *m = &meta->members[mi];
+            if (m->is_enumerator)
+                continue;
+            int ci = arg_regs[pi];
+            if (m->name_len) {
+                size_t n = m->name_len < sizeof dec_alias_buf[ci] - 1
+                         ? m->name_len : sizeof dec_alias_buf[ci] - 1;
+                memcpy(dec_alias_buf[ci], m->name, n);
+                dec_alias_buf[ci][n] = 0;
+            } else {
+                snprintf(dec_alias_buf[ci], sizeof dec_alias_buf[ci], "arg%zu", pi);
+            }
+            dec_alias_name[ci] = dec_alias_buf[ci];
+            dec_alias_struct[ci] = m->has_type ? dwarf_pointee_struct(m->type_off) : NULL;
+            pi++;
+        }
+    }
     buf_key(out, "lines", &first);
     buf_ch(out, '[');
 
@@ -6604,7 +8424,8 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                 || !strcmp(mn, "nopw") || !strcmp(mn, "nopl") || !strcmp(mn, "data16")) {
                 continue;
             }
-            if (!strcmp(mn, "mov") || !strcmp(mn, "movabs")) {
+            if (!strncmp(mn, "mov", 3) && strcmp(mn, "movzx") && strcmp(mn, "movsx")
+                && strcmp(mn, "movsxd")) {
                 if (nop >= 2) {
                     buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
                     buf_reset(&tmp2); dec_render_op(&tmp2, &x->operands[1], ci, 0);
@@ -6641,7 +8462,8 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                 }
                 buf_ch(&line, ';');
             } else if (!strcmp(mn, "add") || !strcmp(mn, "sub") || !strcmp(mn, "and")
-                       || !strcmp(mn, "or") || !strcmp(mn, "xor") || !strcmp(mn, "shl")
+                       || !strcmp(mn, "or") || !strcmp(mn, "xor") || !strcmp(mn, "pxor")
+                       || !strcmp(mn, "xorps") || !strcmp(mn, "xorpd") || !strcmp(mn, "shl")
                        || !strcmp(mn, "sal") || !strcmp(mn, "shr") || !strcmp(mn, "sar")
                        || !strcmp(mn, "rol") || !strcmp(mn, "ror")) {
                 if (nop >= 2) {
@@ -6649,10 +8471,14 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                     buf_reset(&tmp2); dec_render_op(&tmp2, &x->operands[1], ci, 0);
                     const char *op = !strcmp(mn, "add") ? "+" : !strcmp(mn, "sub") ? "-" :
                                      !strcmp(mn, "and") ? "&" : !strcmp(mn, "or") ? "|" :
-                                     !strcmp(mn, "xor") ? "^" : !strcmp(mn, "sar") ? ">>" :
+                                     (!strcmp(mn, "xor") || !strcmp(mn, "pxor")
+                                      || !strcmp(mn, "xorps") || !strcmp(mn, "xorpd")) ? "^" :
+                                     !strcmp(mn, "sar") ? ">>" :
                                      !strcmp(mn, "shr") ? ">>" : !strcmp(mn, "rol") ? "<<<" :
                                      !strcmp(mn, "ror") ? ">>>" : "<<";
-                    if (!strcmp(mn, "xor") && x->operands[0].type == X86_OP_REG
+                    if ((!strcmp(mn, "xor") || !strcmp(mn, "pxor")
+                         || !strcmp(mn, "xorps") || !strcmp(mn, "xorpd"))
+                        && x->operands[0].type == X86_OP_REG
                         && x->operands[1].type == X86_OP_REG
                         && x->operands[0].reg == x->operands[1].reg) {
                         buf_put(&line, tmp1.data, tmp1.len);
@@ -6667,26 +8493,15 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                         buf_put(&line, tmp2.data, tmp2.len);
                         buf_lit(&line, ");");
                     }
-                    /* Remember flag state for subsequent conditional jumps. */
-                    if (!strcmp(mn, "add") || !strcmp(mn, "sub")) {
-                        cond.valid = 1;
-                        cond.kind = !strcmp(mn, "sub") ? 0 : 1;
-                        dec_copy_buf(cond.lhs, sizeof cond.lhs, &tmp1);
-                        dec_copy_buf(cond.rhs, sizeof cond.rhs, &tmp2);
-                        if (cond.kind == 1) {
-                            Buf r = {0};
-                            buf_lit(&r, "(");
-                            buf_put(&r, tmp1.data, tmp1.len);
-                            buf_lit(&r, " + ");
-                            buf_put(&r, tmp2.data, tmp2.len);
-                            buf_ch(&r, ')');
-                            dec_copy_buf(cond.lhs, sizeof cond.lhs, &r);
-                            free(r.data);
-                        }
-                    } else if (!strcmp(mn, "and") || !strcmp(mn, "or") || !strcmp(mn, "xor")) {
+                    /* After the assignment the destination text already holds
+                       the result, so ZF/SF checks compare that value to zero. */
+                    if (!strcmp(mn, "add") || !strcmp(mn, "sub")
+                        || !strcmp(mn, "and") || !strcmp(mn, "or") || !strcmp(mn, "xor")
+                        || !strcmp(mn, "pxor") || !strcmp(mn, "xorps") || !strcmp(mn, "xorpd")) {
                         cond.valid = 1;
                         cond.kind = 1;
                         dec_copy_buf(cond.lhs, sizeof cond.lhs, &tmp1);
+                        cond.rhs[0] = 0;
                     } else {
                         cond.valid = 0;
                     }
@@ -6746,6 +8561,56 @@ static int emit_decompile_query(Buf *out, uint64_t va)
                             buf_lit(&line, "; /* tail call */");
                         }
                     } else {
+                        const RJumpTable *jt = NULL;
+                        for (size_t j = 0; j < cfg.njtables; ++j) {
+                            if (cfg.jtables[j].site == ri->va) {
+                                jt = &cfg.jtables[j];
+                                break;
+                            }
+                        }
+                        if (jt && jt->case_count && jt->case_targets) {
+                            cond.valid = 0;
+                            buf_reset(&line);
+                            buf_lit(&line, "/* switch jump table ");
+                            buf_hex(&line, jt->table_base);
+                            buf_lit(&line, ", ");
+                            buf_dec(&line, jt->case_count);
+                            buf_lit(&line, " cases */");
+                            if (!dec_emit_stmt(out, ri->va, &line, &first_line, &nlines, max_lines))
+                                truncated = 1;
+                            if (!truncated) {
+                                buf_reset(&line);
+                                buf_lit(&line, "switch (");
+                                dec_put_canon_reg(&line, jt->index_reg);
+                                buf_lit(&line, ") {");
+                                if (!dec_emit_stmt(out, ri->va, &line, &first_line, &nlines, max_lines))
+                                    truncated = 1;
+                            }
+                            for (uint32_t cj = 0; cj < jt->case_count && !truncated; ++cj) {
+                                buf_reset(&line);
+                                buf_lit(&line, "  case ");
+                                buf_dec(&line, (uint64_t)cj);
+                                buf_lit(&line, ": ");
+                                uint64_t tgt = jt->case_targets[cj];
+                                if (tgt) {
+                                    buf_lit(&line, "goto ");
+                                    dec_label(&line, tgt);
+                                    line.data[line.len - 1] = ';';
+                                } else {
+                                    buf_lit(&line, "break;");
+                                }
+                                if (!dec_emit_stmt(out, ri->va, &line, &first_line, &nlines, max_lines))
+                                    truncated = 1;
+                            }
+                            if (!truncated) {
+                                buf_reset(&line);
+                                buf_ch(&line, '}');
+                                if (!dec_emit_stmt(out, ri->va, &line, &first_line, &nlines, max_lines))
+                                    truncated = 1;
+                            }
+                            line.len = 0;
+                            continue;
+                        }
                         buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
                         buf_lit(&line, "goto *(");
                         buf_put(&line, tmp1.data, tmp1.len);
@@ -6950,9 +8815,9 @@ static int emit_decompile_query(Buf *out, uint64_t va)
     free(tmp1.data);
     free(tmp2.data);
     free(condb.data);
-    free(cfg.blocks);
-    free(cfg.insns);
-    free(cfg.calls);
+    cfg_free(&cfg);
+    memset(dec_alias_name, 0, sizeof dec_alias_name);
+    memset(dec_alias_struct, 0, sizeof dec_alias_struct);
     return AN_OK;
 }
 
@@ -6985,7 +8850,10 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
 {
     if (!op || op_len == 0)
         return AN_ERR_ARGS;
-    int rc = analysis_open(path, path_len);
+    int raw_ok = (op_len == 8 && memcmp(op, "wstrings", 8) == 0)
+        || (op_len == 6 && memcmp(op, "search", 6) == 0 && (a == 0 || a == 2));
+    int rc = raw_ok ? analysis_open_mode(path, path_len, 0)
+                    : analysis_open(path, path_len);
     if (rc != AN_OK)
         return rc;
     buf_reset(&g_out);
@@ -7098,6 +8966,20 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     }
     if (op_len == 9 && memcmp(op, "decompile", 9) == 0) {
         rc = emit_decompile_query(&g_out, a);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 8 && memcmp(op, "wstrings", 8) == 0) {
+        rc = emit_wstrings_query(&g_out, a, b ? b : 256);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "dwarf", 5) == 0) {
+        rc = emit_dwarf_query(&g_out, a, b ? b : 64, name, name_len);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

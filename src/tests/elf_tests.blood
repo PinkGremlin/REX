@@ -841,6 +841,36 @@ test "fast C disassembly JSON matches the Blood serializer" {
     }
 }
 
+priv fn jump_table_elf() -> std.bytes.Bytes {
+    let image = fixture_header()
+    image.put_u64_le(32, 64)
+    image.put_u16_le(54, 56)
+    image.put_u16_le(56, 1)
+    while image.len() < 120 { image.push_byte(0) }
+    image.put_u32_le(64, 1)
+    image.put_u32_le(68, 5)
+    image.put_u64_le(72, 0x100)
+    image.put_u64_le(80, 0x400000)
+    image.put_u64_le(96, 0x100)
+    image.put_u64_le(104, 0x100)
+    image.put_u64_le(112, 0x1000)
+    while image.len() < 0x130 { image.push_byte(0) }
+    let code = [
+        0x83u8, 0xff, 0x02, 0x77, 0x24, 0x89, 0xf8, 0x48, 0x8d, 0x0d, 0x32, 0x00,
+        0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0xb8,
+        0x0b, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x16, 0x00, 0x00, 0x00, 0xc3, 0xb8,
+        0x21, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3,
+    ]
+    let dst = image.slice_mut(0x100, 0x100 + code.len())
+    for i in 0..code.len() { dst[i] = code[i] }
+    while image.len() < 0x150 { image.push_byte(0) }
+    image.put_u32_le(0x140, 0xffffffd7)
+    image.put_u32_le(0x144, 0xffffffdd)
+    image.put_u32_le(0x148, 0xffffffe3)
+    while image.len() < 0x200 { image.push_byte(0) }
+    move image
+}
+
 @tag("integration")
 test "CLI exposes summary, segments, search, bytes and analysis queries" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -932,6 +962,183 @@ test "CLI exposes summary, segments, search, bytes and analysis queries" {
 }
 
 @tag("integration")
+test "CFG recovers switch jump tables" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-jumptable")?
+        defer dir.close_quiet()
+        let path = dir.join("switch.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(jump_table_elf()))?
+        let out = run_rex(["cfg", path.clone(), "--va", "0x400000"])?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let j = std.json.Cursor.new(out.stdout)
+        assert j.field("jump_tables")?.as_u64()? == 1
+        let blocks = j.field("blocks")?
+        let jump_edges: u64 = 0
+        let blocks_count: u64 = 0
+        while blocks.next_elem()? is .Some(block) {
+            blocks_count += 1
+            let edges = block.field("edges")?
+            while edges.next_elem()? is .Some(edge) {
+                if edge.field("kind")?.as_str()? == "jump_table" { jump_edges += 1 }
+            }
+        }
+        assert jump_edges == 3
+        assert blocks_count >= 4
+
+        let dec = run_rex(["decompile", path.clone(), "--va", "0x400000"])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        assert dec.stdout.contains("switch (")
+        assert dec.stdout.contains("case 0: goto L_400017;")
+        assert dec.stdout.contains("case 1: goto L_40001d;")
+        assert dec.stdout.contains("case 2: goto L_400023;")
+    }
+}
+
+@tag("integration")
+test "compiled C fixture exposes debug lines, DWARF types and pseudocode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-dwarf")?
+        defer dir.close_quiet()
+        let src = dir.join("fixture.c")?
+        let bin = dir.join("fixture")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("struct Point { int x; long y; char name[8]; };\n")
+        source.push_str("enum Color { RED = 1, GREEN = 5, BLUE };\n")
+        source.push_str("struct Point gp = { 1, 2, \"abc\" };\n")
+        source.push_str("enum Color gc = GREEN;\n")
+        source.push_str("int use(struct Point *p) { return p->x + (int)p->y + p->name[0] + (int)gc; }\n")
+        source.push_str("int main(void) { return use(&gp); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-g", "-O1", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let compiled = std.sys.Process.run_status(cc)?
+        assert compiled.status == .Code(0)
+
+        let funcs = run_rex(["funcs", bin.clone(), "--name", "use"])?
+        assert funcs.status == .Code(0) && funcs.stderr.is_empty()
+        let addr = std.json.Cursor.new(funcs.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let line = run_rex(["line", bin.clone(), "--va", addr.clone()])?
+        assert line.status == .Code(0) && line.stderr.is_empty()
+        let lj = std.json.Cursor.new(line.stdout)
+        assert lj.field("found")?.as_bool()? == true
+        assert lj.field("file")?.as_str()?.contains("fixture.c")
+
+        let dwarf = run_rex(["dwarf", bin.clone(), "--name", "Point"])?
+        assert dwarf.status == .Code(0) && dwarf.stderr.is_empty()
+        let dj = std.json.Cursor.new(dwarf.stdout)
+        assert dj.field("available")?.as_bool()? == true
+        let types = dj.field("types")?
+        let found_point = false
+        while types.next_elem()? is .Some(ty) {
+            if ty.field("name")?.as_str()? != "Point" { continue }
+            assert ty.field("kind")?.as_str()? == "struct"
+            let members = ty.field("members")?
+            assert members.index(0)?.field("name")?.as_str()? == "x"
+            assert members.index(1)?.field("name")?.as_str()? == "y"
+            assert members.index(2)?.field("name")?.as_str()? == "name"
+            assert members.index(2)?.field("type")?.as_str()? == "char[]"
+            found_point = true
+        }
+        assert found_point
+
+        let dvar = run_rex(["dwarf", bin.clone(), "--name", "gp"])?
+        assert dvar.status == .Code(0) && dvar.stderr.is_empty()
+        let vj = std.json.Cursor.new(dvar.stdout)
+        let vtypes = vj.field("types")?
+        let found_gp = false
+        while vtypes.next_elem()? is .Some(vt) {
+            if vt.field("kind")?.as_str()? != "variable" { continue }
+            if vt.field("name")?.as_str()? != "gp" { continue }
+            assert vt.field("type")?.as_str()? == "Point"
+            assert vt.field("location_kind")?.as_str()? == "address"
+            assert vt.field("location")?.as_str()?.starts_with("0x")
+            found_gp = true
+        }
+        assert found_gp
+
+        let dec = run_rex(["decompile", bin.clone(), "--va", addr])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        let decj = std.json.Cursor.new(dec.stdout)
+        assert decj.field("name")?.as_str()? == "use"
+        assert decj.field("signature")?.as_str()? == "int use(Point* p)"
+        assert decj.field("lines")?.index(0)?.field("text")?.as_str()? != ""
+        assert decj.field("stop_reason")?.as_str()? == "complete"
+        assert dec.stdout.contains("p->x")
+        assert dec.stdout.contains("p->y")
+        assert dec.stdout.contains("p->name[0]")
+        assert dec.stdout.contains("(gc)")
+    }
+}
+
+@tag("integration")
+test "references include absolute pointer values in data sections" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-pointer-refs")?
+        defer dir.close_quiet()
+        let src = dir.join("ptr.c")?
+        let bin = dir.join("ptr")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("int target(void) { return 7; }\n")
+        source.push_str("void *keep = (void *)target;\n")
+        source.push_str("int main(void) { return ((int (*)(void))keep)(); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-no-pie", "-O0", "-g", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let compiled = std.sys.Process.run_status(cc)?
+        assert compiled.status == .Code(0)
+        let funcs = run_rex(["funcs", bin.clone(), "--name", "target"])?
+        assert funcs.status == .Code(0) && funcs.stderr.is_empty()
+        let addr = std.json.Cursor.new(funcs.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let refs = run_rex(["refs", bin.clone(), "--va", addr])?
+        assert refs.status == .Code(0) && refs.stderr.is_empty()
+        let j = std.json.Cursor.new(refs.stdout)
+        let refs_items = j.field("data_refs")?
+        let found = false
+        while refs_items.next_elem()? is .Some(ref) {
+            if ref.field("kind")?.as_str()? != "pointer" { continue }
+            assert ref.field("from")?.as_str()?.starts_with("0x")
+            assert ref.field("source_section")?.as_str()? == ".data"
+            assert ref.field("target_section")?.as_str()? == ".text"
+            found = true
+        }
+        assert found
+    }
+}
+
+@tag("integration")
+test "wstrings and raw substring search work on non-ELF files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-wstrings")?
+        defer dir.close_quiet()
+        let path = dir.join("blob.bin")?
+        let blob = std.bytes.Bytes.with_capacity(256)
+        for _ in 0..16 { blob.push_byte(0) }
+        blob.push_str("hello")
+        blob.push_byte(0)
+        blob.push_byte(0)
+        blob.push_byte(0)
+        let wide = "wide"
+        for i in 0..wide.len() {
+            blob.push_byte(wide.byte(i))
+            blob.push_byte(0)
+        }
+        blob.push_byte(0)
+        blob.push_byte(0)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move blob))?
+        let wide_out = run_rex(["wstrings", path.clone(), "--limit", "4"])?
+        assert wide_out.status == .Code(0) && wide_out.stderr.is_empty()
+        let wj = std.json.Cursor.new(wide_out.stdout)
+        assert wj.field("items")?.index(0)?.field("text")?.as_str()? == "wide"
+        let text = run_rex(["search", path.clone(), "--string", "hello"])?
+        assert text.status == .Code(0) && text.stderr.is_empty()
+        let tj = std.json.Cursor.new(text.stdout)
+        assert tj.field("items")?.index(0)?.field("file_offset")?.as_str()? == "0x10"
+    }
+}
+
+@tag("integration")
 test "MCP static analysis tools return structured results" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-static-mcp")?
@@ -957,6 +1164,8 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"relocations\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"dynamic\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"notes\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"dwarf\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"wstrings\",\"arguments\":{\"path\":$encoded}",
         ]
         for i in 0..calls.len() {
             wire.push(frame(3 + i, "tools/call", calls[i], true))
@@ -981,6 +1190,7 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("list_functions")
                 assert list.contains("decompile")
                 assert list.contains("search")
+                assert list.contains("wstrings")
                 seen_tools = true
             } else if id >= 3 {
                 let result = reply.field("result")?

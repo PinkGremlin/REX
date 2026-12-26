@@ -11,10 +11,12 @@
   <img alt="Pre-1.0" src="https://img.shields.io/badge/status-pre--1.0-c46a00?style=flat-square">
 </p>
 
-REX gives coding agents a compact, evidence-producing engine for inspecting
-Linux x86-64 ELF binaries. The agent chooses what to investigate; REX performs
-the parsing, mapping, decoding and cross-reference work and returns structured,
-bounded results instead of dumping an entire binary into context.
+REX gives coding agents a compact, evidence-producing static analysis engine
+for Linux x86-64 ELF binaries. The agent chooses what to investigate; REX
+performs ELF parsing, address mapping, disassembly, function/CFG discovery,
+reference indexing, DWARF inspection and heuristic pseudocode lifting, and
+returns structured, bounded results instead of dumping an entire binary into
+context.
 
 REX is written in [Blood](https://github.com/anomalyco/blood) with small native
 C helpers for Capstone bindings and hot SIMD scanning paths. Static analysis
@@ -44,8 +46,13 @@ never executes the input.
 | Address mapping | Virtual address ↔ file offset, with zero-fill, unmapped and ambiguous distinctions |
 | Disassembly | Intel-syntax instructions with address, file offset, original bytes and operands |
 | Sections and symbols | Paginated sections, symbols, defined functions and dynamic imports |
-| Strings | Printable ASCII runs with offsets, preview truncation and boundary information |
-| Cross-references | Direct operand references from executable segments, classified by reference form |
+| Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
+| Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
+| Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
+| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT, basic-block CFG, switch jump-table recovery and call graph |
+| References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
+| Debug info and types | DWARF line tables and `.debug_info` compilation units, types, subprograms, variables, locations and fields |
+| Pseudocode | Heuristic C-like decompilation with per-line VA provenance, DWARF parameter/field/global names and switch statements |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -114,12 +121,13 @@ is reserved for MCP messages and diagnostics go to stderr.
 
 | MCP tool | Purpose |
 |---|---|
-| `inspect` | Read the ELF header |
-| `map_address` | Map an ELF virtual address to file bytes |
-| `map_file_offset` | Map a file offset to its ELF virtual address |
-| `disassemble` | Decode a bounded x86-64 instruction range |
-| `browse_elf` | Page sections, symbols, functions, imports or strings |
-| `find_xrefs` | Find direct operand references in executable segments |
+| `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly |
+| `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
+| `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
+| `list_functions`, `function_info`, `function_cfg`, `callgraph` | Discovered functions, per-function summaries, recovered CFGs and bounded direct call graph |
+| `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
+| `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
+| `line`, `dwarf`, `decompile` | DWARF line lookup, DWARF units/types/variables and heuristic C-like pseudocode |
 
 ## Commands
 
@@ -149,6 +157,33 @@ is reserved for MCP messages and diagnostics go to stderr.
 
 # Direct operand references to an ELF virtual address
 ./build/rex xrefs ./program --va 0x310030 --limit 64
+
+# Static ELF model
+./build/rex summary ./program
+./build/rex segments ./program
+./build/rex relocs ./program --limit 32
+./build/rex dynamic ./program
+./build/rex notes ./program
+./build/rex plt ./program --limit 32
+./build/rex bytes ./program --va 0x401000 --length 32
+
+# Search and wide strings
+./build/rex search ./program --string usage
+./build/rex search ./program --symbol main
+./build/rex search ./program --bytes 4889e5
+./build/rex wstrings ./program --limit 16
+
+# Functions, CFG, call graph and references
+./build/rex funcs ./program --limit 16
+./build/rex func ./program --va 0x401000
+./build/rex cfg ./program --va 0x401000
+./build/rex callgraph ./program --va 0x401000 --depth 2 --limit 64
+./build/rex refs ./program --va 0x401000 --limit 32
+
+# Debug information, types and heuristic pseudocode
+./build/rex line ./program --va 0x401000
+./build/rex dwarf ./program --name Point --limit 16
+./build/rex decompile ./program --va 0x401000
 ```
 
 Use `--json` for explicit JSON output on commands that accept it; REX's JSON is
@@ -171,6 +206,15 @@ Page limits are bounded; endpoints return `stop_reason` and an optional
 - Errors use structured `{ "code", "message" }` objects. In the CLI they are
   written to stderr; MCP tool failures set `isError` with the same JSON in the
   text content.
+- `references` returns executable operand matches in `items` and data
+  references in `data_refs` (`relative_relocation`, `symbol_relocation` and
+  absolute `pointer` rows). `data_refs_truncated` and `data_scan_limited`
+  report result/page or pointer-scan-budget limits.
+- `dwarf` records carry a `kind` (`struct`, `union`, `class`, `enum`,
+  `typedef`, `base`, `pointer`, `array`, `subprogram`, `variable` and related
+  tags), DIE `offset`, compilation-unit index, optional `low_pc`/`high_pc`,
+  `decl_file`/`decl_line`, `location_kind`/`location`, and resolved `type` and
+  `members` where available.
 - A bounded result is not a claim that the entire binary was analyzed.
   `stop_reason` distinguishes `end`, `page_limit`, `scan_limit`, mapping
   limits, and undecodable input.
@@ -190,6 +234,8 @@ src/native/x86.c            Capstone decode, disassembly and xref fast paths
 src/native/strings.c        SIMD string scanner and JSON row emitter
 src/native/symbols.c        Symbol-table scanner and JSON row emitter
 src/native/elf.c            Inspect/sections fast paths, native output and MCP I/O
+src/native/analysis.c       Static ELF/CFG/DWARF/decompiler engine (mmap-backed)
+src/analysis/static.blood   StaticAnalyzer FFI wrapper and error mapping
 src/tests/elf_tests.blood   Native Blood tests (unit + CLI/MCP integration)
 tools/static-cc.sh          Clang wrapper that adds -static at link time
 tools/build-static.sh       Reproducible static release build
@@ -212,6 +258,14 @@ extra allocation, UTF-8 validation pass, or copy. Bounded queries read only
 the header, table or range needed; no whole-binary index is built for
 `inspect`, `map`, `disasm` or a single page.
 
+The static analysis engine in `src/native/analysis.c` is also demand-driven:
+a `funcs` page merges sorted `.eh_frame_hdr`, PLT, seed and symbol starts with
+a two-pass key radix sort and annotates only the returned page; it does not
+materialize the complete function table. CFG/jump-table recovery, relocation
+pagination, DWARF lookup and pseudocode lifting reuse the same mmap cache and
+Capstone handle. The Blood layer in `src/analysis/static.blood` maps native
+error codes to structured JSON errors and keeps CLI/MCP parity.
+
 ## Performance
 
 Measured on the i5-12500H development host with OS page cache warm, pinned to a
@@ -229,6 +283,13 @@ locally in `bench/results/report.md` (ignored by Git).
 | Full imports, `libLLVM.so` | 1.60 ms | 14.8 ms (`nm`) | — |
 | Full strings, `libLLVM.so` | 375 ms | 1,308 ms (`strings`) | 462 ms (`llvm-strings`) |
 | First 16 symbols, `perf` | 0.26 ms | 16.0 ms full table | — |
+
+Static-analysis first pages preserve the same bounded approach: on the
+development host, pinned with `taskset`, `funcs /usr/bin/perf --limit 16`
+returns in about 0.6 ms, `func`/`cfg` for a `perf` function in about
+0.6-0.65 ms, and the first `funcs` page on `libLLVM.so` in about 1.0 ms.
+`decompile` and `refs` are bounded by function size, line caps, result limits
+and the 64 MiB pointer-scan budget.
 
 Paired interleaved runs against the `v0.1.0` binary on the same host showed
 1.08-1.17x faster CLI first answers, 1.9x faster `libLLVM.so` string traversal,
@@ -262,11 +323,13 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` covers malformed and truncated inputs, mapping
-boundaries, overlapping segments, disassembly stop reasons, symbol-table
-origins, string window crossings, compact output parity, xref operand kinds,
-and CLI/MCP agreement on both supported protocol revisions. The writerless-pipe
-test requires `mkfifo`.
+`src/tests/elf_tests.blood` contains 28 native tests covering malformed and
+truncated inputs, mapping boundaries, overlapping segments, disassembly stop
+reasons, symbol-table origins, string window crossings, compact output parity,
+xref operand kinds, new static ELF queries, switch jump-table recovery and
+switch pseudocode, DWARF line/type/variable metadata, type-aware decompilation,
+static pointer data references, UTF-16LE strings, and CLI/MCP agreement on
+both supported protocol revisions. The writerless-pipe test requires `mkfifo`.
 
 The GitHub Actions workflow in `.github/workflows/ci.yml` installs the pinned
 Blood toolchain on Ubuntu, runs `blood check` and `blood lint`, builds the
@@ -316,7 +379,18 @@ input.
 target may appear, and embedded data can desynchronize a sweep; an undecodable
 instruction is reported as `stop_reason: "undecodable"`. Disassembly start
 addresses are caller-provided decode starts, not proof of function boundaries.
+The `refs` command adds relocation and aligned absolute-pointer data references
+from allocated non-executable sections within a 64 MiB scan budget.
 
-Not yet implemented: decompilation, runtime debugging, binary comparison and
-copy-only patching. Those are planned after the static navigation surface is
-finished.
+The decompiler is a heuristic lifter: it emits C-like statements with
+per-statement VA provenance, explicit labels/`goto` and recovered `switch`
+blocks, and keeps unsupported instructions visible as `asm(...)`. With DWARF
+present it uses subprogram signatures, parameter/field/global names and member
+offsets when they match instruction operands; it is not a compiler-valid
+decompiler and does not recover full source types, loops or variable scopes.
+DWARF coverage includes line tables, compilation units, types, members,
+subprogram bounds/parameters and simple variable locations; loclist/range-list
+form decoding and external `.gnu_debuglink` files are not implemented.
+
+Not yet implemented: runtime debugging, binary comparison, copy-only patching,
+emulation, C++/Rust/Go demangling, FLIRT-style signatures, and non-ELF formats.
