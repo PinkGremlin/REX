@@ -1,6 +1,7 @@
-# Local planning and editor settings
+# Local planning and tool settings
 /[Pp][Ll][Aa][Nn].md
 /.vscode/
+/opencode.json
 
 # Generated artifacts
 /build/
