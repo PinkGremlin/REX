@@ -1062,6 +1062,35 @@ static void emit_summary_v2(Buf *out)
             if (l > 4 && l >= 4 && memcmp(s + l - 4, "_chk", 4) == 0) fortify++;
         }
     }
+    if (!canary && G.sec_valid && G.secs && !find_section_type(2, 0)) {
+        /* Stripped static binaries lose the __stack_chk_fail symbol; detect
+           the fs:0x28 canary load/subtract instruction sequence instead. */
+        uint64_t budget = 2ull * 1024 * 1024;
+        for (uint32_t si = 0; si < G.shnum && !canary && budget > 0; ++si) {
+            const RexSec *sc = &G.secs[si];
+            if (!(sc->flags & 4) || sc->type == 8 || sc->size < 9
+                || sc->off > G.size || sc->size > G.size - sc->off)
+                continue;
+            const uint8_t *p = G.map + sc->off;
+            uint64_t len = sc->size;
+            if (len > budget) len = budget;
+            budget -= len;
+            uint64_t at = 0;
+            while (at + 9 <= len) {
+                const uint8_t *hit = memchr(p + at, 0x64, (size_t)(len - at - 8));
+                if (!hit) break;
+                uint64_t off = (uint64_t)(hit - p);
+                if (off + 9 <= len && hit[1] == 0x48
+                    && (hit[2] == 0x8b || hit[2] == 0x2b)
+                    && (hit[3] & 7) == 4 && hit[4] == 0x25
+                    && hit[5] == 0x28 && hit[6] == 0 && hit[7] == 0 && hit[8] == 0) {
+                    canary = 1;
+                    break;
+                }
+                at = off + 1;
+            }
+        }
+    }
     buf_bool_field(out, "stack_canary", canary, &f);
     buf_dec_field(out, "fortified_imports", fortify, &f);
 

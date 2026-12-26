@@ -3,7 +3,14 @@ static int emit_analyze_query(Buf *out)
     ensure_funcs_loaded();
     AnalyzeStats st;
     memset(&st, 0, sizeof st);
+    size_t before = G.nfuncs;
     discover_call_functions_linear(NULL, NULL, NULL, 0, &st);
+    st.immediate_targets = 0;
+    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st);
+    if (G.funcs && G.nfuncs)
+        merge_functions(G.funcs, G.nfuncs);
+    G.funcs_expanded = 1;
+    uint64_t discovered = G.nfuncs > before ? (uint64_t)(G.nfuncs - before) : 0;
     buf_ch(out, '{');
     int first = 1;
     buf_dec_field(out, "schema_version", 1, &first);
@@ -28,7 +35,10 @@ static int emit_analyze_query(Buf *out)
     buf_dec_field(out, "direct_calls", st.direct_calls, &first);
     buf_dec_field(out, "indirect_calls", st.indirect_calls, &first);
     buf_dec_field(out, "call_targets", st.call_targets, &first);
+    buf_dec_field(out, "immediate_targets", st.immediate_targets, &first);
+    buf_dec_field(out, "discovered_functions", discovered, &first);
     buf_bool_field(out, "scan_limited", st.scan_limited, &first);
+    buf_bool_field(out, "discovery_limited", st.discovery_limited, &first);
     buf_bool_field(out, "decoder_error", st.decoder_error, &first);
     buf_key(out, "stop_reason", &first);
     const char *reason = st.scan_limited ? "scan_limit" :
@@ -154,7 +164,7 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 5 && memcmp(op, "funcs", 5) == 0) {
-        rc = emit_funcs_query(&g_out, a, b ? b : 64, name, name_len);
+        rc = emit_funcs_query(&g_out, a, b ? b : 64, name, name_len, c != 0);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

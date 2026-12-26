@@ -164,11 +164,15 @@ typedef struct {
     uint64_t direct_calls;
     uint64_t indirect_calls;
     uint64_t call_targets;
+    uint64_t immediate_targets;
     int scan_limited;
+    int discovery_limited;
     int decoder_error;
 } AnalyzeStats;
 static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap,
                                            int add_funcs, AnalyzeStats *stats);
+static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
+                                         AnalyzeStats *stats);
 
 static void ensure_funcs_loaded(void)
 {
@@ -225,7 +229,7 @@ static void ensure_funcs_loaded(void)
             }
         }
         if (!has_func_seed) {
-            discover_call_functions_linear(&arr, &n, &cap, 1, NULL);
+            discover_functions_recursive(&arr, &n, &cap, NULL);
             discover_call_functions_from_entry(&arr, &n, &cap);
         }
     }
@@ -441,6 +445,13 @@ static int symbol_containing_va(uint64_t va, uint64_t *start, uint64_t *end,
 static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallback)
 {
     memset(out, 0, sizeof *out);
+    if (G.funcs_expanded) {
+        size_t idx = 0;
+        if (func_find_containing(va, &idx) || func_find_exact(va, &idx)) {
+            *out = G.funcs[idx];
+            return 1;
+        }
+    }
     uint64_t start = 0, end = 0;
     const uint8_t *nm = NULL;
     size_t nl = 0;
@@ -635,6 +646,39 @@ static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t 
     }
 }
 
+static int analyze_is_code_va(uint64_t va)
+{
+    if (!va)
+        return 0;
+    load_sections();
+    if (G.sec_valid && G.secs) {
+        for (uint32_t i = 0; i < G.shnum; ++i) {
+            const RexSec *sc = &G.secs[i];
+            if ((sc->flags & 4) && sc->type != 8 && va >= sc->addr
+                && va - sc->addr < sc->size)
+                return 1;
+        }
+        return 0;
+    }
+    return is_exec_va(va);
+}
+
+static void analyze_add_start(uint64_t **starts, size_t *n, size_t *cap, uint64_t va)
+{
+    if (!analyze_is_code_va(va))
+        return;
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        uint64_t *ns = realloc(*starts, nc * sizeof *ns);
+        if (!ns)
+            return;
+        *starts = ns;
+        *cap = nc;
+    }
+    if (*n < *cap)
+        (*starts)[(*n)++] = va;
+}
+
 static int analyze_u64_compare(const void *a, const void *b)
 {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
@@ -705,38 +749,31 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
                 if (x->op_count >= 1 && x->operands[0].type == X86_OP_IMM) {
                     uint64_t target = (uint64_t)x->operands[0].imm;
                     stats->direct_calls++;
-                    if (is_exec_va(target)) {
+                    if (analyze_is_code_va(target)) {
                         stats->call_targets++;
-                        if (nstarts == capstarts) {
-                            size_t nc = capstarts ? capstarts * 2 : 256;
-                            uint64_t *ns = realloc(starts, nc * sizeof *ns);
-                            if (!ns) {
-                                free(starts);
-                                starts = NULL;
-                                capstarts = 0;
-                                stats->scan_limited = 1;
-                                break;
-                            }
-                            starts = ns;
-                            capstarts = nc;
-                        }
-                        if (nstarts < capstarts)
-                            starts[nstarts++] = target;
+                        analyze_add_start(&starts, &nstarts, &capstarts, target);
                     }
                 } else {
                     stats->indirect_calls++;
+                }
+            } else {
+                /* Executable addresses loaded as immediates (for example main
+                   passed to __libc_start_main) are function starts too. */
+                for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+                    const cs_x86_op *op = &x->operands[oi];
+                    if (op->type == X86_OP_IMM) {
+                        uint64_t target = (uint64_t)op->imm;
+                        if (target && analyze_is_code_va(target)) {
+                            stats->immediate_targets++;
+                            analyze_add_start(&starts, &nstarts, &capstarts, target);
+                        }
+                    }
                 }
             }
             /* Recognize endbr64 as a function-entry seed. */
             if (ci->size >= 4 && ci->bytes[0] == 0xf3 && ci->bytes[1] == 0x0f
                 && ci->bytes[2] == 0x1e && ci->bytes[3] == 0xfa) {
-                if (nstarts == capstarts) {
-                    size_t nc = capstarts ? capstarts * 2 : 256;
-                    uint64_t *ns = realloc(starts, nc * sizeof *ns);
-                    if (ns) { starts = ns; capstarts = nc; }
-                }
-                if (nstarts < capstarts)
-                    starts[nstarts++] = insn_va;
+                analyze_add_start(&starts, &nstarts, &capstarts, insn_va);
             }
             if (stats->scanned_bytes >= budget) {
                 stats->scan_limited = 1;
@@ -755,5 +792,155 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         }
     }
     free(starts);
+}
+
+typedef struct {
+    uint64_t *keys;
+    size_t cap;
+    size_t count;
+} FuncAddrSet;
+
+static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
+{
+    if (set->cap == 0) {
+        set->cap = 2048;
+        set->keys = calloc(set->cap, sizeof *set->keys);
+        if (!set->keys) return 0;
+    }
+    if ((set->count + 1) * 2 >= set->cap) {
+        size_t nc = set->cap * 2;
+        uint64_t *nk = calloc(nc, sizeof *nk);
+        if (!nk) return 0;
+        for (size_t i = 0; i < set->cap; ++i) {
+            if (!set->keys[i]) continue;
+            uint64_t v = set->keys[i];
+            size_t pos = (size_t)((v * 11400714819323198485ull) >> 48) & (nc - 1);
+            while (nk[pos]) pos = (pos + 1) & (nc - 1);
+            nk[pos] = v;
+        }
+        free(set->keys);
+        set->keys = nk;
+        set->cap = nc;
+    }
+    size_t pos = (size_t)((va * 11400714819323198485ull) >> 48) & (set->cap - 1);
+    while (set->keys[pos]) {
+        if (set->keys[pos] == va) return 0;
+        pos = (pos + 1) & (set->cap - 1);
+    }
+    set->keys[pos] = va;
+    set->count++;
+    return 1;
+}
+
+static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
+                                         AnalyzeStats *stats)
+{
+    AnalyzeStats local;
+    memset(&local, 0, sizeof local);
+    if (!stats) stats = &local;
+    load_sections();
+    load_phdrs();
+    if (!G.sec_valid || !G.secs || !cfg_ensure_handle())
+        return;
+    enum { FUNC_QMAX = 16384 };
+    uint64_t *queue = malloc(FUNC_QMAX * sizeof *queue);
+    if (!queue) return;
+    size_t qn = 0, qi = 0;
+    FuncAddrSet seen = {0};
+    #define RECUR_PUSH(VA) do { \
+        uint64_t _v = (VA); \
+        if (analyze_is_code_va(_v) && func_addr_set_add(&seen, _v) && qn < FUNC_QMAX) \
+            queue[qn++] = _v; \
+    } while (0)
+    if (G.e_entry) RECUR_PUSH(G.e_entry);
+    if (G.dyn.loaded) {
+        uint64_t arrays[3] = { G.dyn.init_array, G.dyn.fini_array, G.dyn.preinit_array };
+        uint64_t sizes[3] = { G.dyn.init_arraysz, G.dyn.fini_arraysz, G.dyn.preinit_arraysz };
+        for (int ai = 0; ai < 3; ++ai) {
+            for (uint64_t off = 0; off + 8 <= sizes[ai]; off += 8) {
+                uint64_t ptr = 0;
+                if (!read_u64_va(arrays[ai] + off, &ptr)) break;
+                RECUR_PUSH(ptr);
+            }
+        }
+        if (G.dyn.init) RECUR_PUSH(G.dyn.init);
+        if (G.dyn.fini) RECUR_PUSH(G.dyn.fini);
+    }
+    for (size_t i = 0; i < G.nplts; ++i)
+        RECUR_PUSH(G.plts[i].stub);
+    for (size_t i = 0; i < *n && qn < FUNC_QMAX; ++i) {
+        if ((*arr)[i].source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
+            RECUR_PUSH((*arr)[i].addr);
+    }
+    const uint64_t byte_budget = 16ull * 1024 * 1024;
+    uint64_t decoded = 0;
+    while (qi < qn && decoded < byte_budget) {
+        uint64_t fn = queue[qi++];
+        CFG cfg;
+        if (!cfg_parse(fn, 0, &cfg)) {
+            cfg_free(&cfg);
+            continue;
+        }
+        decoded += cfg.bytes_decoded;
+        if (cfg.computed_end > fn) {
+            for (size_t fi = 0; fi < *n; ++fi) {
+                if ((*arr)[fi].addr == fn) {
+                    if (cfg.computed_end > (*arr)[fi].end)
+                        (*arr)[fi].end = cfg.computed_end;
+                    break;
+                }
+            }
+        }
+        for (size_t ci = 0; ci < cfg.ncalls; ++ci) {
+            const RCall *c = &cfg.calls[ci];
+            if (c->direct && c->target && analyze_is_code_va(c->target)) {
+                if (func_addr_set_add(&seen, c->target) && qn < FUNC_QMAX) {
+                    queue[qn++] = c->target;
+                    func_add(arr, n, cap, c->target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                }
+            }
+        }
+        for (size_t ii = 0; ii < cfg.ninsns; ++ii) {
+            const RInsn *ri = &cfg.insns[ii];
+            const uint8_t *cp = ri->bytes;
+            size_t clen = ri->size;
+            uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            if (!ci->detail)
+                continue;
+            if (ci->id == X86_INS_CALL || ci->id == X86_INS_JMP
+                || (ci->id >= X86_INS_JA && ci->id <= X86_INS_JLE)
+                || cs_insn_group(G.cfg_handle, ci, CS_GRP_CALL)
+                || cs_insn_group(G.cfg_handle, ci, CS_GRP_JUMP))
+                continue; /* branch targets are not function starts */
+            const cs_x86 *x = &ci->detail->x86;
+            for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+                const cs_x86_op *op = &x->operands[oi];
+                uint64_t target = 0;
+                if (op->type == X86_OP_IMM) {
+                    target = (uint64_t)op->imm;
+                } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
+                    uint64_t at = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+                    if (analyze_is_code_va(at))
+                        target = at;
+                }
+                if (target && analyze_is_code_va(target) && target != ri->va) {
+                    stats->immediate_targets++;
+                    if (func_addr_set_add(&seen, target) && qn < FUNC_QMAX) {
+                        queue[qn++] = target;
+                        func_add(arr, n, cap, target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                    }
+                }
+            }
+        }
+        cfg_free(&cfg);
+    }
+    if (decoded >= byte_budget && qi < qn)
+        stats->discovery_limited = 1;
+    #undef RECUR_PUSH
+    free(seen.keys);
+    free(queue);
 }
 

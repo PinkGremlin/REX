@@ -544,6 +544,7 @@ typedef struct {
     RexFunc *funcs;
     size_t nfuncs, capfuncs;
     int funcs_loaded;
+    int funcs_expanded;
     csh cfg_handle;
     cs_insn *cfg_insn;
     int cfg_ready;
@@ -621,6 +622,7 @@ static void analysis_reset_indexes(void)
     G.nfuncs = 0;
     G.capfuncs = 0;
     G.funcs_loaded = 0;
+    G.funcs_expanded = 0;
     G.ph_loaded = 0;
     G.ph_valid = 0;
     G.sec_loaded = 0;

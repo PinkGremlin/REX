@@ -49,7 +49,7 @@ never executes the input.
 | Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
-| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus stripped-binary linear call/`endbr64` sweep, CFG, switch jump tables and call graph |
+| Functions and CFG | Discovery from symbols/FDEs/entry/init/PLT plus recursive stripped-binary call/immediate/`endbr64` discovery (`analyze`/`funcs --discover`), CFG, switch jump tables and call graph |
 | References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
@@ -290,6 +290,15 @@ The static analysis engine is kept as a unity build split into subsystem files
 under `src/native/analysis/`; `src/native/analysis.c` only includes them in
 order. This keeps cross-subsystem helpers inlinable without cross-translation-
 unit call overhead while avoiding a single 10k-line source file.
+
+`analyze` populates the shared MCP function index with recursively discovered
+call/immediate/endbr targets and reports `discovered_functions`,
+`immediate_targets` and `discovery_limited`; one-shot CLI users can request the
+same expanded inventory with `funcs --discover` or MCP `list_functions` with
+`discover:true`. `function_info` caps its `call_targets` list at 128 entries and
+sets `call_targets_truncated` when more exist. `summary` detects stripped-static
+stack canaries by scanning `fs:0x28` canary load/subtract instruction patterns
+when symbol-based detection is unavailable.
 
 The static analysis engine in `src/native/analysis/` is also demand-driven:
 a `funcs` page merges sorted `.eh_frame_hdr`, PLT, seed and symbol starts with

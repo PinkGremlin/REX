@@ -1381,6 +1381,23 @@ test "Go metadata and escaped symbol names are summarized" {
 }
 
 @tag("integration")
+test "stripped recursive discovery finds entry-referenced code" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let an = run_rex(["analyze", "./build/rex"])?
+        assert an.status == .Code(0) && an.stderr.is_empty()
+        let aj = std.json.Cursor.new(an.stdout)
+        let discovered = aj.field("discovered_functions")?.as_u64()?
+        let eh = aj.field("eh_frame_functions")?.as_u64()?
+        assert discovered > 0
+        assert aj.field("functions")?.as_u64()? > eh
+        assert aj.field("immediate_targets")?.as_u64()? > 0
+        let fs = run_rex(["funcs", "./build/rex", "--discover", "--limit", "4096"])?
+        assert fs.status == .Code(0) && fs.stderr.is_empty()
+        assert fs.stdout.contains("\"sources\":[\"call\"]")
+    }
+}
+
+@tag("integration")
 test "wstrings and raw substring search work on non-ELF files" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-wstrings")?

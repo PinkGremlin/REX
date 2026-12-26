@@ -9,6 +9,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Recursive stripped-binary function discovery from entry/init/PLT/symbol seeds:
+  follows direct calls and executable immediate/RIP-relative targets, adds
+  discovered functions (including entry-passed `main`) to the shared function
+  index during `analyze`, and exposes explicit `funcs --discover` / MCP
+  `list_functions(discover:true)`.
+- `function_info` call-target cap (128) with `call_targets_truncated`, and
+  stripped-static stack-canary code-pattern fallback in `summary`.
 - DWARF4 `.debug_loc` and DWARF5 `.debug_loclists` location-list decoding with
   `locations` arrays in `dwarf` output, plus `inline` queries reconstructing
   inlined call frames, concrete parameters and in-scope variable locations.

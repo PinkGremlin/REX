@@ -55,10 +55,10 @@ static int find_name_for_target(uint64_t target, const uint8_t **nm, size_t *nl)
     return plt_name_for_va(target, &st, &en, nm, nl);
 }
 
-static void emit_calls(Buf *out, const CFG *cfg)
+static void emit_calls_limit(Buf *out, const CFG *cfg, size_t max)
 {
     buf_ch(out, '[');
-    for (size_t i = 0; i < cfg->ncalls; ++i) {
+    for (size_t i = 0; i < cfg->ncalls && i < max; ++i) {
         const RCall *c = &cfg->calls[i];
         if (i) buf_ch(out, ',');
         buf_ch(out, '{');
@@ -88,6 +88,11 @@ static void emit_calls(Buf *out, const CFG *cfg)
         buf_ch(out, '}');
     }
     buf_ch(out, ']');
+}
+
+static void emit_calls(Buf *out, const CFG *cfg)
+{
+    emit_calls_limit(out, cfg, SIZE_MAX);
 }
 
 static void emit_cfg_instructions(Buf *out, const CFG *cfg, uint32_t first, uint32_t count)
@@ -340,8 +345,8 @@ static size_t fast_keys_lower_bound(const uint64_t *keys, size_t n, uint64_t add
 static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
                                  const uint8_t *name, size_t name_len)
 {
-    if (name_len > 0)
-        return 0; /* filtered queries use the complete function table path */
+    if (name_len > 0 || G.funcs_expanded)
+        return 0; /* filtered/expanded queries use the complete function table path */
     ensure_eh_layout();
     EhHdrTable table;
     if (!eh_hdr_table_init(&table) || !G.eh_hdr.count)
@@ -634,13 +639,22 @@ static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
     return 1;
 }
 
-static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uint8_t *name, size_t name_len)
+static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uint8_t *name,
+                            size_t name_len, int discover)
 {
     if (limit == 0 || limit > AN_MAX_PAGE)
         return AN_ERR_ARGS;
-    if (emit_funcs_query_fast(out, cursor, limit, name, name_len))
+    if (!discover && emit_funcs_query_fast(out, cursor, limit, name, name_len))
         return AN_OK;
     ensure_funcs_loaded();
+    if (discover && !G.funcs_expanded) {
+        AnalyzeStats tmp;
+        memset(&tmp, 0, sizeof tmp);
+        discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &tmp);
+        if (G.funcs && G.nfuncs)
+            merge_functions(G.funcs, G.nfuncs);
+        G.funcs_expanded = 1;
+    }
     buf_lit(out, "{\"schema_version\":1,\"items\":[");
     size_t i = 0;
     if (cursor) {
@@ -746,7 +760,8 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg)
         buf_dec_field(out, "calls", cfg.ncalls, &first);
         buf_dec_field(out, "jump_tables", cfg.njtables, &first);
         buf_key(out, "call_targets", &first);
-        emit_calls(out, &cfg);
+        emit_calls_limit(out, &cfg, 128);
+        if (cfg.ncalls > 128) buf_bool_field(out, "call_targets_truncated", 1, &first);
         buf_key(out, "stop_reason", &first);
         buf_json_cstr(out, cfg.stop_reason, strlen(cfg.stop_reason));
         buf_bool_field(out, "indirect_calls", cfg.has_indirect_call, &first);
