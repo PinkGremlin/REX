@@ -131,6 +131,14 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `line`, `dwarf`, `decompile`, `inline` | DWARF line lookup, DWARF units/types/variables/ranges/locations, heuristic C-like pseudocode and reconstructed inlined call frames |
 | `analyze`, `vtables`, `demangle`, `signatures` | Bounded whole-binary coverage stats, C++ RTTI/vtables, symbol demangling and signature make/match |
 
+Legacy `browse_elf` symbol/function/import views reflect ELF symbol tables and return
+`no_symbol_table` when none exist; use `list_functions`/`analyze` for discovered
+function boundaries in stripped binaries. `find_xrefs` is the original one-shot
+linear sweep; prefer `references` for cursor pagination, function attribution and
+relocation/pointer `data_refs`. `disassemble` remains capped at 128 instructions;
+use `function_cfg` for whole-function instructions/CFG, `read_bytes` for raw data,
+and `search` for server-side string/byte/symbol lookup.
+
 ## Commands
 
 ```sh
