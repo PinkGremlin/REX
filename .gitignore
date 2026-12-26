@@ -1,0 +1,9 @@
+# Local planning and editor settings
+/[Pp][Ll][Aa][Nn].md
+/.vscode/
+
+# Generated artifacts
+/build/
+/.cache/
+/bench/results/
+*.lock
