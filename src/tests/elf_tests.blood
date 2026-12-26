@@ -1294,35 +1294,6 @@ test "wstrings and raw substring search work on non-ELF files" {
 }
 
 @tag("integration")
-test "Blood strings scanner matches native output" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("rex-strings-blood")?
-        defer dir.close_quiet()
-        let path = dir.join("blob.bin")?
-        let blob = std.bytes.Bytes.with_capacity(512)
-        blob.push_byte(0)
-        blob.push_str("hello \"quote\" and \\slash\\")
-        blob.push_byte(0)
-        for _ in 0..200 { blob.push_byte(65) }
-        blob.push_byte(0)
-        for _ in 0..20 { blob.push_byte(120) }
-        blob.push_byte(0)
-        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move blob))?
-        let native = run_rex(["strings", path.clone(), "--limit", "2"])?
-        let blood = run_rex(["strings", path.clone(), "--limit", "2", "--blood"])?
-        assert native.status == .Code(0) && native.stderr.is_empty()
-        assert blood.status == .Code(0) && blood.stderr.is_empty()
-        assert native.stdout == blood.stdout
-        let next = std.json.Cursor.new(native.stdout).field("next_cursor")?.as_str()?
-        let native2 = run_rex(["strings", path.clone(), "--limit", "2", "--cursor", next.clone()])?
-        let blood2 = run_rex(["strings", path.clone(), "--limit", "2", "--cursor", next, "--blood"])?
-        assert native2.status == .Code(0) && native2.stderr.is_empty()
-        assert blood2.status == .Code(0) && blood2.stderr.is_empty()
-        assert native2.stdout == blood2.stdout
-    }
-}
-
-@tag("integration")
 test "MCP static analysis tools return structured results" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-static-mcp")?

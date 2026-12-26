@@ -19,11 +19,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Split the static engine into a unity build of subsystem `.inc` files under
   `src/native/analysis/` while preserving single-translation-unit inlining and
   fast-path latency.
-- Added an experimental pure-Blood strings scanner (`src/strings.blood`,
-  `strings --blood`) using mapped files, SIMD range masks, `@inline(always)`
-  and `@overflow(wrap)` helpers; output matches the native scanner byte-for-byte
-  and adds a parity test. Native C remains faster on this workload in local
-  benchmarks (roughly 9-25% on full traversals, ~1.3-1.4x on 4096-row pages).
 - Static ELF analysis engine (`src/native/analysis.c`) with paginated
   `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt`, `bytes`,
   `search` and `wstrings` queries, exposed through both CLI and MCP with
