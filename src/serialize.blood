@@ -1,0 +1,410 @@
+namespace rex
+
+pub struct EncodedAnswer {
+    pub ok: bool
+    pub json: str
+}
+
+pub fn push_hex_digits(mut out: std.bytes.Bytes, n: u64) {
+    out.push_str("\"0x")
+    out.push_hex(n, 1, std.enc.Case.Lower)
+    out.push_byte('"')
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_true_field(mut out: std.bytes.Bytes, name: str, value: bool) {
+    if value {
+        out.push_byte(',')
+        out.push_byte('"')
+        out.push_str(name)
+        out.push_str("\":true")
+    }
+}
+
+// Direct-scan rows start from raw printable bytes; escaping happens in place
+// without constructing an intermediate StringRow or validating UTF-8 again.
+priv fn append_string_row(mut out: std.bytes.Bytes, first: bool, offset: u64, length: u64,
+                         text: [u8], preview_truncated: bool, before: bool, after: bool) {
+    if !first { out.push_byte(',') }
+    out.push_str("{\"file_offset\":")
+    push_hex_digits(mut out, offset)
+    out.push_str(",\"text\":")
+    push_quoted_bytes(mut out, text)
+    if preview_truncated {
+        out.push_str(",\"length\":")
+        out.push_u64(length)
+    }
+    push_true_field(mut out, "preview_truncated", preview_truncated)
+    push_true_field(mut out, "continues_before", before)
+    push_true_field(mut out, "continues_after", after)
+    out.push_byte('}')
+}
+
+priv fn push_quoted_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    let start: u64 = 0
+    loop {
+        let q = std.bytes.find_byte(bytes, start, bytes.len(), 34)
+        let b = std.bytes.find_byte(bytes, start, bytes.len(), 92)
+        let next = std.num.min(q, b)
+        if next >= bytes.len() {
+            if start < bytes.len() { out.push_bytes(bytes[start..bytes.len()]) }
+            break
+        }
+        if next > start { out.push_bytes(bytes[start..next]) }
+        if bytes[next] == 34 { out.push_str("\\\"") } else { out.push_str("\\\\") }
+        start = next + 1
+        if start >= bytes.len() { break }
+    }
+    out.push_byte('"')
+}
+
+pub fn wrap_string_items(items_json: [u8], stop_reason: str, next_cursor: Option<u64>) -> str {
+    let out = std.bytes.Bytes.with_capacity(items_json.len() + 128)
+    out.push_str("{\"schema_version\":1,\"items\":[")
+    out.push_bytes(items_json)
+    out.push_str("],\"stop_reason\":")
+    push_quoted(mut out, stop_reason)
+    if next_cursor is .Some(cursor) {
+        out.push_str(",\"next_cursor\":")
+        push_hex_digits(mut out, cursor)
+    }
+    out.push_byte('}')
+    finish(move out)
+}
+
+// Strings from the printable scanner contain only 0x20..0x7e; only quote and
+// backslash need escapes. find_byte_in jumps over whole runs with SIMD.
+priv fn push_scanned_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let start: u64 = 0
+    loop {
+        let q = std.text.find_byte_in(s, start, s.len(), 34)
+        let b = std.text.find_byte_in(s, start, s.len(), 92)
+        let next = std.num.min(q, b)
+        if next >= s.len() {
+            if start < s.len() { out.push_str(s[start..s.len()]) }
+            break
+        }
+        if next > start { out.push_str(s[start..next]) }
+        if s.byte(next) == 34 { out.push_str("\\\"") } else { out.push_str("\\\\") }
+        start = next + 1
+        if start >= s.len() { break }
+    }
+    out.push_byte('"')
+}
+
+pub fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 || b < 32 {
+            if i > start { out.push_str(s[start..i]) }
+            match b {
+                34 => out.push_str("\\\""),
+                92 => out.push_str("\\\\"),
+                8 => out.push_str("\\b"),
+                12 => out.push_str("\\f"),
+                10 => out.push_str("\\n"),
+                13 => out.push_str("\\r"),
+                9 => out.push_str("\\t"),
+                _ => {
+                    out.push_str("\\u00")
+                    out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+                },
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push_str(s[start..s.len()]) }
+    out.push_byte('"')
+}
+
+priv fn finish(move out: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn encode_rejected(error: Rejected) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"code\":")
+    push_quoted(mut out, error.code)
+    out.push_str(",\"message\":")
+    push_quoted(mut out, error.message)
+    out.push_byte('}')
+    finish(move out)
+}
+
+priv fn write_header(mut out: std.bytes.Bytes, value: Header) {
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"format\":\"ELF64\",\"arch\":\"x86_64\",\"byte_order\":\"little\",\"elf_type\":")
+    push_quoted(mut out, value.elf_type)
+    out.push_str(",\"entry_va\":")
+    push_hex_digits(mut out, value.entry_va)
+    out.push_str(",\"header_bytes\":")
+    out.push_u64(value.header_bytes)
+    out.push_byte('}')
+}
+
+priv fn write_mapping(mut out: std.bytes.Bytes, value: Mapping) {
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"va\":")
+    push_hex_digits(mut out, value.va)
+    out.push_str(",\"kind\":")
+    push_quoted(mut out, value.kind)
+    if value.file_offset is .Some(off) {
+        out.push_str(",\"file_offset\":")
+        push_hex_digits(mut out, off)
+    }
+    if value.span_bytes is .Some(span) {
+        out.push_str(",\"span_bytes\":")
+        push_hex_digits(mut out, span)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_offset_mapping(mut out: std.bytes.Bytes, value: OffsetMapping) {
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"file_offset\":")
+    push_hex_digits(mut out, value.file_offset)
+    out.push_str(",\"kind\":")
+    push_quoted(mut out, value.kind)
+    if value.va is .Some(va) {
+        out.push_str(",\"va\":")
+        push_hex_digits(mut out, va)
+    }
+    if value.span_bytes is .Some(span) {
+        out.push_str(",\"span_bytes\":")
+        push_hex_digits(mut out, span)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_disassembly(mut out: std.bytes.Bytes, value: Disassembly) {
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"va\":")
+    push_hex_digits(mut out, value.va)
+    out.push_str(",\"instructions\":[")
+    for i in 0..value.instructions.len() {
+        if i > 0 { out.push_byte(',') }
+        let insn = value.instructions[i]
+        out.push_str("{\"va\":")
+        push_hex_digits(mut out, insn.va)
+        out.push_str(",\"file_offset\":")
+        push_hex_digits(mut out, insn.file_offset)
+        out.push_str(",\"bytes\":")
+        push_quoted(mut out, insn.bytes)
+        out.push_str(",\"mnemonic\":")
+        push_quoted(mut out, insn.mnemonic)
+        out.push_str(",\"operands\":")
+        push_quoted(mut out, insn.operands)
+        out.push_byte('}')
+    }
+    out.push_str("],\"next_va\":")
+    push_hex_digits(mut out, value.next_va)
+    out.push_str(",\"stop_reason\":")
+    push_quoted(mut out, value.stop_reason)
+    out.push_byte('}')
+}
+
+priv fn write_section(mut out: std.bytes.Bytes, row: SectionRow) {
+    out.push_str("{\"index\":")
+    out.push_u64(row.index)
+    out.push_str(",\"name\":")
+    push_quoted(mut out, row.name)
+    if row.name_encoding != "utf8" {
+        out.push_str(",\"name_encoding\":")
+        push_quoted(mut out, row.name_encoding)
+    }
+    push_true_field(mut out, "name_truncated", row.name_truncated)
+    out.push_str(",\"section_type\":")
+    out.push_u64(row.section_type.to_u64())
+    out.push_str(",\"flags\":")
+    push_hex_digits(mut out, row.flags)
+    out.push_str(",\"size\":")
+    push_hex_digits(mut out, row.size)
+    if row.file_offset is .Some(off) {
+        out.push_str(",\"file_offset\":")
+        push_hex_digits(mut out, off)
+    }
+    if row.va is .Some(va) {
+        out.push_str(",\"va\":")
+        push_hex_digits(mut out, va)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_symbol(mut out: std.bytes.Bytes, row: SymbolRow) {
+    out.push_str("{\"name\":")
+    push_quoted(mut out, row.name)
+    if row.name_encoding != "utf8" {
+        out.push_str(",\"name_encoding\":")
+        push_quoted(mut out, row.name_encoding)
+    }
+    push_true_field(mut out, "name_truncated", row.name_truncated)
+    out.push_str(",\"table\":")
+    push_quoted(mut out, row.table)
+    out.push_str(",\"table_section\":")
+    out.push_u64(row.table_section)
+    out.push_str(",\"index\":")
+    out.push_u64(row.index)
+    out.push_str(",\"binding\":")
+    out.push_u64(row.binding.to_u64())
+    out.push_str(",\"symbol_type\":")
+    out.push_u64(row.symbol_type.to_u64())
+    out.push_str(",\"section\":")
+    out.push_u64(row.section.to_u64())
+    out.push_str(",\"value\":")
+    push_hex_digits(mut out, row.value)
+    out.push_str(",\"size\":")
+    push_hex_digits(mut out, row.size)
+    if row.va is .Some(va) {
+        if va != row.value {
+            out.push_str(",\"va\":")
+            push_hex_digits(mut out, va)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, row: StringRow) {
+    out.push_str("{\"file_offset\":")
+    push_hex_digits(mut out, row.file_offset)
+    out.push_str(",\"text\":")
+    push_scanned_quoted(mut out, row.text)
+    if row.preview_truncated {
+        out.push_str(",\"length\":")
+        out.push_u64(row.length)
+    }
+    push_true_field(mut out, "preview_truncated", row.preview_truncated)
+    push_true_field(mut out, "continues_before", row.continues_before)
+    push_true_field(mut out, "continues_after", row.continues_after)
+    out.push_byte('}')
+}
+
+pub fn encode_sections(value: Page<SectionRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"items\":[")
+    for i in 0..value.items.len() {
+        if i > 0 { out.push_byte(',') }
+        write_section(mut out, value.items[i])
+    }
+    out.push_str("],\"stop_reason\":")
+    push_quoted(mut out, value.stop_reason)
+    if value.next_cursor is .Some(cursor) {
+        out.push_str(",\"next_cursor\":")
+        push_hex_digits(mut out, cursor)
+    }
+    out.push_byte('}')
+    finish(move out)
+}
+
+pub fn encode_symbols(value: Page<SymbolRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"items\":[")
+    for i in 0..value.items.len() {
+        if i > 0 { out.push_byte(',') }
+        write_symbol(mut out, value.items[i])
+    }
+    out.push_str("],\"stop_reason\":")
+    push_quoted(mut out, value.stop_reason)
+    if value.next_cursor is .Some(cursor) {
+        out.push_str(",\"next_cursor\":")
+        push_hex_digits(mut out, cursor)
+    }
+    out.push_byte('}')
+    finish(move out)
+}
+
+pub fn encode_strings(value: Page<StringRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"items\":[")
+    for i in 0..value.items.len() {
+        if i > 0 { out.push_byte(',') }
+        write_string(mut out, value.items[i])
+    }
+    out.push_str("],\"stop_reason\":")
+    push_quoted(mut out, value.stop_reason)
+    if value.next_cursor is .Some(cursor) {
+        out.push_str(",\"next_cursor\":")
+        push_hex_digits(mut out, cursor)
+    }
+    out.push_byte('}')
+    finish(move out)
+}
+
+pub fn encode_xrefs(value: XrefResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"schema_version\":")
+    out.push_u64(value.schema_version)
+    out.push_str(",\"target\":")
+    push_hex_digits(mut out, value.target)
+    out.push_str(",\"scanned_bytes\":")
+    push_hex_digits(mut out, value.scanned_bytes)
+    out.push_str(",\"stop_reason\":")
+    push_quoted(mut out, value.stop_reason)
+    out.push_str(",\"references\":[")
+    for i in 0..value.references.len() {
+        if i > 0 { out.push_byte(',') }
+        let row = value.references[i]
+        out.push_str("{\"va\":")
+        push_hex_digits(mut out, row.va)
+        out.push_str(",\"file_offset\":")
+        push_hex_digits(mut out, row.file_offset)
+        out.push_str(",\"bytes\":")
+        push_quoted(mut out, row.bytes)
+        out.push_str(",\"mnemonic\":")
+        push_quoted(mut out, row.mnemonic)
+        out.push_str(",\"operands\":")
+        push_quoted(mut out, row.operands)
+        out.push_str(",\"reference_kind\":")
+        push_quoted(mut out, row.reference_kind)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    finish(move out)
+}
+
+pub fn encode_answer(move answer: ElfAnswer) -> EncodedAnswer {
+    match move answer {
+        .Inspected(value) => {
+            let out = std.bytes.Bytes.with_capacity(256)
+            write_header(mut out, value)
+            EncodedAnswer { ok: true, json: finish(move out) }
+        },
+        .Mapped(value) => {
+            let out = std.bytes.Bytes.with_capacity(256)
+            write_mapping(mut out, value)
+            EncodedAnswer { ok: true, json: finish(move out) }
+        },
+        .OffsetMapped(value) => {
+            let out = std.bytes.Bytes.with_capacity(256)
+            write_offset_mapping(mut out, value)
+            EncodedAnswer { ok: true, json: finish(move out) }
+        },
+        .Disassembled(value) => {
+            let out = std.bytes.Bytes.with_capacity(4096)
+            write_disassembly(mut out, value)
+            EncodedAnswer { ok: true, json: finish(move out) }
+        },
+        .Sections(value) => EncodedAnswer { ok: true, json: encode_sections(value) },
+        .Symbols(value) => EncodedAnswer { ok: true, json: encode_symbols(value) },
+        .Strings(value) => EncodedAnswer { ok: true, json: encode_strings(value) },
+        .Xrefs(value) => EncodedAnswer { ok: true, json: encode_xrefs(value) },
+        .JsonReady { json } => EncodedAnswer { ok: true, json },
+        .Failed(error) => EncodedAnswer { ok: false, json: encode_rejected(error) },
+    }
+}

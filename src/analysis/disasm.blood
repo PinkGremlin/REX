@@ -1,0 +1,88 @@
+namespace rex
+
+pub const DISASM_DEFAULT: u64 = 32
+pub const DISASM_MAX: u64 = 128
+pub const X86_MAX_WIDTH: u64 = 15
+priv const ROW_MAX: u64 = 195
+
+pub extern service X86Decoder {
+    fn decode(code: [u8], va: u64, mut rows: [u8], count: u64) -> i32 = "rex_decode_x86_64";
+    fn find_refs(code: [u8], limit: u64, va: u64, target: u64, max_refs: u64,
+                 mut rows: [u8], mut stats: [u64]) -> i32 = "rex_find_xrefs";
+    fn scan_strings_json(path: [u8], size: u64, cursor: u64, limit: u64,
+                         mut out: [u8], mut stats: [u64]) -> i32 = "rex_scan_strings_json";
+    fn scan_symbols_json(path: [u8], size: u64, view: u64, cursor: u64, limit: u64,
+                         name: [u8], mut out: [u8], mut stats: [u64]) -> i32 = "rex_scan_symbols_json";
+}
+
+@derive(std.Json)
+pub struct Instruction {
+    pub va: u64
+    pub file_offset: u64
+    pub bytes: str
+    pub mnemonic: str
+    pub operands: str
+}
+
+@derive(std.Json)
+pub struct Disassembly {
+    pub schema_version: u64 = 1
+    pub va: u64
+    pub instructions: Vec<Instruction>
+    pub next_va: u64
+    pub stop_reason: str
+}
+
+pub fn decode_span(code: [u8], va: u64, off: u64, count: u64) -> Result<Disassembly, Rejected> needs { X86Decoder } {
+    if count == 0 || count > DISASM_MAX { return decoder_failed() }
+    // Capstone writes variable-size rows into one reusable buffer. A 195-byte
+    // ceiling per row (3-byte header + 32-byte mnemonic + 160-byte operands)
+    // lets C validate overflow before touching output. The buffer is sized by
+    // the request, not the mapped segment, so code length never drives memory.
+
+    let cap = count * ROW_MAX
+    let rows = Vec.filled<u8>(cap, 0)
+    let used = X86Decoder.decode(code, va, mut rows.items.slice_mut(0, cap), count)
+    if used < 0 || used.to_u64() > cap { return decoder_failed() }
+
+    let pos: u64 = 0
+    let consumed: u64 = 0
+    let packed = rows.view_of()
+    let instructions = Vec.with_capacity<Instruction>(count)
+    while pos < used.to_u64() {
+        if used.to_u64() - pos < 3 || instructions.len() == count { return decoder_failed() }
+        let width = rows[pos].to_u64()
+        let mn = rows[pos + 1].to_u64()
+        let op = rows[pos + 2].to_u64()
+        pos += 3
+        if width == 0 || width > X86_MAX_WIDTH || width > code.len() - consumed
+            || mn == 0 || mn + op > used.to_u64() - pos {
+            return decoder_failed()
+        }
+        let mnemonic = std.text.from_utf8_slice(packed[pos..pos + mn]) ?? ""
+        let operands = std.text.from_utf8_slice(packed[pos + mn..pos + mn + op]) ?? ""
+        if mnemonic.is_empty() || (op != 0 && operands.is_empty()) { return decoder_failed() }
+        instructions.push(Instruction {
+            va: va + consumed,
+            file_offset: off + consumed,
+            bytes: std.enc.hex_str(code[consumed..consumed + width]),
+            mnemonic: move mnemonic,
+            operands: move operands,
+        })
+        pos += mn + op
+        consumed += width
+    }
+    let stop = if instructions.len() == count { "count_limit" }
+        else if consumed == code.len() { "file_backed_limit" }
+        else { "undecodable_or_truncated" }
+    .Ok(Disassembly {
+        va,
+        instructions: move instructions,
+        next_va: va + consumed,
+        stop_reason: move stop,
+    })
+}
+
+priv fn decoder_failed() -> Result<Disassembly, Rejected> {
+    .Err(Rejected { code: "decoder_failed", message: "Capstone could not decode the input" })
+}

@@ -1,0 +1,115 @@
+namespace rex
+
+priv const VERSION: str = "0.1.0"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex mcp | rex --version"
+pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
+
+pub fn parse_view(word: str) -> Option<View> {
+    match word {
+        "sections" => .Some(.Sections), "symbols" => .Some(.Symbols),
+        "functions" => .Some(.Functions), "imports" => .Some(.Imports),
+        "strings" => .Some(.Strings), _ => .None,
+    }
+}
+
+pub fn parse_va(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 3 || n > 18 || !(text.starts_with("0x") || text.starts_with("0X")) { return .None }
+    let va: u64 = 0
+    for i in 2..n {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        va = (va << 4) | digit.to_u64()
+    }
+    .Some(va)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, X86Decoder } {
+        try { cli()? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("rex: output failed"); 1 },
+        }
+    }
+}
+
+priv fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, X86Decoder } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let n = args.len()
+    if n == 1 {
+        if args[0] == "mcp" { return serve() }
+        if args[0] == "--version" { std.sys.Stdio.write_out("rex $VERSION\n")?; return 0 }
+        if args[0] == "--help" || args[0] == "-h" { std.sys.Stdio.write_out("$USAGE\n")?; return 0 }
+    }
+    if (n == 2 || (n == 3 && args[2] == "--json")) && args[0] == "inspect" {
+        return print_answer(read_elf(args[1], .Inspect))?
+    }
+    let end = if n > 0 && args[n - 1] == "--json" { n - 1 } else { n }
+    if end == 4 && args[0] == "map" && args[2] == "--offset" {
+        let .Some(offset) = parse_va(args[3]) else {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_offset", message: BAD_ADDRESS.clone() }))
+            return 2
+        }
+        return print_answer(read_elf(args[1], .MapOffset { offset }))?
+    }
+    if end >= 4 && args[0] == "xrefs" && args[2] == "--va" {
+        let .Some(target) = parse_va(args[3]) else {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
+            return 2
+        }
+        let limit = if end == 4 { XREF_DEFAULT } else if end == 6 && args[4] == "--limit" {
+            std.num.parse_u64(args[5]) ?? 0
+        } else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return print_answer(read_elf(args[1], .Xrefs { target, limit }))?
+    }
+    if end >= 2 {
+        if parse_view(args[0]) is .Some(view) {
+            let q = Browse { view, cursor: 0, limit: PAGE_DEFAULT, name: "" }
+            let i: u64 = 2
+            while i < end {
+                if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+                match args[i] {
+                    "--limit" => { q.limit = std.num.parse_u64(args[i + 1]) ?? 0 },
+                    "--cursor" => {
+                        let .Some(cursor) = parse_va(args[i + 1]) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                        q.cursor = cursor
+                    },
+                    "--name" => { q.name = args[i + 1].clone() },
+                    _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+                }
+                i += 2
+            }
+            if view == .Strings && q.name.is_empty() {
+                return print_answer(read_elf(args[1], .StringsJson { cursor: q.cursor, limit: q.limit }))?
+            }
+            if view != .Sections && view != .Strings {
+                return print_answer(read_elf(args[1], .SymbolsJson {
+                    view, cursor: q.cursor, limit: q.limit, name: q.name.clone(),
+                }))?
+            }
+            return print_answer(read_elf(args[1], .Browse(move q)))?
+        }
+    }
+    if end >= 4 && (args[0] == "map" || args[0] == "disasm") && args[2] == "--va" {
+        let .Some(va) = parse_va(args[3]) else {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
+            return 2
+        }
+        if args[0] == "map" && end == 4 { return print_answer(read_elf(args[1], .Map(va)))? }
+        if args[0] == "disasm" && (end == 4 || (end == 6 && args[4] == "--count")) {
+            let count = if end == 6 { std.num.parse_u64(args[5]) ?? 0 } else { DISASM_DEFAULT }
+            return print_answer(read_elf(args[1], .Disassemble { va, count }))?
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+priv fn print_answer(move answer: ElfAnswer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let encoded = encode_answer(move answer)
+    if !encoded.ok {
+        std.sys.Stdio.eprintln(encoded.json)
+        return 1
+    }
+    std.sys.Stdio.write_out(encoded.json)?
+    std.sys.Stdio.write_out("\n")?
+    0
+}

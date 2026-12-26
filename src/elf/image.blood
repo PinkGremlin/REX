@@ -1,0 +1,343 @@
+namespace rex
+
+pub const EH_SIZE: u64 = 64
+pub const PH_SIZE: u64 = 56
+pub const PT_LOAD: u32 = 1
+pub const PF_X: u32 = 1
+
+@derive(std.Json)
+pub struct Header {
+    pub schema_version: u64 = 1
+    pub format: str = "ELF64"
+    pub arch: str = "x86_64"
+    pub byte_order: str = "little"
+    pub elf_type: str
+    pub entry_va: u64
+    pub header_bytes: u64 = EH_SIZE
+}
+
+@derive(std.Json)
+pub struct Mapping {
+    pub schema_version: u64 = 1
+    pub va: u64
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub file_offset: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub span_bytes: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct OffsetMapping {
+    pub schema_version: u64 = 1
+    pub file_offset: u64
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub va: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub span_bytes: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct Rejected {
+    pub code: str
+    pub message: str
+}
+
+pub enum ElfQuery {
+    Inspect
+    Map { va: u64 }
+    Disassemble { va: u64, count: u64 }
+    Browse { request: Browse }
+    StringsJson { cursor: u64, limit: u64 }
+    SymbolsJson { view: View, cursor: u64, limit: u64, name: str }
+    Xrefs { target: u64, limit: u64 }
+    MapOffset { offset: u64 }
+}
+
+pub enum ElfAnswer {
+    Inspected { value: Header }
+    Mapped { value: Mapping }
+    Disassembled { value: Disassembly }
+    Sections { value: Page<SectionRow> }
+    Symbols { value: Page<SymbolRow> }
+    Strings { value: Page<StringRow> }
+    Xrefs { value: XrefResult }
+    OffsetMapped { value: OffsetMapping }
+    JsonReady { json: str }
+    Failed { error: Rejected }
+}
+
+pub struct ProgramTable {
+    pub data: Vec<u8>,
+    pub count: u64,
+}
+
+pub fn program_table(fd: std.os.Fd, h: [u8], size: u64) -> Result<ProgramTable, Rejected>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = std.bytes.load_u16_le(h, 56).to_u64()
+    if count == 0 { return .Ok(ProgramTable { data: [], count: 0 }) }
+    if count == 0xffff {
+        return .Err(Rejected { code: "unsupported_program_headers", message: "extended ELF program-header numbering is not supported" })
+    }
+    let off = std.bytes.load_u64_le(h, 32)
+    let len = count * PH_SIZE
+    if std.bytes.load_u16_le(h, 54) != PH_SIZE.to_u16() || off < EH_SIZE || off > size || len > size - off {
+        return .Err(Rejected { code: "invalid_program_headers", message: "ELF program-header table is outside the file or has the wrong entry size" })
+    }
+    let table = std.bytes.Bytes.with_capacity(len)
+    if std.sys.Fs.read_at(fd, off, len, mut table)? != len {
+        return .Err(Rejected { code: "truncated_program_headers", message: "short read of the ELF program-header table" })
+    }
+    .Ok(ProgramTable { data: std.bytes.Bytes.into_vec(move table), count })
+}
+
+@derive(Copy, Eq)
+priv enum Backing {
+    File { offset: u64 }
+    Zero
+}
+
+priv fn reject(code: str, message: str) -> ElfAnswer {
+    .Failed(Rejected { code: code.clone(), message: message.clone() })
+}
+
+pub fn read_elf(path: str, query: ElfQuery) -> ElfAnswer needs { std.sys.Fs, X86Decoder } {
+    if path.is_empty() || std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        return reject("invalid_path", "expected a nonempty file path without NUL bytes")
+    }
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        let answer = try { read_image(path, fd, query)? } catch {
+            std.sys.IoError { .. } => reject("read_failed", "could not read input"),
+        }
+        std.sys.Fs.close(move fd)?
+        answer
+    } catch {
+        std.sys.IoError { .. } => reject("file_io_failed", "could not open or close input"),
+    }
+}
+
+priv fn read_image(path: str, fd: std.os.Fd, query: ElfQuery) -> ElfAnswer needs { std.sys.Fs, X86Decoder } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { return reject("not_regular_file", "expected a regular file") }
+    match query {
+        // Raw bytes in a comment or resource blob are useful even when the file
+        // is not ELF. Only this view skips the ELF header and section checks.
+        .Browse(q) if q.view == .Strings => {
+            if q.limit == 0 || q.limit > PAGE_MAX || q.name.len() > NAME_PREVIEW || !q.name.is_empty() {
+                return bad("invalid_query", "strings accepts limit 1..4096 and no name filter")
+            }
+            return strings_page(fd, info.len, q)?
+        },
+        .StringsJson { cursor, limit } => {
+            if limit == 0 || limit > PAGE_MAX {
+                return bad("invalid_query", "strings accepts limit 1..4096 and no name filter")
+            }
+            return match strings_page_json(path, info.len, cursor, limit) {
+                .Ok(json) => .JsonReady { json },
+                .Err(error) => .Failed { error },
+            }
+        },
+        _ => (),
+    }
+    let buf = std.bytes.Bytes.with_capacity(EH_SIZE)
+    let n = std.sys.Fs.read_at(fd, 0, EH_SIZE, mut buf)?
+    if n != EH_SIZE { return reject("truncated_header", "expected 64 bytes for the ELF64 header") }
+    let h = buf.view_of()
+    if h[0] != 0x7f || h[1] != 0x45 || h[2] != 0x4c || h[3] != 0x46 {
+        return reject("not_elf", "ELF magic bytes are missing")
+    }
+    if h[4] != 2 || h[5] != 1 || std.bytes.load_u16_le(h, 18) != 62 {
+        return reject("unsupported_elf", "expected little-endian x86-64 ELF")
+    }
+    if h[6] != 1 || std.bytes.load_u32_le(h, 20) != 1 || std.bytes.load_u16_le(h, 52) != EH_SIZE.to_u16() {
+        return reject("invalid_header", "unexpected ELF version or header size")
+    }
+    let kind = std.bytes.load_u16_le(h, 16)
+    if kind != 2 && kind != 3 { return reject("unsupported_elf", "expected ET_EXEC or ET_DYN") }
+    match query {
+        .StringsJson { .. } => return reject("invalid_query", "strings query was not dispatched"),
+        .SymbolsJson { view, cursor, limit, name } => {
+            if limit == 0 || limit > PAGE_MAX || name.len() > 256 || view == .Sections || view == .Strings {
+                return bad("invalid_query", "invalid symbol page query")
+            }
+            return match symbols_page_json(path, info.len, view, cursor, limit, name) {
+                .Ok(json) => .JsonReady { json },
+                .Err(error) => .Failed { error },
+            }
+        },
+        .Browse(request) => browse_image(fd, h, info.len, request)?,
+        .Inspect => .Inspected(Header {
+            elf_type: if kind == 2 { "ET_EXEC" } else { "ET_DYN" },
+            entry_va: std.bytes.load_u64_le(h, 24),
+        }),
+        .Map(va) => read_load_table(fd, h, info.len, va)?,
+        .MapOffset(offset) => read_offset_table(fd, h, info.len, offset)?,
+        .Disassemble { va, count } => {
+            if count == 0 || count > DISASM_MAX {
+                return reject("invalid_count", "count must be between 1 and 128")
+            }
+            read_load_table(fd, h, info.len, va, count)?
+        },
+        .Xrefs { target, limit } => {
+            if limit == 0 || limit > XREF_MAX {
+                return reject("invalid_count", "xref limit must be between 1 and 256")
+            }
+            let table = match program_table(fd, h, info.len)? {
+                .Ok(t) => t,
+                .Err(error) => return .Failed(error),
+            }
+            match scan_xrefs(fd, table.data.view_of(), table.count, info.len, target, limit)? {
+                .Ok(value) => .Xrefs(value),
+                .Err(error) => .Failed(error),
+            }
+        },
+    }
+}
+
+priv fn read_load_table(fd: std.os.Fd, h: [u8], size: u64, va: u64, decode_count: u64 = 0) -> ElfAnswer
+    needs { std.sys.Fs, X86Decoder } fails { std.sys.IoError } {
+    let table = match program_table(fd, h, size)? {
+        .Ok(t) => t,
+        .Err(error) => return .Failed(error),
+    }
+    let resolved = resolve_loads(table.data.view_of(), table.count, size, va)
+    match resolved {
+        .Invalid => reject("invalid_load_segment", "PT_LOAD extent is outside the file or virtual address range"),
+        .Ambiguous => no_bytes(va, "ambiguous", decode_count),
+        .Unmapped => no_bytes(va, "unmapped", decode_count),
+        .Zero(span) => if decode_count == 0 {
+            .Mapped(Mapping { va, kind: "zero_fill", span_bytes: .Some(span) })
+        } else { no_bytes(va, "zero_fill", decode_count) },
+        .File { offset: off, span } => {
+            if decode_count == 0 {
+                return .Mapped(Mapping { va, kind: "file_backed", file_offset: .Some(off), span_bytes: .Some(span) })
+            }
+            let want = std.num.min(span, decode_count * X86_MAX_WIDTH)
+            let code = std.bytes.Bytes.with_capacity(want)
+            if std.sys.Fs.read_at(fd, off, want, mut code)? != want {
+                return reject("short_read", "mapped bytes are no longer present in the file")
+            }
+            match decode_span(code.view_of(), va, off, decode_count) {
+                .Ok(listing) => .Disassembled(move listing),
+                .Err(error) => .Failed(move error),
+            }
+        },
+    }
+}
+
+@derive(Copy)
+priv enum OffsetRange {
+    Invalid
+    Unmapped
+    Ambiguous
+    File { va: u64, span: u64 }
+}
+
+priv fn read_offset_table(fd: std.os.Fd, h: [u8], size: u64, offset: u64) -> ElfAnswer
+    needs { std.sys.Fs, X86Decoder } fails { std.sys.IoError } {
+    let table = match program_table(fd, h, size)? {
+        .Ok(t) => t,
+        .Err(error) => return .Failed(error),
+    }
+    match resolve_file_offset(table.data.view_of(), table.count, size, offset) {
+        .Invalid => reject("invalid_load_segment", "PT_LOAD extent is outside the file or virtual address range"),
+        .Ambiguous => .OffsetMapped(OffsetMapping { file_offset: offset, kind: "ambiguous" }),
+        .Unmapped => .OffsetMapped(OffsetMapping { file_offset: offset, kind: "unmapped" }),
+        .File { va: mapped, span } => .OffsetMapped(OffsetMapping {
+            file_offset: offset, kind: "file_backed", va: .Some(mapped), span_bytes: .Some(span),
+        }),
+    }
+}
+
+priv fn resolve_file_offset(table: [u8], count: u64, size: u64, offset: u64) -> OffsetRange {
+    let mapped: Option<u64> = .None
+    let conflict = false
+    let span = std.u64.MAX
+    for i in 0..count {
+        let at = i * PH_SIZE
+        if std.bytes.load_u32_le(table, at) != PT_LOAD { continue }
+        let off = std.bytes.load_u64_le(table, at + 8)
+        let start = std.bytes.load_u64_le(table, at + 16)
+        let filesz = std.bytes.load_u64_le(table, at + 32)
+        let memsz = std.bytes.load_u64_le(table, at + 40)
+        if filesz > memsz || memsz > std.u64.MAX - start || (filesz != 0 && (off > size || filesz > size - off)) {
+            return .Invalid
+        }
+        if filesz == 0 { continue }
+        if offset < off {
+            span = std.num.min(span, off - offset)
+            continue
+        }
+        let rel = offset - off
+        if rel >= filesz { continue }
+        let next = start + rel
+        span = std.num.min(span, filesz - rel)
+        if mapped is .Some(prev) {
+            if prev != next { conflict = true }
+        } else {
+            mapped = .Some(next)
+        }
+    }
+    if conflict { return .Ambiguous }
+    match mapped {
+        .Some(va) => .File { va, span },
+        .None => .Unmapped,
+    }
+}
+
+priv fn no_bytes(va: u64, kind: str, count: u64) -> ElfAnswer {
+    if count == 0 { return .Mapped(Mapping { va, kind: kind.clone() }) }
+    reject(kind, "disassembly requires an unambiguous, file-backed address")
+}
+
+@derive(Copy)
+priv enum LoadRange {
+    Invalid
+    Unmapped
+    Ambiguous
+    Zero { span: u64 }
+    File { offset: u64, span: u64 }
+}
+
+priv fn resolve_loads(table: [u8], count: u64, size: u64, va: u64) -> LoadRange {
+    let backing: Option<Backing> = .None
+    let conflict = false
+    let span = std.u64.MAX
+    for i in 0..count {
+        let at = i * PH_SIZE
+        if std.bytes.load_u32_le(table, at) != PT_LOAD { continue }
+        let off = std.bytes.load_u64_le(table, at + 8)
+        let start = std.bytes.load_u64_le(table, at + 16)
+        let filesz = std.bytes.load_u64_le(table, at + 32)
+        let memsz = std.bytes.load_u64_le(table, at + 40)
+        if filesz > memsz || memsz > std.u64.MAX - start || (filesz != 0 && (off > size || filesz > size - off)) {
+            return .Invalid
+        }
+        if memsz == 0 { continue }
+        // Segment ranges can overlap: identical file/zero backing is harmless,
+        // but conflicting backing is ambiguous. A span also stops at the next
+        // segment start (or this segment's end), whichever is nearer, so every
+        // byte in the returned span has the reported backing.
+        if va < start {
+            span = std.num.min(span, start - va)
+            continue
+        }
+        let rel = va - start
+        if rel >= memsz { continue }
+        let next: Backing = if rel < filesz { .File(off + rel) } else { .Zero }
+        span = std.num.min(span, if rel < filesz { filesz - rel } else { memsz - rel })
+        if backing is .Some(prev) {
+            if prev != next { conflict = true }
+        } else {
+            backing = .Some(next)
+        }
+    }
+    if conflict { return .Ambiguous }
+    match backing {
+        .Some(.File(off)) => .File { offset: off, span },
+        .Some(.Zero) => .Zero(span),
+        .None => .Unmapped,
+    }
+}

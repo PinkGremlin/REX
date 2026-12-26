@@ -1,0 +1,114 @@
+namespace rex
+
+pub const XREF_DEFAULT: u64 = 64
+pub const XREF_MAX: u64 = 256
+priv const XREF_ROW_BYTES: u64 = 200
+priv const XREF_CHUNK: u64 = 1048576
+
+@derive(std.Json)
+pub struct XrefRow {
+    pub va: u64
+    pub file_offset: u64
+    pub bytes: str
+    pub mnemonic: str
+    pub operands: str
+    pub reference_kind: str
+}
+
+@derive(std.Json)
+pub struct XrefResult {
+    pub schema_version: u64 = 1
+    pub target: u64
+    pub scanned_bytes: u64
+    pub stop_reason: str
+    pub references: Vec<XrefRow>
+}
+
+priv fn scan_error(code: str, message: str) -> Rejected {
+    Rejected { code: code.clone(), message: message.clone() }
+}
+
+// Finds operand references in executable PT_LOAD bytes. This is a linear
+// sweep: immediate constants that happen to equal the target are included,
+// and code without reliable boundaries can be misaligned after embedded data.
+pub fn scan_xrefs(fd: std.os.Fd, phdrs: [u8], count: u64, size: u64,
+                  target: u64, max: u64) -> Result<XrefResult, Rejected>
+    needs { std.sys.Fs, X86Decoder } fails { std.sys.IoError } {
+    let references = Vec.with_capacity<XrefRow>(max)
+    let rows = Vec.filled<u8>(XREF_ROW_BYTES * max, 0)
+    let stats = Vec.filled<u64>(3, 0)
+    let code = std.bytes.Bytes.with_capacity(XREF_CHUNK + X86_MAX_WIDTH)
+    let scanned: u64 = 0
+    let stop: str = "complete"
+    let stopped = false
+    for i in 0..count {
+        if stopped { break }
+        let at = i * PH_SIZE
+        if std.bytes.load_u32_le(phdrs, at) != PT_LOAD { continue }
+        if (std.bytes.load_u32_le(phdrs, at + 4) & PF_X) == 0 { continue }
+        let off = std.bytes.load_u64_le(phdrs, at + 8)
+        let fva = std.bytes.load_u64_le(phdrs, at + 16)
+        let filesz = std.bytes.load_u64_le(phdrs, at + 32)
+        let memsz = std.bytes.load_u64_le(phdrs, at + 40)
+        if filesz > memsz || memsz > std.u64.MAX - fva || (filesz != 0 && (off > size || filesz > size - off)) {
+            return .Err(Rejected { code: "invalid_load_segment", message: "PT_LOAD extent is outside the file or virtual address range" })
+        }
+        if filesz == 0 { continue }
+        let done: u64 = 0
+        while done < filesz {
+            let decode_limit = std.num.min(XREF_CHUNK, filesz - done)
+            // Extra bytes let Capstone finish an instruction that starts just
+            // before the chunk boundary; only bytes within decode_limit count.
+            let want = std.num.min(filesz - done, decode_limit + X86_MAX_WIDTH)
+            code.clear()
+            if std.sys.Fs.read_at(fd, off + done, want, mut code)? != want {
+                return .Err(Rejected { code: "short_read", message: "short read while scanning executable bytes" })
+            }
+            let remaining = max - references.len()
+            let written = X86Decoder.find_refs(code.view_of(), decode_limit, fva + done, target,
+                remaining, mut rows.items.slice_mut(0, XREF_ROW_BYTES * max), mut stats.items.slice_mut(0, 3))
+            if written < 0 {
+                return .Err(Rejected { code: "xref_scan_failed", message: "Capstone could not scan executable bytes" })
+            }
+            let consumed = stats.items[0]
+            let status = stats.items[1]
+            let used = stats.items[2]
+            let packed = rows.view_of()
+            let chunk_bytes = code.view_of()
+            for j in 0..used {
+                let row = packed[j * XREF_ROW_BYTES..(j + 1) * XREF_ROW_BYTES]
+                let rel = std.bytes.load_u32_le(row, 0).to_u64()
+                let width = row[4].to_u64()
+                let kind = row[5]
+                let mn = row[6].to_u64()
+                let op = row[7].to_u64()
+                if kind == 0 || kind > 3 || width == 0 || width > X86_MAX_WIDTH
+                    || rel + width > want || row.len() < 40 || mn > 32 || op > 160 {
+                    return .Err(scan_error("xref_scan_failed", "malformed xref row from decoder"))
+                }
+                let mnemonic = std.text.from_utf8_slice(row[8..8 + mn]) ?? ""
+                let operands = std.text.from_utf8_slice(row[40..40 + op]) ?? ""
+                let reference_kind = match kind {
+                    1 => "rip_relative",
+                    2 => "immediate",
+                    _ => "absolute_memory",
+                }
+                references.push(XrefRow {
+                    va: fva + done + rel,
+                    file_offset: off + done + rel,
+                    bytes: std.enc.hex_str(chunk_bytes[rel..rel + width]),
+                    mnemonic: move mnemonic,
+                    operands: move operands,
+                    reference_kind: reference_kind.clone(),
+                })
+            }
+            done += consumed
+            scanned += consumed
+            if status == 1 { stop = "count_limit"; stopped = true; break }
+            if status == 2 { stop = "undecodable"; stopped = true; break }
+            if consumed == 0 { stop = "undecodable"; stopped = true; break }
+        }
+    }
+    .Ok(XrefResult { target, scanned_bytes: scanned,
+        stop_reason: stop.clone(), references: move references })
+}

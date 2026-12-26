@@ -1,12 +1,17 @@
 Package {
     name: "rex"
+    src: "src"
     version: "0.1.0"
     toolchain: "0.0.23"
     entry: "rex.main"
     caps: [.Env, .Stdio, .Fs]
     test_caps: [.Env, .Fs, .Process]
-    deps: [
-        Dep { name: "mcp", source: .Blood }
-        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ffi: Ffi {
+        symbols: ["rex_decode_x86_64", "rex_find_xrefs", "rex_scan_strings_json", "rex_scan_symbols_json"]
+        linux: Link { c_sources: ["src/native/x86.c", "src/native/strings.c", "src/native/symbols.c"], include_dirs: ["vendor/capstone/include"], c_flags: ["-O3"], libs: ["capstone"], lib_dirs: ["vendor/capstone"] }
+    }
+    batches: [
+        Batch { name: "rex", include: ["src/*.blood", "src/**/*.blood"], exclude: ["src/tests/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/tests/*.blood"] }
     ]
 }

@@ -1,0 +1,378 @@
+namespace rex
+
+priv const SERVER_VERSION: str = "0.1.0"
+priv const PROTOCOL_VERSION: str = "2026-07-28"
+
+const TOOLS_JSON: str = r#"[{"name":"inspect","description":"Read the header of a local x86-64 ELF file without executing it.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a local ELF file"}},"required":["path"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"map_address","description":"Map an ELF virtual address using its PT_LOAD segments. Returns file-backed, zero-fill, unmapped, or ambiguous.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a local ELF file"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$","description":"ELF virtual address in hexadecimal, not a runtime address"}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"map_file_offset","description":"Map a file offset to its ELF virtual address using file-backed PT_LOAD segments.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"}},"required":["path","offset"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"disassemble","description":"Decode bounded x86-64 instructions at a file-backed ELF virtual address (Intel syntax).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute ELF file path"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"count":{"type":"integer","minimum":1,"maximum":128,"default":32}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"browse_elf","description":"Page through ELF sections, named symbols, defined functions, dynamic imports or printable ASCII. Pass next_cursor back with the same view and filter.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"view":{"enum":["sections","symbols","functions","imports","strings"],"type":"string"},"name":{"type":"string","description":"Exact symbol name (up to 256 bytes)"},"limit":{"type":"integer","minimum":1,"maximum":4096},"cursor":{"type":"string","description":"Continuation returned by the preceding page"}},"required":["path","view"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"find_xrefs","description":"Linear-sweep executable PT_LOAD bytes for direct operand references to a virtual address (RIP-relative, immediate/branch, absolute memory). May include constants equal to the target and is incomplete after an undecodable instruction.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"va":{"type":"string","pattern":"^0[xX][0-9a-fA-F]{1,16}$"},"limit":{"type":"integer","minimum":1,"maximum":256,"default":64}},"required":["path","va"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}]"#
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InspectArgs {
+    path: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MapAddressArgs {
+    path: str
+    va: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MapOffsetArgs {
+    path: str
+    offset: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DisasmArgs {
+    path: str
+    va: str
+    count: u64 = DISASM_DEFAULT
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BrowseArgs {
+    path: str
+    view: str
+    name: str = ""
+    cursor: str = "0x0"
+    limit: u64 = PAGE_DEFAULT
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct XrefArgs {
+    path: str
+    va: str
+    limit: u64 = XREF_DEFAULT
+}
+
+@derive(Copy)
+priv struct ServerState {
+    modern: bool
+}
+
+priv struct ToolOutcome {
+    is_error: bool
+    json: str
+}
+
+priv enum WireResponse {
+    One { text: str }
+    Split { head: str, body: str, tail: str }
+}
+
+priv fn one(move text: str) -> WireResponse {
+    WireResponse.One { text }
+}
+
+priv fn mcp_finish(move out: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 || b < 32 {
+            if i > start { out.push_str(s[start..i]) }
+            match b {
+                34 => out.push_str("\\\""),
+                92 => out.push_str("\\\\"),
+                8 => out.push_str("\\b"),
+                12 => out.push_str("\\f"),
+                10 => out.push_str("\\n"),
+                13 => out.push_str("\\r"),
+                9 => out.push_str("\\t"),
+                _ => {
+                    out.push_str("\\u00")
+                    out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+                },
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push_str(s[start..s.len()]) }
+    out.push_byte('"')
+}
+
+priv fn wrap_result(id: str, body: str, modern: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"result\":{")
+    if modern {
+        out.push_str("\"resultType\":\"complete\",\"ttlMs\":0,\"cacheScope\":\"private\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"rex\",\"version\":\"")
+        out.push_str(SERVER_VERSION)
+        out.push_str("\"}},")
+    }
+    out.push_str(body)
+    out.push_str("},\"id\":")
+    out.push_str(id)
+    out.push_byte('}')
+    mcp_finish(move out)
+}
+
+priv fn wrap_tool(id: str, move outcome: ToolOutcome, modern: bool) -> WireResponse {
+    // Small results keep the text fallback so text-only MCP clients can read
+    // them. Large pages travel once as structuredContent and are written in
+    // pieces so the serialized body is never copied into another response.
+    let keep_text = outcome.json.len() <= 4096
+    if !keep_text {
+        let head = std.bytes.Bytes.with_capacity(256)
+        head.push_str("{\"jsonrpc\":\"2.0\",\"result\":{")
+        if modern {
+            head.push_str("\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"rex\",\"version\":\"")
+            head.push_str(SERVER_VERSION)
+            head.push_str("\"}},")
+        }
+        head.push_str("\"content\":[]")
+        if outcome.is_error {
+            head.push_str(",\"isError\":true}")
+        } else {
+            head.push_str(",\"structuredContent\":")
+        }
+        let tail = std.bytes.Bytes.with_capacity(64)
+        tail.push_str("},\"id\":")
+        tail.push_str(id)
+        tail.push_byte('}')
+        return WireResponse.Split { head: mcp_finish(move head), body: outcome.json, tail: mcp_finish(move tail) }
+    }
+    let out = std.bytes.Bytes.with_capacity(outcome.json.len() * 2 + 320)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"result\":{")
+    if modern {
+        out.push_str("\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"rex\",\"version\":\"")
+        out.push_str(SERVER_VERSION)
+        out.push_str("\"}},")
+    }
+    out.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+    push_json_string(mut out, outcome.json)
+    out.push_byte('}')
+    out.push_byte(']')
+    if outcome.is_error {
+        out.push_str(",\"isError\":true")
+    } else {
+        out.push_str(",\"structuredContent\":")
+        out.push_str(outcome.json)
+    }
+    out.push_str("},\"id\":")
+    out.push_str(id)
+    out.push_byte('}')
+    WireResponse.One { text: mcp_finish(move out) }
+}
+
+priv fn send(move resp: WireResponse) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match resp {
+        .One { text } => {
+            std.sys.Stdio.write_out(text)?
+            std.sys.Stdio.write_out("\n")?
+        },
+        .Split { head, body, tail } => {
+            std.sys.Stdio.write_out(head)?
+            std.sys.Stdio.write_out(body)?
+            std.sys.Stdio.write_out(tail)?
+            std.sys.Stdio.write_out("\n")?
+        },
+    }
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":")
+    if code < 0 {
+        out.push_byte('-')
+        out.push_u64((0i64 - code).to_u64())
+    } else {
+        out.push_u64(code.to_u64())
+    }
+    out.push_str(",\"message\":")
+    push_json_string(mut out, message)
+    out.push_str("},\"id\":")
+    out.push_str(id)
+    out.push_byte('}')
+    mcp_finish(move out)
+}
+
+priv fn decode_failed() -> ToolOutcome {
+    .{ is_error: true, json: "{\"code\":\"invalid_arguments\",\"message\":\"invalid tool arguments\"}" }
+}
+
+priv fn invalid(code: str, message: str) -> ToolOutcome {
+    .{ is_error: true, json: encode_rejected(Rejected { code: code.clone(), message: message.clone() }) }
+}
+
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder } {
+    try {
+        let state = ServerState { modern: false }
+        let buf = std.bytes.Bytes.with_capacity(65536)
+        let running = true
+        while running {
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if n == 0 {
+                if buf.len() > 0 {
+                    let bytes = buf.view_of()
+                    let end = if bytes[bytes.len() - 1] == 13 { bytes.len() - 1 } else { bytes.len() }
+                    if end > 0 {
+                        let reply: Option<WireResponse> = handle_line(bytes[0..end], mut state) catch { std.json.Bad { .. } => .None }
+                        match reply {
+                            .Some(resp) => send(resp)?,
+                            .None => (),
+                        }
+                    }
+                }
+                break
+            }
+            let bytes = buf.view_of()
+            let start: u64 = 0
+            loop {
+                let nl = std.bytes.find_byte(bytes, start, bytes.len(), 10)
+                if nl == bytes.len() { break }
+                if nl > start {
+                    let end = if bytes[nl - 1] == 13 { nl - 1 } else { nl }
+                    if end > start {
+                        let reply: Option<WireResponse> = handle_line(bytes[start..end], mut state) catch { std.json.Bad { .. } => .None }
+                        match reply {
+                            .Some(resp) => send(resp)?,
+                            .None => (),
+                        }
+                    }
+                }
+                start = nl + 1
+            }
+            if start > 0 {
+                let rest = std.bytes.Bytes.with_capacity(4096)
+                if start < bytes.len() { rest.push_bytes(bytes[start..bytes.len()]) }
+                buf.clear()
+                buf.push_bytes(rest.view_of())
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+priv fn handle_line(line: [u8], mut state: ServerState) -> Option<WireResponse> needs { std.sys.Fs, X86Decoder } fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let method = match root.opt_field("method")? {
+        .Some(cur) => cur.as_str()?,
+        .None => return .Some(one(rpc_error("null", -32600, "missing method"))),
+    }
+    let id_cur = root.opt_field("id")?
+    let id_opt: Option<str> = match id_cur {
+        .Some(cur) => .Some(std.text.from_utf8_slice(cur.raw()?) ?? "null"),
+        .None => .None,
+    }
+    if method.starts_with("notifications/") { return .None }
+    let .Some(id) = id_opt else { return .None }
+    let params = root.opt_field("params")?
+    match method {
+        "server/discover" => {
+            state.modern = true
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("{\"jsonrpc\":\"2.0\",\"result\":{\"resultType\":\"complete\",\"ttlMs\":0,\"cacheScope\":\"private\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"rex\",\"version\":\"")
+            out.push_str(SERVER_VERSION)
+            out.push_str("\"}},\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\"],\"capabilities\":{\"tools\":{}}},\"id\":")
+            out.push_str(id)
+            out.push_byte('}')
+            .Some(one(mcp_finish(move out)))
+        },
+        "initialize" => {
+            state.modern = false
+            let body = "\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rex\",\"version\":\"0.1.0\"}"
+            .Some(one(wrap_result(id, body, false)))
+        },
+        "ping" => .Some(one(wrap_result(id, "", state.modern))),
+        "tools/list" => {
+            let out = std.bytes.Bytes.with_capacity(TOOLS_JSON.len() + 16)
+            out.push_str("\"tools\":")
+            out.push_str(TOOLS_JSON)
+            .Some(one(wrap_result(id, mcp_finish(move out), state.modern)))
+        },
+        "tools/call" => {
+            let .Some(p) = params else { return .Some(wrap_tool(id, invalid("invalid_arguments", "missing params"), state.modern)) }
+            let name = match p.opt_field("name")? {
+                .Some(cur) => cur.as_str()?,
+                .None => return .Some(wrap_tool(id, invalid("invalid_arguments", "missing tool name"), state.modern)),
+            }
+            let known = name == "inspect" || name == "map_address" || name == "map_file_offset"
+                || name == "disassemble" || name == "browse_elf" || name == "find_xrefs"
+            if !known { return .Some(one(rpc_error(id, -32602, "unknown tool: $name"))) }
+            let outcome = call_tool(name, p)?
+            .Some(wrap_tool(id, outcome, state.modern))
+        },
+        _ => .Some(one(rpc_error(id, -32601, "Method not found: $method"))),
+    }
+}
+
+priv fn call_tool(name: str, params: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs, X86Decoder } fails { std.json.Bad } {
+    let args_cur = match params.opt_field("arguments")? {
+        .Some(c) => c,
+        .None => std.json.Cursor.new("{}"),
+    }
+    match name {
+        "inspect" => {
+            let args = try { args_cur.decode<InspectArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            answer(read_elf(args.path, .Inspect))
+        },
+        "map_address" => {
+            let args = try { args_cur.decode<MapAddressArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(va) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
+            answer(read_elf(args.path, .Map(va)))
+        },
+        "map_file_offset" => {
+            let args = try { args_cur.decode<MapOffsetArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(offset) = parse_va(args.offset) else { return invalid("invalid_offset", BAD_ADDRESS) }
+            answer(read_elf(args.path, .MapOffset { offset }))
+        },
+        "disassemble" => {
+            let args = try { args_cur.decode<DisasmArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(va) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
+            answer(read_elf(args.path, .Disassemble { va, count: args.count }))
+        },
+        "browse_elf" => {
+            let args = try { args_cur.decode<BrowseArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(view) = parse_view(args.view) else { return invalid("invalid_query", "unknown ELF view") }
+            let .Some(cursor) = parse_va(args.cursor) else { return invalid("invalid_cursor", "expected hexadecimal cursor") }
+            if view == .Strings && args.name.is_empty() {
+                answer(read_elf(args.path, .StringsJson { cursor, limit: args.limit }))
+            } else if view != .Sections && view != .Strings {
+                answer(read_elf(args.path, .SymbolsJson { view, cursor, limit: args.limit, name: args.name.clone() }))
+            } else {
+                answer(read_elf(args.path, .Browse(Browse { view, cursor, limit: args.limit, name: args.name.clone() })))
+            }
+        },
+        "find_xrefs" => {
+            let args = try { args_cur.decode<XrefArgs>()? } catch {
+                std.json.Bad { .. } => return decode_failed(),
+            }
+            if !args.path.starts_with("/") { return invalid("invalid_path", "expected an absolute file path") }
+            let .Some(target) = parse_va(args.va) else { return invalid("invalid_address", BAD_ADDRESS) }
+            answer(read_elf(args.path, .Xrefs { target, limit: args.limit }))
+        },
+        _ => decode_failed(),
+    }
+}
+
+priv fn answer(move result: ElfAnswer) -> ToolOutcome {
+    let encoded = encode_answer(move result)
+    ToolOutcome { is_error: !encoded.ok, json: encoded.json }
+}
