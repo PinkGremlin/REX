@@ -4140,8 +4140,14 @@ eocd=struct.pack('<IHHHHIIH',0x06054b50,0,0,65535,65535,len(central),0,0)
         assert pem.status == .Code(0) && pem.stdout.contains("\"kind\":\"zero_fill\"")
         let ped = run_rex(["disasm", dir.join("minpe.exe")?, "--va", "0x140001000", "--count", "2"])?
         assert ped.status == .Code(0) && ped.stdout.contains("\"bytes\":\"b807000000\"")
-        let nope = run_rex(["summary", dir.join("minpe.exe")?])?
-        assert nope.status == .Code(1) && nope.stderr.contains("\"code\":\"unsupported_format\"")
+        let psum = run_rex(["summary", dir.join("minpe.exe")?])?
+        assert psum.status == .Code(0) && psum.stderr.is_empty()
+        assert psum.stdout.contains("\"format\":\"PE32+\"")
+        assert psum.stdout.contains("\"arch\":\"x86-64\"")
+        assert psum.stdout.contains("\"image_base\":\"0x140000000\"")
+        assert psum.stdout.contains("\"subsystem\":\"windows_cui\"")
+        assert psum.stdout.contains("\"aslr\":true") && psum.stdout.contains("\"dep\":true")
+        assert psum.stdout.contains("\"section_count\":1")
         let pe32 = run_rex(["detect", dir.join("minpe32.exe")?])?
         assert pe32.status == .Code(0) && pe32.stdout.contains("\"format\":\"PE32\"")
         assert pe32.stdout.contains("\"engine_supported\":true")
@@ -4986,6 +4992,42 @@ print('generated in', out)
         assert pfun.status == .Code(0) && pfun.stdout.contains("\"value\":\"0x140001000\"")
         let pdec = run_rex(["decompile", wr.clone(), "--va", "0x140001000"])?
         assert pdec.status == .Code(0) && pdec.stdout.contains("VirtualAlloc(")
+        let wsum = run_rex(["summary", wr.clone()])?
+        assert wsum.status == .Code(0) && wsum.stderr.is_empty()
+        assert wsum.stdout.contains("\"resources_present\":true") && wsum.stdout.contains("\"tls_present\":true")
+        assert wsum.stdout.contains("\"unwind_present\":true") && wsum.stdout.contains("\"load_config_present\":true")
+        assert wsum.stdout.contains("\"security_present\":true") && wsum.stdout.contains("\"pdb\":\"test.pdb\"")
+        let wseg = run_rex(["segments", wr.clone()])?
+        assert wseg.status == .Code(0) && wseg.stdout.contains("\"name\":\".rsrc\"")
+        let wdyn = run_rex(["dynamic", wr.clone()])?
+        assert wdyn.status == .Code(0) && wdyn.stdout.contains("VirtualAlloc") && wdyn.stdout.contains("DelayTestFn")
+        assert wdyn.stdout.contains("\"ForwardedFn\"") && wdyn.stdout.contains("\"tls_callbacks\":[\"0x140001000\"]")
+        let wnotes = run_rex(["notes", wr.clone()])?
+        assert wnotes.status == .Code(0) && wnotes.stdout.contains("\"rich_header\":{\"present\":true")
+        assert wnotes.stdout.contains("\"requested_execution_level\":\"asInvoker\"") && wnotes.stdout.contains("\"Test Signer\"")
+        let wres = run_rex(["resolve", wr.clone(), "--limit", "1"])?
+        assert wres.status == .Code(0) && wres.stdout.contains("\"name\":\"VirtualAlloc\"")
+        assert wres.stdout.contains("\"slot\":\"0x140003000\"") && wres.stdout.contains("\"next_cursor\":\"0x1\"")
+        let wres2 = run_rex(["resolve", wr.clone(), "--limit", "1", "--cursor", "0x1"])?
+        assert wres2.status == .Code(0) && wres2.stdout.contains("\"name\":\"DelayTestFn\"") && wres2.stdout.contains("\"delay\":true")
+        let wdeps = run_rex(["deps", wr.clone()])?
+        assert wdeps.status == .Code(0) && wdeps.stdout.contains("\"name\":\"KERNEL32.dll\"") && wdeps.stdout.contains("\"delay_imports\":1")
+        let wline = run_rex(["line", wr.clone(), "--va", "0x140001020"])?
+        assert wline.status == .Code(0) && wline.stdout.contains("\"found\":true")
+        assert wline.stdout.contains("\"file\":\"main.c\"") && wline.stdout.contains("\"line\":10")
+        let wdbg = run_rex(["debuginfo", wr.clone()])?
+        assert wdbg.status == .Code(0) && wdbg.stdout.contains("\"pdb_path\":\"test.pdb\"")
+        assert wdbg.stdout.contains("\"adjacent_pdb\":{\"found\":true") && wdbg.stdout.contains("test.pdb")
+        let wgo = run_rex(["go", wr.clone()])?
+        assert wgo.status == .Code(0) && wgo.stdout.contains("\"present\":false")
+        let wbtf = run_rex(["btf", wr.clone()])?
+        assert wbtf.status == .Code(0) && wbtf.stdout.contains("\"present\":false")
+        let wctf = run_rex(["ctf", wr.clone()])?
+        assert wctf.status == .Code(0) && wctf.stdout.contains("\"present\":false")
+        let wdwarf = run_rex(["dwarf", wr.clone()])?
+        assert wdwarf.status == .Code(0) && wdwarf.stdout.contains("\"available\":false")
+        let wcore = run_rex(["core", wr.clone()])?
+        assert wcore.status == .Code(0) && wcore.stdout.contains("\"reason\":\"not_core_image\"")
 
         let co = dir.join("coff.obj")?
         let cod = run_rex(["detect", co.clone()])?
@@ -5173,6 +5215,268 @@ print('generated in', out)
             }
         }
         assert got_list && replies == 6
+    }
+}
+
+@tag("integration")
+test "PE and Mach-O format-uniform queries and pagination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-uniform")?
+        defer dir.close_quiet()
+        let script = r#"import sys, struct, pathlib
+d = pathlib.Path(sys.argv[1])
+# ---------------- PE32+ with imports, exports, relocs, debug, Go/BTF/CTF ----------------
+buf = bytearray(0x1300)
+def put(off, data): buf[off:off+len(data)] = data
+put(0, b'MZ'); struct.pack_into('<I', buf, 0x3c, 0x80)
+put(0x80, b'PE\0\0')
+nsec = 6
+struct.pack_into('<HHIIIHH', buf, 0x84, 0x8664, nsec, 0, 0, 0, 0xF0, 0x22)
+opt = 0x98
+struct.pack_into('<H', buf, opt, 0x20b)
+struct.pack_into('<I', buf, opt+16, 0x1000)
+struct.pack_into('<Q', buf, opt+24, 0x140000000)
+struct.pack_into('<I', buf, opt+32, 0x1000)
+struct.pack_into('<I', buf, opt+36, 0x400)
+struct.pack_into('<I', buf, opt+56, 0x4000)
+struct.pack_into('<I', buf, opt+60, 0x400)
+struct.pack_into('<H', buf, opt+68, 3)
+struct.pack_into('<H', buf, opt+70, 0x140)
+struct.pack_into('<Q', buf, opt+72, 0x100000)
+struct.pack_into('<Q', buf, opt+80, 0x1000)
+struct.pack_into('<Q', buf, opt+88, 0x100000)
+struct.pack_into('<Q', buf, opt+96, 0x1000)
+struct.pack_into('<I', buf, opt+108, 16)
+def setdir(i, rva, size): struct.pack_into('<II', buf, opt+112+i*8, rva, size)
+setdir(0, 0x2000, 0x100)
+setdir(1, 0x2100, 0x28)
+setdir(5, 0x3000, 24)
+setdir(6, 0x2200, 28)
+sec = opt + 0xF0
+def section(idx, name, vsize, rva, rawsz, rawoff, chars):
+    o = sec + idx*40
+    put(o, name.ljust(8, b'\0')[:8])
+    struct.pack_into('<IIIIIIHHI', buf, o+8, vsize, rva, rawsz, rawoff, 0, 0, 0, 0, chars)
+section(0, b'.text', 0x200, 0x1000, 0x200, 0x400, 0x60000020)
+section(1, b'.rdata', 0x800, 0x2000, 0x800, 0x600, 0x40000040)
+section(2, b'.reloc', 0x200, 0x3000, 0x200, 0xe00, 0x40000040)
+section(3, b'.gopclntab', 0x100, 0x3400, 0x100, 0x1000, 0x40000040)
+section(4, b'.BTF', 0x100, 0x3500, 0x100, 0x1100, 0x40000040)
+section(5, b'.ctf', 0x100, 0x3600, 0x100, 0x1200, 0x40000040)
+put(0x400, bytes([0xb8,7,0,0,0,0xc3]))
+# export directory
+struct.pack_into('<IIHHIIIIIII', buf, 0x600, 0,0,0,0,0x2080,1,1,1,0x2040,0x2044,0x2048)
+struct.pack_into('<I', buf, 0x640, 0x1000)
+struct.pack_into('<I', buf, 0x644, 0x2050)
+struct.pack_into('<H', buf, 0x648, 0)
+put(0x650, b'ExportedFn\0')
+put(0x680, b'uniform.dll\0')
+# import directory
+struct.pack_into('<IIIII', buf, 0x700, 0x2160, 0, 0, 0x2140, 0x2180)
+put(0x740, b'KERNEL32.dll\0')
+put(0x760, struct.pack('<QQQ', 0x21a0, 0x21c0, 0))
+put(0x780, struct.pack('<QQQ', 0x21a0, 0x21c0, 0))
+put(0x7a0, struct.pack('<H', 1) + b'AlphaFn\0')
+put(0x7c0, struct.pack('<H', 2) + b'BetaFn\0')
+# debug directory + RSDS
+struct.pack_into('<IIHHIIII', buf, 0x800, 0,0,0,0,2,40,0x2240,0x840)
+put(0x840, b'RSDS' + bytes(range(16)) + struct.pack('<I', 9) + b'uniform.pdb\0')
+# base relocations: two blocks, four entries
+put(0xe00, struct.pack('<IIHH', 0x1000, 12, 0xA010, 0x3020))
+put(0xe0c, struct.pack('<IIHH', 0x2000, 12, 0x1030, 0x0000))
+# Go pclntab
+gp = bytearray(0x100)
+struct.pack_into('<I', gp, 0, 0xfffffff1)
+struct.pack_into('<Q', gp, 8, 1)
+struct.pack_into('<Q', gp, 24, 0x140001000)
+struct.pack_into('<Q', gp, 32, 0x48)
+struct.pack_into('<Q', gp, 64, 0x60)
+gp[0x48:0x52] = b'main.main\0'
+struct.pack_into('<II', gp, 0x60, 0, 8)
+put(0x1000, bytes(gp))
+# BTF
+strs = b'\0P\0'
+t = struct.pack('<III', 1, (4 << 24), 4)
+btf = struct.pack('<HBBIIIII', 0xeb9f, 1, 0, 24, 0, len(t), len(t), len(strs)) + t + strs
+put(0x1100, btf)
+# CTF v4
+cs = b'\0foo\0bar\0'
+ctf = struct.pack('<HBB12I', 0xdff2, 4, 0, 0,0,0, 52,52,52,52,52,52,52,52, len(cs)) + cs
+put(0x1200, ctf)
+(d/'uniform.exe').write_bytes(bytes(buf))
+
+# ---------------- Mach-O dylib with dylibs, UUID, code signature, relocs ----------------
+def dylib_cmd(cmd, name):
+    nb = name.encode() + b'\0'
+    while (24 + len(nb)) % 8: nb += b'\0'
+    return struct.pack('<IIIIII', cmd, 24 + len(nb), 24, 0x11111111, 0x00010203, 0x00010000) + nb
+seg = struct.pack('<II16sQQQQIIII', 0x19, 72, b'__TEXT', 0x100000000, 0x1000, 0, 0x1000, 7, 5, 0, 0)
+idc = dylib_cmd(0x0d, '/usr/lib/libuniform.dylib')
+loadc = dylib_cmd(0x0c, '/usr/lib/libSystem.B.dylib')
+uuid = struct.pack('<II16s', 0x1b, 24, bytes(range(16)))
+build = struct.pack('<IIIIII', 0x32, 24, 1, 0x000d0100, 0x000e0000, 0)
+srcv = struct.pack('<IIQ', 0x2a, 16, 0x0001020304050607)
+enc = struct.pack('<IIIIII', 0x2c, 24, 0, 0, 1, 0)
+def mach_reloc(w0, w1): return struct.pack('<II', w0, w1)
+relbytes = mach_reloc(0x100, 0x1C000000) + mach_reloc(0x200, 0x2D000001) + mach_reloc(0x300, 0x06000000)
+dysym_size = 80
+codesig_size = 16
+cmds_pre = seg + idc + loadc + uuid + build + srcv + enc
+rel_off = 32 + len(cmds_pre) + dysym_size + codesig_size
+codesig_off = rel_off + len(relbytes)
+dysym = bytearray(80)
+struct.pack_into('<I', dysym, 0, 0x0b); struct.pack_into('<I', dysym, 4, 80)
+struct.pack_into('<I', dysym, 64, rel_off); struct.pack_into('<I', dysym, 68, 2)
+struct.pack_into('<I', dysym, 72, rel_off + 16); struct.pack_into('<I', dysym, 76, 1)
+codesig = struct.pack('<IIII', 0x1d, 16, codesig_off, 16)
+cmds = cmds_pre + bytes(dysym) + codesig
+mhdr = struct.pack('<IIIIIIII', 0xfeedfacf, 0x01000007, 3, 6, 9, len(cmds), 0, 0)
+dylib = mhdr + cmds + relbytes + b'\0'*16
+(d/'dylib.macho').write_bytes(dylib)
+# fat wrapper
+fat_hdr = struct.pack('>II', 0xcafebabe, 1) + struct.pack('>IIIII', 0x01000007, 3, 0x1000, len(dylib), 0)
+(d/'fat.macho').write_bytes(fat_hdr + b'\0'*(0x1000-len(fat_hdr)) + dylib)
+print('ok')
+"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+
+        let pe = dir.join("uniform.exe")?
+        let sum = run_rex(["summary", pe.clone()])?
+        assert sum.status == .Code(0) && sum.stderr.is_empty()
+        assert sum.stdout.contains("\"format\":\"PE32+\"") && sum.stdout.contains("\"arch\":\"x86-64\"")
+        assert sum.stdout.contains("\"import_count\":2") && sum.stdout.contains("\"export_count\":1")
+        assert sum.stdout.contains("\"relocation_count\":4") && sum.stdout.contains("\"has_pdb\":true")
+        assert sum.stdout.contains("\"provenance\":\"pe_headers_and_directories\"")
+        let segs = run_rex(["segments", pe.clone()])?
+        assert segs.status == .Code(0) && segs.stdout.contains("\"name\":\".reloc\"")
+        assert segs.stdout.contains("\"perms\":\"r--\"") && segs.stdout.contains("\"alignment\":\"0x1000\"")
+        let rel1 = run_rex(["relocs", pe.clone(), "--limit", "2"])?
+        assert rel1.status == .Code(0) && rel1.stdout.contains("\"type_name\":\"DIR64\"")
+        assert rel1.stdout.contains("\"va\":\"0x140001010\"")
+        assert rel1.stdout.contains("\"stop_reason\":\"page_limit\"") && rel1.stdout.contains("\"next_cursor\":\"0x2\"")
+        let rel2 = run_rex(["relocs", pe.clone(), "--limit", "2", "--cursor", "0x2"])?
+        assert rel2.status == .Code(0) && rel2.stdout.contains("\"type_name\":\"HIGH\"")
+        assert rel2.stdout.contains("\"stop_reason\":\"end\"")
+        let relbad = run_rex(["relocs", pe.clone(), "--cursor", "0x99"])?
+        assert relbad.status == .Code(1) && relbad.stderr.contains("\"code\":\"invalid_cursor\"")
+        let dyn = run_rex(["dynamic", pe.clone()])?
+        assert dyn.status == .Code(0) && dyn.stdout.contains("\"name\":\"AlphaFn\"")
+        assert dyn.stdout.contains("\"name\":\"ExportedFn\"") && dyn.stdout.contains("\"dll\":\"KERNEL32.dll\"")
+        assert dyn.stdout.contains("\"slot\":\"0x140002180\"")
+        let res = run_rex(["resolve", pe.clone(), "--name", "Beta", "--limit", "1"])?
+        assert res.status == .Code(0) && res.stdout.contains("\"name\":\"BetaFn\"")
+        assert res.stdout.contains("\"library\":\"KERNEL32.dll\"")
+        assert res.stdout.contains("\"iat_rva\":\"0x2188\"") && res.stdout.contains("\"iat_va\":\"0x140002188\"")
+        assert res.stdout.contains("\"slot_address\":\"0x140002188\"")
+        let res1 = run_rex(["resolve", pe.clone(), "--limit", "1"])?
+        assert res1.status == .Code(0) && res1.stdout.contains("\"next_cursor\":\"0x1\"")
+        let res2 = run_rex(["resolve", pe.clone(), "--limit", "1", "--cursor", "0x1"])?
+        assert res2.status == .Code(0) && res2.stdout.contains("\"name\":\"BetaFn\"") && res2.stdout.contains("\"stop_reason\":\"end\"")
+        let deps = run_rex(["deps", pe.clone()])?
+        assert deps.status == .Code(0) && deps.stdout.contains("\"name\":\"KERNEL32.dll\"") && deps.stdout.contains("\"imports\":2")
+        let notes = run_rex(["notes", pe.clone()])?
+        assert notes.status == .Code(0) && notes.stdout.contains("\"kind\":\"pdb\"") && notes.stdout.contains("\"path\":\"uniform.pdb\"")
+        assert notes.stdout.contains("\"guid\":\"000102030405060708090a0b0c0d0e0f\"")
+        let lin = run_rex(["line", pe.clone(), "--va", "0x140001020"])?
+        assert lin.status == .Code(0) && lin.stdout.contains("\"available\":false") && lin.stdout.contains("\"reason\":\"adjacent_pdb_not_found\"")
+        let inl = run_rex(["inline", pe.clone(), "--va", "0x140001000"])?
+        assert inl.status == .Code(0) && inl.stdout.contains("\"available\":false") && inl.stdout.contains("\"items\":[]")
+        let dinfo = run_rex(["debuginfo", pe.clone()])?
+        assert dinfo.status == .Code(0) && dinfo.stdout.contains("\"pdb_path\":\"uniform.pdb\"") && dinfo.stdout.contains("\"pdb_age\":9")
+        let goq = run_rex(["go", pe.clone()])?
+        assert goq.status == .Code(0) && goq.stdout.contains("\"present\":true") && goq.stdout.contains("\"name\":\"main.main\"")
+        let btfq = run_rex(["btf", pe.clone()])?
+        assert btfq.status == .Code(0) && btfq.stdout.contains("\"present\":true") && btfq.stdout.contains("\"name\":\"P\"")
+        let ctfq = run_rex(["ctf", pe.clone()])?
+        assert ctfq.status == .Code(0) && ctfq.stdout.contains("\"present\":true") && ctfq.stdout.contains("\"string\":\"foo\"")
+        let dw = run_rex(["dwarf", pe.clone()])?
+        assert dw.status == .Code(0) && dw.stdout.contains("\"available\":false") && dw.stdout.contains("\"items\":[]")
+        let core = run_rex(["core", pe.clone()])?
+        assert core.status == .Code(0) && core.stdout.contains("\"present\":false") && core.stdout.contains("\"reason\":\"not_core_image\"")
+        let psec = run_rex(["sections", pe.clone(), "--name", ".rdata"])?
+        assert psec.status == .Code(0) && psec.stdout.contains("\"name\":\".rdata\"")
+        let psym = run_rex(["symbols", pe.clone(), "--limit", "4"])?
+        assert psym.status == .Code(0) && psym.stdout.contains("\"name\":\"ExportedFn\"")
+        let pimp = run_rex(["imports", pe.clone(), "--limit", "1"])?
+        assert pimp.status == .Code(0) && pimp.stdout.contains("\"name\":\"AlphaFn\"") && pimp.stdout.contains("\"next_cursor\":\"0x1\"")
+
+        let mo = dir.join("dylib.macho")?
+        let msum = run_rex(["summary", mo.clone()])?
+        assert msum.status == .Code(0) && msum.stderr.is_empty()
+        assert msum.stdout.contains("\"format\":\"Mach-O\"") && msum.stdout.contains("\"arch\":\"x86-64\"")
+        assert msum.stdout.contains("\"dylib_count\":2") && msum.stdout.contains("\"uuid\":\"000102030405060708090a0b0c0d0e0f\"")
+        assert msum.stdout.contains("\"has_code_signature\":true") && msum.stdout.contains("\"crypt_id\":1")
+        let msegs = run_rex(["segments", mo.clone()])?
+        assert msegs.status == .Code(0) && msegs.stdout.contains("\"name\":\"__TEXT\"") && msegs.stdout.contains("\"initprot\":5") && msegs.stdout.contains("\"maxprot\":7")
+        let mrel1 = run_rex(["relocs", mo.clone(), "--limit", "2"])?
+        assert mrel1.status == .Code(0) && mrel1.stdout.contains("\"stop_reason\":\"page_limit\"") && mrel1.stdout.contains("\"next_cursor\":\"0x2\"")
+        let mrel2 = run_rex(["relocs", mo.clone(), "--limit", "2", "--cursor", "0x2"])?
+        assert mrel2.status == .Code(0) && mrel2.stdout.contains("\"table\":\"local\"") && mrel2.stdout.contains("\"stop_reason\":\"end\"")
+        let mdyn = run_rex(["dynamic", mo.clone()])?
+        assert mdyn.status == .Code(0) && mdyn.stdout.contains("\"name\":\"LC_LOAD_DYLIB\"")
+        assert mdyn.stdout.contains("/usr/lib/libSystem.B.dylib")
+        let mnotes = run_rex(["notes", mo.clone()])?
+        assert mnotes.status == .Code(0) && mnotes.stdout.contains("\"uuid\":\"000102030405060708090a0b0c0d0e0f\"")
+        assert mnotes.stdout.contains("\"kind\":\"code_signature\"") && mnotes.stdout.contains("\"kind\":\"encryption\"")
+        let mdeps = run_rex(["deps", mo.clone()])?
+        assert mdeps.status == .Code(0) && mdeps.stdout.contains("\"name\":\"/usr/lib/libSystem.B.dylib\"")
+        assert !mdeps.stdout.contains("/usr/lib/libuniform.dylib")
+        let mline = run_rex(["line", mo.clone(), "--va", "0x100000000"])?
+        assert mline.status == .Code(0) && mline.stdout.contains("\"available\":false") && mline.stdout.contains("\"uuid\":\"000102030405060708090a0b0c0d0e0f\"")
+        let minl = run_rex(["inline", mo.clone(), "--va", "0x100000000"])?
+        assert minl.status == .Code(0) && minl.stdout.contains("\"items\":[]") && minl.stdout.contains("\"available\":false")
+        let mdi = run_rex(["debuginfo", mo.clone()])?
+        assert mdi.status == .Code(0) && mdi.stdout.contains("\"build_id\":\"000102030405060708090a0b0c0d0e0f\"") && mdi.stdout.contains("\"reason\":\"no_debug_sections\"")
+        let mgo = run_rex(["go", mo.clone()])?
+        assert mgo.status == .Code(0) && mgo.stdout.contains("\"present\":false") && mgo.stdout.contains("\"reason\":\"no_go_pclntab\"")
+        let mbtf = run_rex(["btf", mo.clone()])?
+        assert mbtf.status == .Code(0) && mbtf.stdout.contains("\"present\":false") && mbtf.stdout.contains("\"reason\":\"no_btf_section\"")
+        let mctf = run_rex(["ctf", mo.clone()])?
+        assert mctf.status == .Code(0) && mctf.stdout.contains("\"present\":false") && mctf.stdout.contains("\"reason\":\"no_ctf_section\"")
+        let mcore = run_rex(["core", mo.clone()])?
+        assert mcore.status == .Code(0) && mcore.stdout.contains("\"reason\":\"not_core_image\"")
+        let mdwarf = run_rex(["dwarf", mo.clone()])?
+        assert mdwarf.status == .Code(0) && mdwarf.stdout.contains("\"reason\":\"no_dwarf_sections\"")
+
+        let fat = dir.join("fat.macho")?
+        let fsum = run_rex(["summary", fat.clone()])?
+        assert fsum.status == .Code(0) && fsum.stdout.contains("\"format\":\"Mach-O Fat\"") && fsum.stdout.contains("\"slices\":[")
+        let fdyn = run_rex(["dynamic", fat.clone()])?
+        assert fdyn.status == .Code(0) && fdyn.stdout.contains("\"format\":\"Mach-O Fat\"") && fdyn.stdout.contains("libSystem")
+        let fline = run_rex(["line", fat.clone(), "--va", "0x100000000"])?
+        assert fline.status == .Code(0) && fline.stdout.contains("\"available\":false")
+
+        let enc_pe = std.json.encode(pe)
+        let enc_mo = std.json.encode(mo)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"browse_elf\",\"arguments\":{\"path\":$enc_pe,\"view\":\"imports\",\"limit\":1}", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"browse_elf\",\"arguments\":{\"path\":$enc_pe,\"view\":\"sections\",\"name\":\".rdata\"}", true))
+        wire.push(frame(4, "tools/call", "\"name\":\"browse_elf\",\"arguments\":{\"path\":$enc_mo,\"view\":\"functions\"}", true))
+        wire.push(frame(5, "tools/call", "\"name\":\"summary\",\"arguments\":{\"path\":$enc_mo}", true))
+        let mcp = mcp_exchange(wire)?
+        assert mcp.status == .Code(0) && mcp.stderr.is_empty()
+        let replies: u64 = 0
+        for line in mcp.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id < 2 || id > 5 { continue }
+            let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+            if id == 2 {
+                assert payload == pimp.stdout.trim()
+            } else if id == 3 {
+                assert payload == psec.stdout.trim()
+            } else if id == 4 {
+                assert payload.contains("\"name\":\"/usr/lib/libSystem.B.dylib\"") || payload.contains("\"items\":[]")
+            } else if id == 5 {
+                assert payload == msum.stdout.trim()
+            }
+            replies += 1
+        }
+        assert replies == 4
     }
 }
 

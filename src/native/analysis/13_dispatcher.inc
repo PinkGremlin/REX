@@ -289,10 +289,36 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     int raw_ok = (op_len == 8 && memcmp(op, "wstrings", 8) == 0)
         || (op_len == 2 && memcmp(op, "ar", 2) == 0)
         || (op_len == 6 && memcmp(op, "search", 6) == 0 && (a == 0 || a == 2));
+    int fmt_op = fmtq_op_handled(op, op_len);
     int rc = raw_ok ? analysis_open_mode(path, path_len, 0)
                     : analysis_open(path, path_len);
-    if (rc != AN_OK)
+    if (rc != AN_OK) {
+        if (fmt_op && (rc == AN_ERR_UNSUPPORTED_FORMAT || rc == AN_ERR_FORMAT)
+            && fmtq_path_is_pe_macho(path, path_len)) {
+            buf_reset(&g_out);
+            int frc = emit_fmt_query(&g_out, op, op_len, path, path_len,
+                                     a, b, c, name, name_len);
+            if (frc != AN_ERR_QUERY) {
+                if (frc != AN_OK) return frc;
+                int32_t result = 0;
+                frc = finish_output(out, out_cap, &result);
+                return frc == AN_OK ? result : frc;
+            }
+        }
+        if (op_len == 5 && !memcmp(op, "funcs", 5)
+            && (rc == AN_ERR_UNSUPPORTED_FORMAT || rc == AN_ERR_FORMAT)) {
+            buf_reset(&g_out);
+            int frc = fmtq_emit_funcs_fallback(&g_out, path, path_len,
+                                               a, b, name, name_len);
+            if (frc != AN_ERR_QUERY) {
+                if (frc != AN_OK) return frc;
+                int32_t result = 0;
+                frc = finish_output(out, out_cap, &result);
+                return frc == AN_OK ? result : frc;
+            }
+        }
         return rc;
+    }
     if (G.image_format != IMAGE_FMT_NONE)
         session_note_image_open();
     if ((op_len == 13 && !memcmp(op, "image-inspect", 13))
@@ -327,20 +353,19 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
-    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO) {
-        /* These views rely on ELF metadata or Linux's executable loader.
-           An empty ELF-shaped answer would misrepresent foreign images. */
-        if ((op_len == 7 && (!memcmp(op, "summary", 7) || !memcmp(op, "dynamic", 7)))
-            || (op_len == 5 && (!memcmp(op, "notes", 5) || !memcmp(op, "dwarf", 5)))
-            || (op_len == 6 && (!memcmp(op, "relocs", 6) || !memcmp(op, "inline", 6)))
-            || (op_len == 8 && !memcmp(op, "segments", 8))
-            || (op_len == 4 && (!memcmp(op, "line", 4) || !memcmp(op, "deps", 4)
-                                || !memcmp(op, "core", 4)))
-            || (op_len == 3 && (!memcmp(op, "btf", 3) || !memcmp(op, "ctf", 3)))
-            || (op_len == 2 && !memcmp(op, "go", 2))
-            || (op_len == 7 && !memcmp(op, "resolve", 7))
-            || (op_len == 9 && !memcmp(op, "debuginfo", 9)))
+    if (fmt_op && (G.image_format == IMAGE_FMT_PE
+                   || G.image_format == IMAGE_FMT_MACHO)) {
+        if (G.coff_object)
             return AN_ERR_UNSUPPORTED_FORMAT;
+        buf_reset(&g_out);
+        int frc = emit_fmt_query(&g_out, op, op_len, path, path_len,
+                                 a, b, c, name, name_len);
+        if (frc != AN_ERR_QUERY) {
+            if (frc != AN_OK) return frc;
+            int32_t result = 0;
+            frc = finish_output(out, out_cap, &result);
+            return frc == AN_OK ? result : frc;
+        }
     }
     buf_reset(&g_out);
     int32_t result = 0;
