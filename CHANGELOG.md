@@ -114,6 +114,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Closed executable coverage gaps and recovered cold code:
+  - Jump-table detection now infers bounds from `movzx`/`movsx`/`and` masks
+    without an explicit `cmp`, probes contiguous relative/absolute tables,
+    tracks table bases and index bounds across blocks and calls (preserving
+    callee-saved registers), and resolves recovered tables iteratively.
+  - Discovery seeds every direct call target from the linear sweep, collects
+    static `.init_array`/`.fini_array` pointers even for non-dynamic
+    executables, and recursively scans remaining non-padding executable gaps
+    as `sources:["gap"]` functions.
+  - Constant immediates and internal IBT `endbr64` landing pads are rejected as
+    false function starts, verified alignment padding is absorbed into the
+    preceding function range, and `analyze.discovered_functions` is
+    deterministic after cold function queries.
+  - On `build/rex` this yields 0 uncovered `.text` bytes, 0 overlaps, 0 missing
+    direct-call targets, and 33/33 `"usage: rex"` references attributed to
+    `sub_43afc0`; the stripped dispatcher is fully recovered
+    (`0x43afc0..0x446300`, 2,053 blocks, 9,562 instructions, 3 jump tables,
+    no unresolved jumps, 10,621 decompiled lines).
 - Fixed order-dependent cold function resolution: querying a mid-function
   address in a stripped non-FDE region no longer synthesizes a fake function at
   that exact address with `sources:["address"]`; it resolves to the recovered
@@ -130,6 +148,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Performance
 
+- Cut whole-binary analysis cost while preserving coverage and fast paths:
+  detail-free linear call sweep, persistent discovery dedup across gap rounds,
+  compact cached jump-table transfer ops (`RJtOp`) avoiding block
+  re-disassembly during cross-block dataflow, O(1) block/worklist hash indexes
+  and an incoming cmp-bound map replacing quadratic predecessor scans,
+  lightweight discovery CFG parsing (no instruction text/byte copies), inline
+  cached PT_LOAD/executable-range lookups, and enum-based register
+  canonicalization. On `build/rex`, `analyze` dropped from ~655 ms to ~212 ms
+  (~3.1x) and `funcs --discover` from ~658 ms to ~216 ms; analyzed MCP
+  dispatcher pages dropped from ~15.5 ms to ~4.9 ms for `function_cfg` and
+  from ~43.7 ms to ~20.6 ms for a 512-line `decompile` page. Fixture fast
+  paths remain sub-millisecond (`inspect` 0.22 ms, `funcs` 0.46 ms on `perf`,
+  `func` 0.44 ms, `cfg` 0.43 ms, `callgraph` 0.44 ms, `decompile` 0.38 ms,
+  paged `cfg` 0.40 ms, `callers` 0.43 ms, `analyze` fixture 0.52 ms).
 - Added `bench/features.py` for repeatable first-answer and whole-binary
   analysis benchmarks, including paged CFG/decompile, resumed decompile,
   `decompile_all` and `callers`. Current pinned checks on `5a65313` show

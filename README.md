@@ -359,15 +359,16 @@ not an algorithmic regression.
 New static-analysis first answers remain sub-millisecond in the local
 `python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.57 ms and on
 `libLLVM.so` ~0.92 ms, `func` ~0.48 ms, `cfg` ~0.46 ms, `callgraph` ~0.45 ms,
-`analyze` on a small fixture ~0.54 ms, `line` ~0.25 ms, `dwarf` ~0.26 ms,
-`inline` ~0.29 ms, `decompile` ~0.39 ms, paged `decompile` ~0.42 ms, resumed
-`decompile` ~0.40 ms, `decompile-all` ~0.68 ms, paged `cfg` ~0.45 ms,
-`callers` on a fixture ~0.45 ms, `demangle` ~0.26 ms, and `vtables`
-~0.35 ms. Whole-binary operations are bounded but intentionally heavier:
-`analyze ./build/rex` ~655 ms and `funcs --discover ./build/rex` ~658 ms
-(complete recovery of 2,524 functions and 100% of `.text`, including gap
-scanning and cross-block jump-table resolution). `refs` is a
-whole-executable operand sweep plus data-reference scan: ~189 ms on `/usr/bin/perf`
+`analyze` on a small fixture ~0.52 ms, `line` ~0.22 ms, `dwarf` ~0.25 ms,
+`inline` ~0.28 ms, `decompile` ~0.38 ms, paged `decompile` ~0.41 ms, resumed
+`decompile` ~0.40 ms, `decompile-all` ~0.60 ms, paged `cfg` ~0.40 ms,
+`callers` on a fixture ~0.43 ms, `demangle` ~0.23 ms, and `vtables`
+~0.35 ms. Whole-binary operations are bounded and substantially faster after
+the discovery/CFG cleanup: `analyze ./build/rex` ~212 ms and
+`funcs --discover ./build/rex` ~216 ms (complete recovery of 2,526 functions
+and 100% of `.text`, including gap scanning and cross-block jump-table
+resolution, down from ~655/658 ms before optimization). `refs` is a
+whole-executable operand sweep plus data-reference scan: ~184 ms on `/usr/bin/perf`
 (3 MB `.text`) and ~7 ms on `/usr/bin/ls`; `callers` is likewise a linear
 executable sweep (~104 ms on `build/rex` after analysis, plus one-time
 discovery on cold stripped queries). Use paged `function_cfg`/`decompile`,
@@ -378,11 +379,23 @@ pointer-scan budget. Coverage checks on `build/rex` report 0 uncovered `.text`
 bytes, 0 overlaps, 0 missing direct-call targets, and 33/33 `"usage: rex"`
 references attributed to `sub_43afc0`. Structured decompilation keeps fixture
 pages around 0.4 ms; in an analyzed MCP session the fully recovered
-2,053-block / 9,562-insn stripped dispatcher takes ~15 ms for a paged
-`function_cfg` and ~44 ms for a 512-line `decompile` page because its complete
+2,053-block / 9,562-insn stripped dispatcher takes ~4.9 ms for a paged
+`function_cfg` and ~20.6 ms for a 512-line `decompile` page because its complete
 structured body (10,621 lines) is recovered before slicing. On a cold stripped
 binary, the first query for an address outside symbol/FDE coverage pays the
 one-time recursive discovery cost so boundaries match the post-`analyze` state.
+
+The speedup comes from keeping results unchanged while removing repeated
+whole-binary work: the linear executable sweep uses a detail-free decoder and
+classifies direct calls from instruction bytes, recursive discovery keeps a
+persistent seen set across gap rounds and records code-pointer candidates
+during the first CFG pass, cross-block jump-table dataflow caches compact
+per-instruction register transfers instead of re-disassembling blocks, and CFG
+construction uses O(1) block/worklist indexes plus an incoming cmp-bound map
+instead of scanning all blocks. PT_LOAD and executable-section range lookups
+have inline cached fast paths, and discovery parses skip instruction text/byte
+copies. Fast-path `funcs`/`func`/`cfg`/`callgraph`/`decompile` fixtures remain
+sub-millisecond (see table above).
 
 | Static `funcs` path | Before optimization | Current | Gain |
 |---|---:|---:|---:|
