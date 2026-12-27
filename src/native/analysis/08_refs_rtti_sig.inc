@@ -715,11 +715,214 @@ static int xref_ranges_build(XrefRange **out, size_t *nout)
     return 1;
 }
 
+static int xref_scan_indirect_jmp(const cs_insn *ci)
+{
+    if (ci->id != X86_INS_JMP || !ci->size)
+        return 0;
+    const uint8_t *b = ci->bytes;
+    unsigned k = 0;
+    while (k < ci->size) {
+        uint8_t c = b[k];
+        if (c == 0x66 || c == 0x67 || c == 0xf0 || c == 0xf2 || c == 0xf3
+            || c == 0x2e || c == 0x36 || c == 0x3e || c == 0x26
+            || c == 0x64 || c == 0x65) {
+            k++;
+            continue;
+        }
+        break;
+    }
+    if (k >= ci->size)
+        return 0;
+    return b[k] != 0xe9 && b[k] != 0xeb;
+}
+
+static int xref_scan_maybe_target(const cs_insn *ci, uint64_t target, uint64_t next)
+{
+    if (!ci->size || target == next)
+        return 1;
+    const uint8_t *b = ci->bytes;
+    uint32_t sz = ci->size;
+    uint32_t diff = (uint32_t)(target - next);
+    uint32_t low = (uint32_t)target;
+    for (uint32_t k = 0; k + 4 <= sz; ++k) {
+        uint32_t v = (uint32_t)b[k] | ((uint32_t)b[k + 1] << 8)
+                   | ((uint32_t)b[k + 2] << 16) | ((uint32_t)b[k + 3] << 24);
+        if (v == diff || v == low)
+            return 1;
+    }
+    if (sz >= 8) {
+        for (uint32_t k = 0; k + 8 <= sz; ++k) {
+            uint64_t v = (uint64_t)b[k] | ((uint64_t)b[k + 1] << 8)
+                       | ((uint64_t)b[k + 2] << 16) | ((uint64_t)b[k + 3] << 24)
+                       | ((uint64_t)b[k + 4] << 32) | ((uint64_t)b[k + 5] << 40)
+                       | ((uint64_t)b[k + 6] << 48) | ((uint64_t)b[k + 7] << 56);
+            if (v == target)
+                return 1;
+        }
+    }
+    int64_t sd = (int64_t)(target - next);
+    if (sd >= -128 && sd <= 127) {
+        uint8_t want = (uint8_t)(int8_t)sd;
+        for (uint32_t k = 0; k < sz; ++k)
+            if (b[k] == want)
+                return 1;
+    }
+    return 0;
+}
+
+static int xref_raw_function_maybe(const RexFunc *f, uint64_t target,
+                                   uint8_t target_kind, int *need_switch)
+{
+    *need_switch = 0;
+    if (!f || f->end <= f->addr)
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(f->addr, &off, &avail) || !avail)
+        return 0;
+    uint64_t len = f->end - f->addr;
+    if (len > avail) len = avail;
+    if (len < 1 || len > (256ull << 20))
+        return 0;
+    const uint8_t *b = G.map + off;
+    uint32_t low = (uint32_t)target;
+    uint64_t base = target - f->addr;
+    int switch_ok = (target_kind == TGT_FUNCTION || target_kind == TGT_CODE);
+    for (uint64_t p = 0; p < len; ++p) {
+        if (p + 4 <= len) {
+            uint32_t v = (uint32_t)b[p] | ((uint32_t)b[p + 1] << 8)
+                       | ((uint32_t)b[p + 2] << 16) | ((uint32_t)b[p + 3] << 24);
+            if (v == low)
+                return 1;
+            uint32_t need = (uint32_t)(base - 4 - p);
+            if (v == need || v == need - 1 || v == need - 2
+                || v == need - 4 || v == need - 8)
+                return 1;
+        }
+        if (p + 8 <= len) {
+            uint64_t v = (uint64_t)b[p] | ((uint64_t)b[p + 1] << 8)
+                       | ((uint64_t)b[p + 2] << 16) | ((uint64_t)b[p + 3] << 24)
+                       | ((uint64_t)b[p + 4] << 32) | ((uint64_t)b[p + 5] << 40)
+                       | ((uint64_t)b[p + 6] << 48) | ((uint64_t)b[p + 7] << 56);
+            if (v == target)
+                return 1;
+        }
+        /* RIP-relative rel8 / disp8 at the end of an instruction. */
+        int64_t sd = (int64_t)(target - (f->addr + p + 1));
+        if (sd >= -128 && sd <= 127 && (int8_t)b[p] == (int8_t)sd)
+            return 1;
+        if (switch_ok && p + 1 < len && b[p] == 0xff
+            && ((b[p + 1] >= 0xe0 && b[p + 1] <= 0xe7) || b[p + 1] == 0x24))
+            *need_switch = 1;
+    }
+    return 0;
+}
+
+static int xref_hit_from_cfg(CFG *cfg, const RexFunc *f, uint64_t target,
+                             const TargetInfo *tinfo, uint64_t global_va_limit,
+                             XrefHit **hits_out, size_t *nhits_out)
+{
+    XrefHit *hits = NULL;
+    size_t nhits = 0, caphits = 0;
+    for (size_t j = 0; j < cfg->njtables; ++j) {
+        const RJumpTable *jt = &cfg->jtables[j];
+        for (uint32_t k = 0; k < jt->case_count; ++k) {
+            if (jt->case_targets[k] != target)
+                continue;
+            const RInsn *sri = xref_cfg_insn_at(cfg, jt->site);
+            if (!sri)
+                continue;
+            if (nhits == caphits) {
+                size_t nc = caphits ? caphits * 2 : 8;
+                XrefHit *nh = realloc(hits, nc * sizeof *nh);
+                if (!nh) break;
+                hits = nh;
+                caphits = nc;
+            }
+            XrefHit *h = &hits[nhits++];
+            memset(h, 0, sizeof *h);
+            h->from = jt->site;
+            h->file_off = sri->file_off;
+            h->mn_len = strnlen(sri->mnemonic, sizeof h->mn);
+            if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
+            memcpy(h->mn, sri->mnemonic, h->mn_len);
+            h->op_len = strnlen(sri->operands, sizeof h->op);
+            if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
+            memcpy(h->op, sri->operands, h->op_len);
+            h->kind = "switch_table";
+            h->role = "switch_table";
+            h->validated = 1;
+            h->has_switch = 1;
+            h->table = jt->table_base;
+            h->entry_size = jt->entry_size;
+            h->case_index = k;
+        }
+    }
+    for (size_t ii = 0; ii < cfg->ninsns; ++ii) {
+        const RInsn *ri = &cfg->insns[ii];
+        if (ri->va < global_va_limit)
+            continue;
+        const uint8_t *cp = ri->bytes;
+        size_t clen = ri->size;
+        uint64_t a = ri->va;
+        if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+            continue;
+        const cs_insn *ci = G.cfg_insn;
+        uint8_t op_kind = 0;
+        if (!ref_kind_for_insn(ci, target, &op_kind))
+            continue;
+        int is_switch_site = 0;
+        for (size_t hi = 0; hi < nhits; ++hi)
+            if (hits[hi].from == ri->va && hits[hi].has_switch) {
+                is_switch_site = 1;
+                break;
+            }
+        if (is_switch_site)
+            continue;
+        int is_call = ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL);
+        int is_jump = insn_has_group(ci, CS_GRP_JUMP);
+        int is_uncond = ci->id == X86_INS_JMP;
+        int outside = f->end > f->addr
+            ? (target < f->addr || target >= f->end)
+            : (target != f->addr);
+        const char *kind = op_kind == 1 ? "rip_relative"
+            : op_kind == 2 ? "immediate" : "absolute_memory";
+        const char *role = ref_role_for_operand(is_call, is_uncond, is_jump,
+                                                outside, tinfo->kind);
+        if (nhits == caphits) {
+            size_t nc = caphits ? caphits * 2 : 8;
+            XrefHit *nh = realloc(hits, nc * sizeof *nh);
+            if (!nh) break;
+            hits = nh;
+            caphits = nc;
+        }
+        XrefHit *h = &hits[nhits++];
+        memset(h, 0, sizeof *h);
+        h->from = ri->va;
+        h->file_off = ri->file_off;
+        const char *mn_end = memchr(ci->mnemonic, 0, sizeof ci->mnemonic);
+        const char *op_end = memchr(ci->op_str, 0, sizeof ci->op_str);
+        h->mn_len = mn_end ? (size_t)(mn_end - ci->mnemonic) : 0;
+        h->op_len = op_end ? (size_t)(op_end - ci->op_str) : 0;
+        if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
+        if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
+        memcpy(h->mn, ci->mnemonic, h->mn_len);
+        memcpy(h->op, ci->op_str, h->op_len);
+        h->kind = kind;
+        h->role = role;
+        h->validated = 1;
+    }
+    if (nhits > 1)
+        qsort(hits, nhits, sizeof *hits, xref_hit_cmp);
+    *hits_out = hits;
+    *nhits_out = nhits;
+    return 1;
+}
+
 static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t limit)
 {
     if (limit == 0 || limit > AN_MAX_XREFS)
         return AN_ERR_ARGS;
-    if (!cfg_ensure_handle())
+    if (!cfg_ensure_handle() || !scan_ensure_handle())
         return AN_ERR_OOM;
     load_phdrs();
     ensure_funcs_loaded();
@@ -727,10 +930,6 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         ensure_functions_expanded();
     TargetInfo tinfo;
     classify_target_va(target, &tinfo);
-    XrefRange *ranges = NULL;
-    size_t nranges = 0;
-    if (!xref_ranges_build(&ranges, &nranges))
-        return AN_ERR_OOM;
     buf_lit(out, "{\"schema_version\":1,\"target\":\"");
     buf_hex(out, target);
     buf_lit(out, "\",");
@@ -761,166 +960,34 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
     int cfg_limited = 0;
     uint64_t cfg_budget = 64ull * 1024 * 1024;
     uint64_t global_va_limit = cursor;
-    for (size_t ri = 0; ri < nranges && !has_next; ++ri) {
-        const XrefRange *rg = &ranges[ri];
-        if (rg->end <= global_va_limit)
+    for (size_t fi = 0; fi < G.nfuncs && !has_next; ++fi) {
+        const RexFunc *f = &G.funcs[fi];
+        if (!f->addr || f->end <= f->addr || f->end <= global_va_limit)
             continue;
-        const RexFunc *f = rg->func_idx != SIZE_MAX ? &G.funcs[rg->func_idx] : NULL;
+        int need_switch = 0;
+        int maybe = xref_raw_function_maybe(f, target, tinfo.kind, &need_switch);
+        if (!maybe && !need_switch)
+            continue;
+        uint64_t fsz = f->end - f->addr;
+        if (fsz > cfg_budget) {
+            cfg_limited = 1;
+            continue;
+        }
+        cfg_budget -= fsz;
+        CFG cfg;
+        if (!cfg_parse(f->addr, f->end, &cfg) || cfg.nblocks == 0) {
+            cfg_free(&cfg);
+            continue;
+        }
         XrefHit *hits = NULL;
-        size_t nhits = 0, caphits = 0;
-        int has_indirect = 0;
-        uint64_t va = rg->start;
-        uint64_t foff_cur = 0, avail0 = 0;
-        if (!va_to_file(va, &foff_cur, &avail0) || avail0 == 0)
-            continue;
-        const uint8_t *ptr = G.map + foff_cur;
-        size_t left = (size_t)avail0;
-        while (va < rg->end && left > 0) {
-            uint64_t insn_va = va;
-            uint64_t foff = foff_cur;
-            const uint8_t *before = ptr;
-            uint64_t addr = va;
-            if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
-                if (!f) {
-                    va++;
-                    foff_cur++;
-                    if (left) { ptr++; left--; }
-                    if (!left) {
-                        if (!va_to_file(va, &foff_cur, &avail0) || !avail0) break;
-                        ptr = G.map + foff_cur;
-                        left = (size_t)avail0;
-                    }
-                    continue;
-                }
-                break;
-            }
-            size_t used = (size_t)(ptr - before);
-            if (!G.cfg_insn->size || !used) {
-                if (!f) {
-                    va = insn_va + 1;
-                    foff_cur++;
-                    if (left) { ptr++; left--; }
-                    if (!left) {
-                        if (!va_to_file(va, &foff_cur, &avail0) || !avail0) break;
-                        ptr = G.map + foff_cur;
-                        left = (size_t)avail0;
-                    }
-                    continue;
-                }
-                break;
-            }
-            va = insn_va + used;
-            foff_cur += used;
-            if (insn_va < global_va_limit)
-                continue;
-            const cs_insn *ci = G.cfg_insn;
-            int is_uncond = ci->id == X86_INS_JMP;
-            if (is_uncond && ci->detail && ci->detail->x86.op_count >= 1
-                && ci->detail->x86.operands[0].type != X86_OP_IMM)
-                has_indirect = 1;
-            uint8_t op_kind = 0;
-            int op_hit = ref_kind_for_insn(ci, target, &op_kind);
-            if (!op_hit)
-                continue;
-            int is_call = ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL);
-            int is_jump = insn_has_group(ci, CS_GRP_JUMP);
-            int outside = 0;
-            if (f) {
-                outside = f->end > f->addr
-                    ? (target < f->addr || target >= f->end)
-                    : (target != f->addr);
-            }
-            const char *kind = op_kind == 1 ? "rip_relative"
-                : op_kind == 2 ? "immediate" : "absolute_memory";
-            const char *role = ref_role_for_operand(is_call, is_uncond, is_jump,
-                                                    outside, tinfo.kind);
-            if (nhits == caphits) {
-                size_t nc = caphits ? caphits * 2 : 8;
-                XrefHit *nh = realloc(hits, nc * sizeof *nh);
-                if (!nh) break;
-                hits = nh;
-                caphits = nc;
-            }
-            XrefHit *h = &hits[nhits++];
-            memset(h, 0, sizeof *h);
-            h->from = insn_va;
-            h->file_off = foff;
-            h->kind = kind;
-            h->role = role;
-            const char *mn_end = memchr(ci->mnemonic, 0, sizeof ci->mnemonic);
-            const char *op_end = memchr(ci->op_str, 0, sizeof ci->op_str);
-            h->mn_len = mn_end ? (size_t)(mn_end - ci->mnemonic) : 0;
-            h->op_len = op_end ? (size_t)(op_end - ci->op_str) : 0;
-            if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
-            if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
-            memcpy(h->mn, ci->mnemonic, h->mn_len);
-            memcpy(h->op, ci->op_str, h->op_len);
-            if (!f) h->validated = 0;
-        }
-        if (f && (nhits || has_indirect)) {
-            uint64_t fsz = f->end > f->addr ? f->end - f->addr : 4096;
-            if (fsz <= cfg_budget) {
-                cfg_budget -= fsz;
-                CFG cfg;
-                if (cfg_parse(f->addr, f->end, &cfg) && cfg.nblocks > 0) {
-                    for (size_t j = 0; j < cfg.njtables; ++j) {
-                        const RJumpTable *jt = &cfg.jtables[j];
-                        for (uint32_t k = 0; k < jt->case_count; ++k) {
-                            if (jt->case_targets[k] != target)
-                                continue;
-                            const RInsn *sri = xref_cfg_insn_at(&cfg, jt->site);
-                            if (!sri)
-                                continue;
-                            if (nhits == caphits) {
-                                size_t nc = caphits ? caphits * 2 : 8;
-                                XrefHit *nh = realloc(hits, nc * sizeof *nh);
-                                if (!nh) break;
-                                hits = nh;
-                                caphits = nc;
-                            }
-                            XrefHit *h = &hits[nhits++];
-                            memset(h, 0, sizeof *h);
-                            h->from = jt->site;
-                            h->file_off = sri->file_off;
-                            h->mn_len = strnlen(sri->mnemonic, sizeof h->mn);
-                            if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
-                            memcpy(h->mn, sri->mnemonic, h->mn_len);
-                            h->op_len = strnlen(sri->operands, sizeof h->op);
-                            if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
-                            memcpy(h->op, sri->operands, h->op_len);
-                            h->kind = "switch_table";
-                            h->role = "switch_table";
-                            h->validated = 1;
-                            h->has_switch = 1;
-                            h->table = jt->table_base;
-                            h->entry_size = jt->entry_size;
-                            h->case_index = k;
-                        }
-                    }
-                    size_t w = 0;
-                    for (size_t hi = 0; hi < nhits; ++hi) {
-                        if (hits[hi].has_switch) {
-                            hits[w++] = hits[hi];
-                        } else if (xref_cfg_has_insn(&cfg, hits[hi].from)) {
-                            hits[hi].validated = 1;
-                            hits[w++] = hits[hi];
-                        }
-                    }
-                    nhits = w;
-                    cfg_free(&cfg);
-                }
-            } else {
-                if (has_indirect) cfg_limited = 1;
-            }
-        }
-        if (nhits > 1)
-            qsort(hits, nhits, sizeof *hits, xref_hit_cmp);
+        size_t nhits = 0;
+        xref_hit_from_cfg(&cfg, f, target, &tinfo, global_va_limit, &hits, &nhits);
+        cfg_free(&cfg);
         for (size_t hi = 0; hi < nhits; ++hi) {
             const XrefHit *h = &hits[hi];
             if (h->from < global_va_limit)
                 continue;
-            if (hi > 0 && hits[hi - 1].from == h->from
-                && hits[hi - 1].has_switch)
+            if (hi > 0 && hits[hi - 1].from == h->from && hits[hi - 1].has_switch)
                 continue;
             if (rows >= limit) {
                 has_next = 1;
@@ -929,7 +996,7 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
             }
             if (rows) buf_ch(out, ',');
             emit_ref_row(out, h->from, h->mn, h->mn_len, h->op, h->op_len,
-                         h->kind, h->role, &tinfo, h->validated, f, f != NULL,
+                         h->kind, h->role, &tinfo, h->validated, f, 1,
                          h->has_switch ? &(RJumpTable){ .table_base = h->table,
                              .entry_size = (uint8_t)h->entry_size } : NULL,
                          h->case_index, h->has_switch);
@@ -937,7 +1004,6 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         }
         free(hits);
     }
-    free(ranges);
     buf_lit(out, "],\"data_refs\":");
     emit_data_refs(out, target, 512);
     if (cfg_limited)

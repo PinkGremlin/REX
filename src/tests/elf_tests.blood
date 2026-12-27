@@ -1576,6 +1576,8 @@ test "CFG-aware references, task graph, similarity and wildcard signatures work"
         code.push_str("const char marker_text[] = \"graph-string-marker\";\n")
         code.push_str("__attribute__((noinline)) int use_marker(int i){return marker_text[i];}\n")
         code.push_str("__attribute__((noinline)) int alpha(int x){int s=0; for(int i=0;i<x;i++) s += i*3+1; return s;}\n")
+        code.push_str("__attribute__((noinline)) int deref_arg(int *p){return p[0]+5;}\n")
+        code.push_str("__attribute__((noinline)) int indirect_call(int x){int (*fp)(int)=alpha; return fp(x);}\n")
         code.push_str("__attribute__((noinline)) int beta(int x){int s=0; for(int i=0;i<x;i++) s += i*3+1; return s;}\n")
         code.push_str("__attribute__((noinline)) int gamma(int x){return x ? alpha(x-1)+7 : 0;}\n")
         code.push_str("int main(int argc, char **argv){return call_fn()+use_marker(argc)+alpha(argc)+beta(argc)+gamma(argc);}\n")
@@ -1590,6 +1592,18 @@ test "CFG-aware references, task graph, similarity and wildcard signatures work"
         let target_addr = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
         let aq = run_rex(["funcs", bin.clone(), "--name", "alpha"])?
         let alpha_addr = std.json.Cursor.new(aq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let dq = run_rex(["funcs", bin.clone(), "--name", "deref_arg"])?
+        let deref_addr = std.json.Cursor.new(dq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let irq = run_rex(["ir", bin.clone(), "--va", deref_addr, "--limit", "128"])?
+        assert irq.status == .Code(0) && irq.stderr.is_empty()
+        assert irq.stdout.contains("\"pointer_args\":[\"rdi\"]")
+        assert irq.stdout.contains("\"uses\":")
+        assert irq.stdout.contains("\"defs\":")
+        let iq = run_rex(["funcs", bin.clone(), "--name", "indirect_call"])?
+        let icall_addr = std.json.Cursor.new(iq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let iri = run_rex(["ir", bin.clone(), "--va", icall_addr, "--limit", "128"])?
+        assert iri.status == .Code(0) && iri.stderr.is_empty()
+        assert iri.stdout.contains("\"call_target\":\"${alpha_addr}\"")
 
         let refs = run_rex(["refs", bin.clone(), "--va", target_addr.clone(), "--limit", "16"])?
         assert refs.status == .Code(0) && refs.stderr.is_empty()
@@ -1901,6 +1915,7 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"demangle\",\"arguments\":{\"name\":\"_ZN3Foo3barEi\"}",
             "\"name\":\"signatures\",\"arguments\":{\"path\":$encoded,\"mode\":\"make\",\"limit\":4}",
             "\"name\":\"inline\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"ir_function\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
             "\"name\":\"dependencies\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"resolve_imports\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"similar_functions\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
@@ -1941,6 +1956,7 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("similar_functions")
                 assert list.contains("build_index")
                 assert list.contains("reference_graph")
+                assert list.contains("ir_function")
                 seen_tools = true
             } else if id >= 3 {
                 let result = reply.field("result")?

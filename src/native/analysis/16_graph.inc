@@ -19,6 +19,7 @@ enum {
     GR_DATA_POINTER,
     GR_RELOC,
     GR_VTABLE_METHOD,
+    GR_INDIRECT_CALL,
 };
 
 typedef struct {
@@ -116,6 +117,7 @@ static const char *graph_role_str(uint32_t role)
     case GR_DATA_POINTER: return "data_pointer";
     case GR_RELOC: return "relocation";
     case GR_VTABLE_METHOD: return "vtable_method";
+    case GR_INDIRECT_CALL: return "resolved_indirect_call";
     default: return "reference";
     }
 }
@@ -178,6 +180,240 @@ static int graph_mkdir_p(const char *path)
     if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
         return 0;
     return 1;
+}
+
+static uint64_t graph_align8(uint64_t v);
+static int graph_write_all(int fd, const void *data, size_t n);
+
+#define FUNC_CACHE_VERSION 1
+
+typedef struct {
+    char magic[8];
+    uint32_t version;
+    uint32_t hdr_size;
+    uint64_t path_hash;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t src_size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+    uint64_t nfuncs;
+    uint64_t name_bytes;
+    uint64_t base_func_count;
+    uint64_t flags;
+    uint64_t exec_sections;
+    uint64_t exec_bytes;
+    uint64_t scanned_bytes;
+    uint64_t decoded_bytes;
+    uint64_t instructions;
+    uint64_t direct_calls;
+    uint64_t indirect_calls;
+    uint64_t call_targets;
+    uint64_t immediate_targets;
+    uint32_t scan_limited;
+    uint32_t discovery_limited;
+    uint32_t decoder_error;
+    uint32_t reserved;
+} FuncCacheHdr;
+
+typedef struct {
+    uint64_t addr;
+    uint64_t end;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint16_t source;
+    uint8_t binding;
+    uint8_t sym_type;
+    uint32_t pad;
+} FuncCacheRec;
+
+static void func_cache_path(char *out, size_t cap)
+{
+    char dir[3072];
+    graph_cache_dir(dir, sizeof dir);
+    uint64_t h = graph_path_hash((const uint8_t *)G.path, G.path_len);
+    snprintf(out, cap, "%s/funcs-%016llx.bin", dir,
+             (unsigned long long)h);
+}
+
+static int func_cache_try_load(AnalyzeStats *stats_out)
+{
+    if (G.funcs_expanded && !stats_out)
+        return 1;
+    char path[4096];
+    func_cache_path(path, sizeof path);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(FuncCacheHdr)
+        || (uint64_t)st.st_size > (64ull << 20)) {
+        close(fd);
+        return 0;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *m = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return 0; }
+    const FuncCacheHdr *h = (const FuncCacheHdr *)m;
+    uint64_t rec_off = graph_align8(sizeof *h);
+    uint64_t names_off = graph_align8(rec_off + h->nfuncs * sizeof(FuncCacheRec));
+    int ok = memcmp(h->magic, "REXFN1", 6) == 0
+        && h->version == FUNC_CACHE_VERSION
+        && h->hdr_size == sizeof *h
+        && h->path_hash == graph_path_hash((const uint8_t *)G.path, G.path_len)
+        && h->dev == G.identity_dev && h->ino == G.identity_ino
+        && h->src_size == G.size
+        && h->mtime_sec == G.identity_mtime_sec
+        && h->mtime_nsec == G.identity_mtime_nsec
+        && h->ctime_sec == G.identity_ctime_sec
+        && h->ctime_nsec == G.identity_ctime_nsec
+        && h->nfuncs > 0 && h->nfuncs <= 1000000
+        && h->name_bytes <= (16ull << 20)
+        && rec_off + h->nfuncs * sizeof(FuncCacheRec) <= sz
+        && names_off + h->name_bytes <= sz;
+    if (!ok) {
+        munmap(m, sz);
+        close(fd);
+        return 0;
+    }
+    if (G.fn_cache_map) {
+        munmap(G.fn_cache_map, G.fn_cache_size);
+        if (G.fn_cache_fd >= 0) close(G.fn_cache_fd);
+    }
+    free(G.funcs);
+    G.funcs = calloc((size_t)h->nfuncs, sizeof *G.funcs);
+    if (!G.funcs) {
+        munmap(m, sz);
+        close(fd);
+        return 0;
+    }
+    const FuncCacheRec *recs = (const FuncCacheRec *)((const uint8_t *)m + rec_off);
+    const uint8_t *names = (const uint8_t *)m + names_off;
+    for (uint64_t i = 0; i < h->nfuncs; ++i) {
+        const FuncCacheRec *r = &recs[i];
+        if (r->name_off > h->name_bytes || r->name_len > h->name_bytes - r->name_off
+            || r->name_len > 4096) {
+            free(G.funcs);
+            G.funcs = NULL;
+            munmap(m, sz);
+            close(fd);
+            return 0;
+        }
+        RexFunc *f = &G.funcs[i];
+        f->addr = r->addr;
+        f->end = r->end;
+        f->name = r->name_len ? names + r->name_off : NULL;
+        f->name_len = r->name_len;
+        f->source = r->source;
+        f->binding = r->binding;
+        f->sym_type = r->sym_type;
+    }
+    G.nfuncs = (size_t)h->nfuncs;
+    G.capfuncs = (size_t)h->nfuncs;
+    G.funcs_loaded = 1;
+    G.funcs_expanded = 1;
+    G.base_func_count = (size_t)h->base_func_count;
+    G.base_func_count_set = 1;
+    G.fn_cache_map = m;
+    G.fn_cache_size = sz;
+    G.fn_cache_fd = fd;
+    if (stats_out) {
+        memset(stats_out, 0, sizeof *stats_out);
+        stats_out->exec_sections = h->exec_sections;
+        stats_out->exec_bytes = h->exec_bytes;
+        stats_out->scanned_bytes = h->scanned_bytes;
+        stats_out->decoded_bytes = h->decoded_bytes;
+        stats_out->instructions = h->instructions;
+        stats_out->direct_calls = h->direct_calls;
+        stats_out->indirect_calls = h->indirect_calls;
+        stats_out->call_targets = h->call_targets;
+        stats_out->immediate_targets = h->immediate_targets;
+        stats_out->scan_limited = (int)h->scan_limited;
+        stats_out->discovery_limited = (int)h->discovery_limited;
+        stats_out->decoder_error = (int)h->decoder_error;
+    }
+    return 1;
+}
+
+static void func_cache_save(const AnalyzeStats *st)
+{
+    if (!st || !G.funcs || !G.nfuncs)
+        return;
+    char dir[3072], path[4096];
+    graph_cache_dir(dir, sizeof dir);
+    if (!graph_mkdir_p(dir))
+        return;
+    func_cache_path(path, sizeof path);
+    uint64_t name_bytes = 0;
+    for (size_t i = 0; i < G.nfuncs; ++i)
+        name_bytes += G.funcs[i].name_len;
+    if (name_bytes > (16ull << 20))
+        return;
+    FuncCacheHdr h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, "REXFN1", 6);
+    h.version = FUNC_CACHE_VERSION;
+    h.hdr_size = sizeof h;
+    h.path_hash = graph_path_hash((const uint8_t *)G.path, G.path_len);
+    h.dev = G.identity_dev;
+    h.ino = G.identity_ino;
+    h.src_size = G.size;
+    h.mtime_sec = G.identity_mtime_sec;
+    h.mtime_nsec = G.identity_mtime_nsec;
+    h.ctime_sec = G.identity_ctime_sec;
+    h.ctime_nsec = G.identity_ctime_nsec;
+    h.nfuncs = G.nfuncs;
+    h.name_bytes = name_bytes;
+    h.base_func_count = G.base_func_count_set ? G.base_func_count : G.nfuncs;
+    h.exec_sections = st->exec_sections;
+    h.exec_bytes = st->exec_bytes;
+    h.scanned_bytes = st->scanned_bytes;
+    h.decoded_bytes = st->decoded_bytes;
+    h.instructions = st->instructions;
+    h.direct_calls = st->direct_calls;
+    h.indirect_calls = st->indirect_calls;
+    h.call_targets = st->call_targets;
+    h.immediate_targets = st->immediate_targets;
+    h.scan_limited = (uint32_t)st->scan_limited;
+    h.discovery_limited = (uint32_t)st->discovery_limited;
+    h.decoder_error = (uint32_t)st->decoder_error;
+    size_t rec_bytes = G.nfuncs * sizeof(FuncCacheRec);
+    uint64_t rec_off = graph_align8(sizeof h);
+    uint64_t names_off = graph_align8(rec_off + rec_bytes);
+    size_t total = (size_t)(names_off + name_bytes);
+    uint8_t *buf = calloc(1, total);
+    if (!buf)
+        return;
+    FuncCacheRec *recs = (FuncCacheRec *)(buf + rec_off);
+    uint8_t *names = buf + names_off;
+    uint64_t noff = 0;
+    for (size_t i = 0; i < G.nfuncs; ++i) {
+        const RexFunc *f = &G.funcs[i];
+        FuncCacheRec *r = &recs[i];
+        r->addr = f->addr;
+        r->end = f->end;
+        r->name_off = (uint32_t)noff;
+        r->name_len = (uint32_t)f->name_len;
+        r->source = f->source;
+        r->binding = f->binding;
+        r->sym_type = f->sym_type;
+        if (f->name_len && f->name) {
+            memcpy(names + noff, f->name, f->name_len);
+            noff += f->name_len;
+        }
+    }
+    memcpy(buf, &h, sizeof h);
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) { free(buf); return; }
+    int ok = graph_write_all(fd, buf, total);
+    if (close(fd) != 0) ok = 0;
+    free(buf);
+    if (!ok || rename(tmp, path) != 0)
+        unlink(tmp);
 }
 
 static void graph_builder_init(RefGraphBuilder *b)
@@ -742,6 +978,40 @@ static void graph_build(RefGraphBuilder *b)
             if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
                 continue;
             graph_scan_instruction(b, f->addr, f->end, G.cfg_insn, ri->va);
+        }
+        if (!b->truncated) {
+            IRResult ir;
+            if (ir_analyze_cfg(&cfg, f->addr, &ir) == AN_OK) {
+                for (size_t ri = 0; ri < ir.nrows && !b->truncated; ++ri) {
+                    if (!ir.rows[ri].has_call_target)
+                        continue;
+                    uint64_t target = ir.rows[ri].call_target;
+                    if (!target || !graph_va_mapped(target))
+                        continue;
+                    /* Only explicit indirect call sites that IR resolved. */
+                    uint32_t insn_idx = ir.rows[ri].insn_idx;
+                    if (insn_idx >= cfg.ninsns)
+                        continue;
+                    const RInsn *ri2 = &cfg.insns[insn_idx];
+                    const uint8_t *cp2 = ri2->bytes;
+                    size_t cl2 = ri2->size;
+                    uint64_t a2 = ri2->va;
+                    if (!cs_disasm_iter(G.cfg_handle, &cp2, &cl2, &a2, G.cfg_insn))
+                        continue;
+                    const cs_insn *ci = G.cfg_insn;
+                    int is_call = ci->id == X86_INS_CALL
+                        || insn_has_group(ci, CS_GRP_CALL);
+                    if (!is_call)
+                        continue;
+                    if (ci->detail && ci->detail->x86.op_count >= 1
+                        && ci->detail->x86.operands[0].type == X86_OP_IMM)
+                        continue; /* already recorded as a direct call */
+                    if (graph_node_add_va(b, target) >= 0)
+                        graph_edge_add(b, ri2->va, target, f->addr,
+                                       GR_INDIRECT_CALL, 1, 0);
+                }
+                ir_result_free(&ir);
+            }
         }
         cfg_free(&cfg);
     }

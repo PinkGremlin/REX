@@ -573,6 +573,9 @@ typedef struct {
     csh scan_handle;
     cs_insn *scan_insn;
     int scan_ready;
+    void *fn_cache_map;
+    size_t fn_cache_size;
+    int fn_cache_fd;
     uint8_t *dbg_map;
     size_t dbg_size;
     RexSec *dbg_secs;
@@ -590,6 +593,14 @@ static void debug_file_cleanup(void);
 static void analysis_reset_indexes(void)
 {
     funcs_reset_seen();
+    if (G.fn_cache_map) {
+        munmap(G.fn_cache_map, G.fn_cache_size);
+        if (G.fn_cache_fd >= 0)
+            close(G.fn_cache_fd);
+    }
+    G.fn_cache_map = NULL;
+    G.fn_cache_size = 0;
+    G.fn_cache_fd = -1;
     debug_file_cleanup();
     free(G.phdrs);
     G.phdrs = NULL;

@@ -1,19 +1,6 @@
-static int emit_analyze_query(Buf *out)
+static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
 {
-    ensure_funcs_loaded();
-    if (!G.base_func_count_set) {
-        G.base_func_count = G.nfuncs;
-        G.base_func_count_set = 1;
-    }
-    AnalyzeStats st;
-    memset(&st, 0, sizeof st);
-    discover_call_functions_linear(NULL, NULL, NULL, 0, &st);
-    st.immediate_targets = 0;
-    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st, NULL, 0);
-    if (G.funcs && G.nfuncs)
-        merge_functions(G.funcs, G.nfuncs);
-    expand_gap_functions(&st);
-    G.funcs_expanded = 1;
+    const AnalyzeStats *st = stp;
     uint64_t discovered = G.nfuncs > G.base_func_count
         ? (uint64_t)(G.nfuncs - G.base_func_count) : 0;
     buf_ch(out, '{');
@@ -32,24 +19,49 @@ static int emit_analyze_query(Buf *out)
     buf_dec_field(out, "symbol_functions", from_symbol, &first);
     buf_dec_field(out, "eh_frame_functions", from_eh, &first);
     buf_dec_field(out, "seed_functions", from_other, &first);
-    buf_dec_field(out, "exec_sections", st.exec_sections, &first);
-    buf_hex_field(out, "exec_bytes", st.exec_bytes, &first);
-    buf_hex_field(out, "scanned_bytes", st.scanned_bytes, &first);
-    buf_hex_field(out, "decoded_bytes", st.decoded_bytes, &first);
-    buf_dec_field(out, "instructions", st.instructions, &first);
-    buf_dec_field(out, "direct_calls", st.direct_calls, &first);
-    buf_dec_field(out, "indirect_calls", st.indirect_calls, &first);
-    buf_dec_field(out, "call_targets", st.call_targets, &first);
-    buf_dec_field(out, "immediate_targets", st.immediate_targets, &first);
+    buf_dec_field(out, "exec_sections", st->exec_sections, &first);
+    buf_hex_field(out, "exec_bytes", st->exec_bytes, &first);
+    buf_hex_field(out, "scanned_bytes", st->scanned_bytes, &first);
+    buf_hex_field(out, "decoded_bytes", st->decoded_bytes, &first);
+    buf_dec_field(out, "instructions", st->instructions, &first);
+    buf_dec_field(out, "direct_calls", st->direct_calls, &first);
+    buf_dec_field(out, "indirect_calls", st->indirect_calls, &first);
+    buf_dec_field(out, "call_targets", st->call_targets, &first);
+    buf_dec_field(out, "immediate_targets", st->immediate_targets, &first);
     buf_dec_field(out, "discovered_functions", discovered, &first);
-    buf_bool_field(out, "scan_limited", st.scan_limited, &first);
-    buf_bool_field(out, "discovery_limited", st.discovery_limited, &first);
-    buf_bool_field(out, "decoder_error", st.decoder_error, &first);
+    buf_bool_field(out, "scan_limited", st->scan_limited, &first);
+    buf_bool_field(out, "discovery_limited", st->discovery_limited, &first);
+    buf_bool_field(out, "decoder_error", st->decoder_error, &first);
     buf_key(out, "stop_reason", &first);
-    const char *reason = st.scan_limited ? "scan_limit" :
-                         st.decoder_error ? "decoder_error" : "complete";
+    const char *reason = st->scan_limited ? "scan_limit" :
+                         st->decoder_error ? "decoder_error" : "complete";
     buf_json_cstr(out, reason, strlen(reason));
     buf_ch(out, '}');
+}
+
+static int emit_analyze_query(Buf *out)
+{
+    AnalyzeStats cached;
+    if (func_cache_try_load(&cached)) {
+        emit_analyze_json(out, &cached);
+        return AN_OK;
+    }
+    ensure_funcs_loaded();
+    if (!G.base_func_count_set) {
+        G.base_func_count = G.nfuncs;
+        G.base_func_count_set = 1;
+    }
+    AnalyzeStats st;
+    memset(&st, 0, sizeof st);
+    discover_call_functions_linear(NULL, NULL, NULL, 0, &st);
+    st.immediate_targets = 0;
+    discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st, NULL, 0);
+    if (G.funcs && G.nfuncs)
+        merge_functions(G.funcs, G.nfuncs);
+    expand_gap_functions(&st);
+    G.funcs_expanded = 1;
+    func_cache_save(&st);
+    emit_analyze_json(out, &st);
     return AN_OK;
 }
 
@@ -226,6 +238,13 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     }
     if (op_len == 7 && memcmp(op, "similar", 7) == 0) {
         rc = emit_similar_query(&g_out, a, b ? b : 16, c);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 2 && memcmp(op, "ir", 2) == 0) {
+        rc = emit_ir_query(&g_out, a, b ? b : 512);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

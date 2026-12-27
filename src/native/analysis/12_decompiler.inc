@@ -2190,6 +2190,15 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             }
         }
     }
+    {
+        IRResult irres;
+        if (ir_analyze_cfg(&cfg, fcopy.addr, &irres) == AN_OK) {
+            for (int ai = 0; ai < 6; ++ai)
+                if (irres.pointer_args_mask & (1u << arg_canon[ai]))
+                    arg_pointer[ai] = 1;
+            ir_result_free(&irres);
+        }
+    }
     if (dec_nlocals > 1)
         qsort(dec_locals, dec_nlocals, sizeof *dec_locals, dec_local_compare);
     buf_ch(out, '{');

@@ -681,15 +681,8 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
     if (!discover && emit_funcs_query_fast(out, cursor, limit, name, name_len))
         return AN_OK;
     ensure_funcs_loaded();
-    if (discover && !G.funcs_expanded) {
-        AnalyzeStats tmp;
-        memset(&tmp, 0, sizeof tmp);
-        discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &tmp, NULL, 0);
-        if (G.funcs && G.nfuncs)
-            merge_functions(G.funcs, G.nfuncs);
-        expand_gap_functions(&tmp);
-        G.funcs_expanded = 1;
-    }
+    if (discover && !G.funcs_expanded)
+        ensure_functions_expanded();
     buf_lit(out, "{\"schema_version\":1,\"items\":[");
     size_t i = 0;
     if (cursor) {

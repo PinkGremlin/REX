@@ -1107,8 +1107,34 @@ static void cfg_jt_simulate_block(const CFG *cfg, const RBlock *block,
     }
 }
 
+static int cfg_ensure_jtops(CFG *cfg)
+{
+    if (cfg->jtops && cfg->njtops == cfg->ninsns)
+        return 1;
+    free(cfg->jtops);
+    cfg->jtops = NULL;
+    cfg->njtops = cfg->capjtops = 0;
+    if (cfg->ninsns == 0)
+        return 1;
+    cfg->jtops = calloc(cfg->ninsns, sizeof *cfg->jtops);
+    if (!cfg->jtops)
+        return 0;
+    cfg->capjtops = cfg->njtops = cfg->ninsns;
+    for (size_t i = 0; i < cfg->ninsns; ++i) {
+        const RInsn *ri = &cfg->insns[i];
+        const uint8_t *cp = ri->bytes;
+        size_t clen = ri->size;
+        uint64_t a = ri->va;
+        if (cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+            jt_classify(G.cfg_insn, &cfg->jtops[i]);
+    }
+    return 1;
+}
+
 static int cfg_resolve_jumptables(CFG *cfg, WorkList *wl, uint64_t start, uint64_t hard_end)
 {
+    if (!cfg_ensure_jtops(cfg))
+        return 0;
     size_t n = cfg->nblocks;
     if (n == 0 || n > AN_MAX_CFG_BLOCKS + 1)
         return 0;
@@ -1365,9 +1391,6 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
             RInsn *ri = cfg_add_insn(cfg);
             if (!ri)
                 break;
-            RJtOp *jo = cfg_add_jtop(cfg);
-            if (!jo)
-                break;
             ri->va = va;
             ri->size = ci->size;
             ri->code_target_count = 0;
@@ -1413,8 +1436,9 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
             if (va > cfg->computed_end)
                 cfg->computed_end = va;
 
-            jt_classify(ci, jo);
-            jt_step(jo, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
+            RJtOp jo_local;
+            jt_classify(ci, &jo_local);
+            jt_step(&jo_local, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
             if (ci_call) {
                 uint64_t target = 0;
                 int has_target = insn_imm_target(ci, &target);

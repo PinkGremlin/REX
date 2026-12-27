@@ -184,6 +184,8 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
 static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
                                          AnalyzeStats *stats, const uint64_t *extra,
                                          size_t nextra);
+static int func_cache_try_load(AnalyzeStats *stats_out);
+static void func_cache_save(const AnalyzeStats *st);
 
 static void ensure_funcs_loaded(void)
 {
@@ -1021,11 +1023,32 @@ static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
 }
 
 static FuncAddrSet g_func_seen;
+static int bytes_are_padding(uint64_t va, uint64_t len);
+static int bytes_are_nop_padding(uint64_t va, uint64_t len);
 
 static void funcs_reset_seen(void)
 {
     free(g_func_seen.keys);
     memset(&g_func_seen, 0, sizeof g_func_seen);
+}
+
+static int fde_gap_needs_parse(const RexFunc *f)
+{
+    if (!(f->source & FUNC_SRC_EH_FRAME) || f->end <= f->addr)
+        return 0;
+    uint64_t hard_end = 0, nxt = 0;
+    if (eh_next_start(f->addr, &nxt) && nxt > f->addr && nxt - f->addr < (1ull << 24))
+        hard_end = nxt;
+    uint64_t cnext = next_call_start_after(f->addr);
+    if (cnext > f->addr && cnext - f->addr < (1ull << 24)
+        && (!hard_end || cnext < hard_end))
+        hard_end = cnext;
+    if (!hard_end || hard_end <= f->end)
+        return 0;
+    uint64_t gap = hard_end - f->end;
+    if (gap > 4096)
+        return 1;
+    return !(bytes_are_padding(f->end, gap) || bytes_are_nop_padding(f->end, gap));
 }
 
 static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
@@ -1076,14 +1099,26 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
         for (size_t i = 0; i < G.ncall_starts && qn < FUNC_QMAX; ++i) {
             uint64_t cs = G.call_starts[i];
             uint64_t es = 0, ee = 0;
-            if (eh_lookup(cs, &es, &ee) && es != cs)
-                continue; /* call target inside an FDE is a local landing pad */
+            if (eh_lookup(cs, &es, &ee)) {
+                if (es == cs) {
+                    /* FDE-covered start: already in the table with authoritative
+                       bounds; mark its call source without re-parsing its CFG. */
+                    func_add(arr, n, cap, cs, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                    continue;
+                }
+                if (!va_in_plt_section(cs))
+                    continue; /* internal landing pad or local label */
+                /* PLT/GOT thunks can live inside a shared FDE range. */
+            }
             RECUR_PUSH(cs);
             func_add(arr, n, cap, cs, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
         }
         for (size_t i = 0; i < *n && qn < FUNC_QMAX; ++i) {
-            if ((*arr)[i].source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
-                RECUR_PUSH((*arr)[i].addr);
+            const RexFunc *sf = &(*arr)[i];
+            if (sf->source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
+                RECUR_PUSH(sf->addr);
+            else if (fde_gap_needs_parse(sf))
+                RECUR_PUSH(sf->addr);
         }
     }
     const uint64_t byte_budget = 16ull * 1024 * 1024;
@@ -1108,6 +1143,12 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
         for (size_t ci = 0; ci < cfg.ncalls; ++ci) {
             const RCall *c = &cfg.calls[ci];
             if (c->direct && c->target && analyze_is_code_va(c->target)) {
+                uint64_t es = 0, ee = 0;
+                if (eh_lookup(c->target, &es, &ee) && es == c->target) {
+                    /* Mark called FDE functions without parsing their full CFG. */
+                    func_add(arr, n, cap, c->target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                    continue;
+                }
                 if (c->tail && !plausible_func_start(c->target))
                     continue; /* tail jump into a cold block, not a new function */
                 if (func_addr_set_add(&g_func_seen, c->target) && qn < FUNC_QMAX) {
@@ -1121,8 +1162,13 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
             for (uint8_t ti = 0; ti < ri->code_target_count; ++ti) {
                 uint64_t target = ri->code_target[ti];
                 uint64_t es = 0, ee = 0;
-                if (eh_lookup(target, &es, &ee) && es != target)
-                    continue; /* internal label/code pointer inside a known FDE */
+                if (eh_lookup(target, &es, &ee)) {
+                    if (es != target)
+                        continue; /* internal label/code pointer inside a known FDE */
+                    stats->immediate_targets++;
+                    func_add(arr, n, cap, target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                    continue;
+                }
                 if (!plausible_func_start(target))
                     continue;
                 stats->immediate_targets++;
@@ -1307,6 +1353,8 @@ static void expand_gap_functions(AnalyzeStats *stats)
 static void ensure_functions_expanded(void)
 {
     if (G.funcs_expanded)
+        return;
+    if (func_cache_try_load(NULL))
         return;
     ensure_funcs_loaded();
     if (!G.base_func_count_set) {
