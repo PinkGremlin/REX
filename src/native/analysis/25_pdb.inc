@@ -1120,6 +1120,377 @@ static void pdb_emit_types(Buf *out, const PdbFile *p, uint32_t tpi_stream, int 
     buf_dec_field(out, "type_record_bytes", rec_bytes, f);
 }
 
+
+#define PDB_LINE_EMIT_MAX 1024u
+#define PDB_LINE_FILE_MAX 128u
+#define PDB_LINE_CHK_MAX 256u
+#define PDB_LINE_NAME_MAX 384u
+#define PDB_LINE_MODULE_MAX 4096u
+#define PDB_LINE_C13_BUDGET (16u << 20)
+#define PDB_LINE_CHK_BYTES 65536u
+
+typedef struct {
+    uint32_t offset;
+    uint32_t name_id;
+    uint8_t size;
+    uint8_t kind;
+} PdbChkEntry;
+
+typedef struct {
+    char name[PDB_LINE_NAME_MAX];
+    size_t len;
+} PdbLineFile;
+
+typedef struct {
+    uint32_t module;
+    uint32_t offset;
+    uint32_t line;
+    uint32_t line_end;
+    uint16_t segment;
+    int16_t file_index;
+    uint8_t is_stmt;
+} PdbLineItem;
+
+static uint32_t pdb_find_names_stream(const PdbFile *p, uint32_t *buf_off,
+                                      uint32_t *buf_size)
+{
+    *buf_off = 0;
+    *buf_size = 0;
+    if (!p) return 0xffffffffu;
+    for (uint32_t i = 0; i < p->nstreams; ++i) {
+        const PdbStream *s = &p->streams[i];
+        if (s->nil || s->size < 12) continue;
+        uint8_t h[12];
+        if (!pdb_stream_read(p, i, 0, h, 12)) continue;
+        if (rex_rd32(h) != 0xEFFEEFFEu) continue;
+        uint32_t sz = rex_rd32(h + 8);
+        if (!sz || (uint64_t)12 + sz > s->size) continue;
+        *buf_off = 12;
+        *buf_size = sz;
+        return i;
+    }
+    return 0xffffffffu;
+}
+
+static int pdb_line_names_get(const PdbFile *p, uint32_t ns, uint32_t buf_off,
+                              uint32_t buf_size, uint32_t id, char *dst,
+                              size_t cap, size_t *outlen)
+{
+    if (!dst || cap < 2) return 0;
+    dst[0] = 0;
+    if (outlen) *outlen = 0;
+    if (ns == 0xffffffffu || id >= buf_size) return 0;
+    size_t want = buf_size - id;
+    if (want > cap - 1) want = cap - 1;
+    if (!pdb_stream_read(p, ns, buf_off + id, (uint8_t *)dst, want)) return 0;
+    const uint8_t *z = memchr(dst, 0, want);
+    size_t n = z ? (size_t)(z - (const uint8_t *)dst) : want;
+    dst[n] = 0;
+    if (outlen) *outlen = n;
+    return 1;
+}
+
+static int pdb_line_file_index(PdbLineFile *files, size_t *nfiles,
+                               const char *name, size_t len)
+{
+    for (size_t i = 0; i < *nfiles; ++i) {
+        if (files[i].len == len && memcmp(files[i].name, name, len) == 0)
+            return (int)i;
+    }
+    if (*nfiles >= PDB_LINE_FILE_MAX) return -1;
+    PdbLineFile *f = &files[*nfiles];
+    if (len >= sizeof f->name) len = sizeof f->name - 1;
+    memcpy(f->name, name, len);
+    f->name[len] = 0;
+    f->len = len;
+    return (int)(*nfiles)++;
+}
+
+static int pdb_line_parse_checksums(const PdbFile *p, uint32_t stream,
+                                    uint64_t payload_off, uint32_t payload_len,
+                                    PdbChkEntry *chk, size_t *nchk)
+{
+    if (!payload_len || payload_len > PDB_LINE_CHK_BYTES) return 0;
+    uint8_t *buf = malloc(payload_len);
+    if (!buf) return 0;
+    if (!pdb_stream_read(p, stream, payload_off, buf, payload_len)) {
+        free(buf);
+        return 0;
+    }
+    size_t pos = 0;
+    int ok = 1;
+    while (pos + 6 <= payload_len) {
+        uint32_t name_id = rex_rd32(buf + pos);
+        uint8_t csize = buf[pos + 4];
+        uint8_t kind = buf[pos + 5];
+        size_t rec = 6u + csize;
+        size_t next = (pos + rec + 3u) & ~(size_t)3u;
+        if (rec > payload_len - pos || next > payload_len || next <= pos) {
+            ok = 0;
+            break;
+        }
+        if (csize > 64) { ok = 0; break; }
+        if (*nchk < PDB_LINE_CHK_MAX)
+            chk[(*nchk)++] = (PdbChkEntry){
+                .offset = (uint32_t)pos, .name_id = name_id,
+                .size = csize, .kind = kind,
+            };
+        pos = next;
+    }
+    free(buf);
+    return ok;
+}
+
+static void pdb_line_parse_module(const PdbFile *p, uint32_t stream,
+                                  uint64_t region_off, uint64_t region_len,
+                                  uint32_t mod_index,
+                                  uint32_t names_stream, uint32_t names_off,
+                                  uint32_t names_size,
+                                  PdbLineFile *files, size_t *nfiles,
+                                  PdbLineItem *lines, size_t *nlines,
+                                  uint64_t *total_lines, int *trunc,
+                                  int *scan_trunc, int *parse_err)
+{
+    if (!p || stream >= p->nstreams || p->streams[stream].nil) return;
+    uint64_t stream_size = p->streams[stream].size;
+    if (region_off >= stream_size) { *parse_err = 1; return; }
+    uint64_t end = region_off + region_len;
+    if (end < region_off || end > stream_size) {
+        end = stream_size;
+        *parse_err = 1;
+    }
+    PdbChkEntry chk[PDB_LINE_CHK_MAX];
+    size_t nchk = 0;
+    /* Pass 1: locate and decode file checksum entries (NameIndex base). */
+    uint64_t pos = region_off;
+    while (pos + 8 <= end) {
+        uint8_t h[8];
+        if (!pdb_stream_read(p, stream, pos, h, 8)) { *parse_err = 1; break; }
+        uint32_t kind = rex_rd32(h);
+        uint32_t len = rex_rd32(h + 4);
+        if ((uint64_t)len > end - (pos + 8)) { *parse_err = 1; break; }
+        if (kind == 0xf4u) {
+            if (!pdb_line_parse_checksums(p, stream, pos + 8, len, chk, &nchk))
+                *parse_err = 1;
+        }
+        uint64_t next = (pos + 8 + len + 3u) & ~(uint64_t)3u;
+        if (next <= pos) { *parse_err = 1; break; }
+        pos = next;
+    }
+    /* Pass 2: decode line subsections and bounded line entries. */
+    pos = region_off;
+    while (pos + 8 <= end && *nlines < PDB_LINE_EMIT_MAX) {
+        uint8_t h[8];
+        if (!pdb_stream_read(p, stream, pos, h, 8)) { *parse_err = 1; break; }
+        uint32_t kind = rex_rd32(h);
+        uint32_t len = rex_rd32(h + 4);
+        if ((uint64_t)len > end - (pos + 8)) { *parse_err = 1; break; }
+        uint64_t payload = pos + 8;
+        if (kind == 0xf2u) {
+            if (len < 12) {
+                *parse_err = 1;
+            } else {
+                uint8_t fh[12];
+                if (!pdb_stream_read(p, stream, payload, fh, 12)) {
+                    *parse_err = 1;
+                } else {
+                    uint32_t reloc_offset = rex_rd32(fh);
+                    uint16_t segment = rex_rd16(fh + 4);
+                    uint16_t lflags = rex_rd16(fh + 6);
+                    uint64_t pend = payload + len;
+                    uint64_t cur = payload + 12;
+                    while (cur + 12 <= pend) {
+                        uint8_t bh[12];
+                        if (!pdb_stream_read(p, stream, cur, bh, 12)) {
+                            *parse_err = 1;
+                            break;
+                        }
+                        uint32_t name_index = rex_rd32(bh);
+                        uint32_t num_lines = rex_rd32(bh + 4);
+                        uint32_t block_size = rex_rd32(bh + 8);
+                        if (block_size < 12 || (uint64_t)block_size > pend - cur) {
+                            *parse_err = 1;
+                            break;
+                        }
+                        uint64_t need = 12ull + (uint64_t)num_lines * 8ull;
+                        if (lflags & 1u) need += (uint64_t)num_lines * 4ull;
+                        if (need > block_size) {
+                            *parse_err = 1;
+                            break;
+                        }
+                        int file_index = -1;
+                        char fname[PDB_LINE_NAME_MAX];
+                        size_t flen = 0;
+                        const PdbChkEntry *ce = NULL;
+                        for (size_t ci = 0; ci < nchk; ++ci)
+                            if (chk[ci].offset == name_index) { ce = &chk[ci]; break; }
+                        if (ce && pdb_line_names_get(p, names_stream, names_off,
+                                                     names_size, ce->name_id,
+                                                     fname, sizeof fname, &flen)
+                            && flen) {
+                            file_index = pdb_line_file_index(files, nfiles, fname, flen);
+                        }
+                        if (*nlines < PDB_LINE_EMIT_MAX) {
+                            uint32_t take = num_lines;
+                            uint32_t room = (uint32_t)(PDB_LINE_EMIT_MAX - *nlines);
+                            if (take > room) { take = room; *trunc = 1; }
+                            for (uint32_t li = 0; li < take; ++li) {
+                                uint8_t lr[8];
+                                if (!pdb_stream_read(p, stream, cur + 12 + (uint64_t)li * 8,
+                                                     lr, 8)) {
+                                    *parse_err = 1;
+                                    break;
+                                }
+                                uint32_t off = rex_rd32(lr);
+                                uint32_t lf = rex_rd32(lr + 4);
+                                uint32_t line = lf & 0x00ffffffu;
+                                uint32_t delta = (lf >> 24) & 0x7fu;
+                                lines[(*nlines)++] = (PdbLineItem){
+                                    .module = mod_index,
+                                    .offset = reloc_offset + off,
+                                    .line = line,
+                                    .line_end = line + delta,
+                                    .segment = segment,
+                                    .file_index = (int16_t)file_index,
+                                    .is_stmt = (uint8_t)((lf >> 31) & 1u),
+                                };
+                            }
+                        } else {
+                            *trunc = 1;
+                        }
+                        if (num_lines && *nlines >= PDB_LINE_EMIT_MAX) {
+                            /* Keep counting until the budget ends, but avoid work. */
+                            *trunc = 1;
+                        }
+                        if (*total_lines <= UINT64_MAX - num_lines)
+                            *total_lines += num_lines;
+                        cur += block_size;
+                    }
+                }
+            }
+        }
+        uint64_t next = (pos + 8 + len + 3u) & ~(uint64_t)3u;
+        if (next <= pos) { *parse_err = 1; break; }
+        pos = next;
+    }
+    if (pos < end && *nlines >= PDB_LINE_EMIT_MAX)
+        *trunc = 1;
+    (void)scan_trunc;
+}
+
+static void pdb_emit_lines(Buf *out, const PdbFile *p, uint64_t modi_off,
+                           uint64_t modi_size, const PdbSec *secs, size_t nsecs,
+                           int *f)
+{
+    PdbLineItem *lines = calloc(PDB_LINE_EMIT_MAX, sizeof *lines);
+    PdbLineFile *files = calloc(PDB_LINE_FILE_MAX, sizeof *files);
+    size_t nlines = 0, nfiles = 0;
+    uint64_t total_lines = 0, c13_budget = PDB_LINE_C13_BUDGET;
+    uint32_t modules_scanned = 0;
+    int trunc = 0, scan_trunc = 0, parse_err = 0;
+    uint32_t names_off = 0, names_size = 0;
+    uint32_t names_stream = pdb_find_names_stream(p, &names_off, &names_size);
+    if (!lines || !files) {
+        parse_err = 1;
+    } else if (modi_size && pdb_stream_read(p, 3, 0, NULL, 0) != 0) {
+        PdbRd mr;
+        if (!pdb_rd_init(&mr, p, 3) || !pdb_rd_seek(&mr, modi_off)) {
+            parse_err = 1;
+        } else {
+            uint64_t consumed = 0;
+            uint32_t mod_index = 0;
+            while (consumed + 64 <= modi_size
+                   && mod_index < PDB_LINE_MODULE_MAX
+                   && nlines < PDB_LINE_EMIT_MAX) {
+                uint8_t mh[64];
+                if (!pdb_rd_read(&mr, mh, 64)) { parse_err = 1; break; }
+                consumed += 64;
+                char mname[256], oname[256];
+                int t1 = 0, t2 = 0;
+                if (!pdb_rd_cstr(&mr, mname, sizeof mname, &t1)
+                    || !pdb_rd_cstr(&mr, oname, sizeof oname, &t2)) {
+                    parse_err = 1;
+                    break;
+                }
+                consumed = mr.pos - modi_off;
+                if (consumed + 64 <= modi_size) {
+                    uint64_t pad = (4u - (consumed & 3u)) & 3u;
+                    if (pad && consumed + pad + 64 <= modi_size) {
+                        if (!pdb_rd_skip(&mr, pad)) { parse_err = 1; break; }
+                        consumed += pad;
+                    }
+                }
+                uint16_t stream = rex_rd16(mh + 34);
+                uint32_t sym_bytes = rex_rd32(mh + 36);
+                uint32_t c11_bytes = rex_rd32(mh + 40);
+                uint32_t c13_bytes = rex_rd32(mh + 44);
+                if (c13_bytes && stream < p->nstreams) {
+                    uint64_t roff = (uint64_t)sym_bytes + c11_bytes;
+                    if (roff <= p->streams[stream].size) {
+                        uint64_t rlen = c13_bytes;
+                        if (rlen > c13_budget) { rlen = c13_budget; scan_trunc = 1; }
+                        if (rlen) {
+                            pdb_line_parse_module(p, stream, roff, rlen,
+                                                  mod_index, names_stream,
+                                                  names_off, names_size,
+                                                  files, &nfiles,
+                                                  lines, &nlines,
+                                                  &total_lines, &trunc,
+                                                  &scan_trunc, &parse_err);
+                            c13_budget -= rlen;
+                        }
+                    }
+                }
+                modules_scanned++;
+                mod_index++;
+            }
+            if (consumed < modi_size) scan_trunc = 1;
+        }
+    }
+    buf_key(out, "line_file_items", f);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < nfiles; ++i) {
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int ff = 1;
+        buf_dec_field(out, "index", i, &ff);
+        buf_str_field(out, "name", (const uint8_t *)files[i].name, files[i].len, &ff);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "line_files_total", nfiles, f);
+    buf_key(out, "line_items", f);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < nlines; ++i) {
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int lf = 1;
+        buf_dec_field(out, "index", i, &lf);
+        buf_dec_field(out, "module", lines[i].module, &lf);
+        buf_dec_field(out, "segment", lines[i].segment, &lf);
+        buf_hex_field(out, "offset", lines[i].offset, &lf);
+        uint64_t rva = 0;
+        if (pdb_rva_for(secs, nsecs, lines[i].segment, lines[i].offset, &rva))
+            buf_hex_field(out, "rva", rva, &lf);
+        buf_dec_field(out, "line", lines[i].line, &lf);
+        if (lines[i].line_end != lines[i].line)
+            buf_dec_field(out, "line_end", lines[i].line_end, &lf);
+        buf_bool_field(out, "is_stmt", lines[i].is_stmt, &lf);
+        if (lines[i].file_index >= 0)
+            buf_dec_field(out, "file_index", (uint64_t)lines[i].file_index, &lf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "lines_total", total_lines, f);
+    buf_dec_field(out, "lines_emitted", nlines, f);
+    buf_bool_field(out, "lines_truncated", trunc, f);
+    buf_dec_field(out, "line_modules_scanned", modules_scanned, f);
+    if (scan_trunc) buf_bool_field(out, "lines_scan_truncated", 1, f);
+    if (parse_err) buf_bool_field(out, "lines_parse_error", 1, f);
+    free(lines);
+    free(files);
+}
+
 static int emit_pdb_query(Buf *out, const uint8_t *path, size_t path_len,
                           uint64_t cursor, uint64_t limit,
                           const uint8_t *filter, size_t filter_len)
@@ -1271,6 +1642,7 @@ static int emit_pdb_query(Buf *out, const uint8_t *path, size_t path_len,
     if (sec_stream != 0xffffu)
         pdb_parse_sections(&p, sec_stream, secs, 256, &nsecs);
     pdb_emit_sections(out, secs, nsecs, &f);
+    pdb_emit_lines(out, &p, modi_off, modi_size, secs, nsecs, &f);
 
     int sym_more = 0;
     if (sym_stream != 0xffffu) {

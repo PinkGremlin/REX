@@ -131,7 +131,7 @@ static int dec_local_compare(const void *a, const void *b)
 
 static void dec_local_add(int64_t off, uint8_t size, int64_t stack_offset)
 {
-    if (off <= 0 || dec_nlocals >= 128)
+    if (off < 0 || dec_nlocals >= 128)
         return;
     for (size_t i = 0; i < dec_nlocals; ++i) {
         if (dec_locals[i].off == off) {
@@ -141,7 +141,7 @@ static void dec_local_add(int64_t off, uint8_t size, int64_t stack_offset)
         }
     }
     dec_locals[dec_nlocals++] = (DecLocal){
-        .off = off, .stack_offset = stack_offset, .size = size ? size : 8
+        .off = off, .stack_offset = stack_offset, .size = size
     };
 }
 static const char *const dec_canon_reg_names[16] = {
@@ -772,6 +772,7 @@ enum {
     DEX_NONE = 0,
     DEX_IMM,
     DEX_REG,
+    DEX_PREG,
     DEX_ARG,
     DEX_LOCAL,
     DEX_LOAD,
@@ -873,6 +874,10 @@ typedef struct {
     uint8_t *abi_clear;
     uint8_t *ret_void;
     int void_return;
+    uint16_t promoted;
+    uint16_t preg[16];
+    uint16_t preg_init[16];
+    uint16_t def_mask;
     DecJoin joins[DEC_MAX_JOINS];
     uint16_t njoins;
     uint8_t local_escaped[DEC_MAX_LOCALS];
@@ -1058,6 +1063,16 @@ static uint16_t dec_make_reg(DecCtx *cx, int reg, unsigned width)
     n.kind = DEX_REG;
     n.reg = (uint8_t)(reg >= 0 && reg < 16 ? reg : 0);
     n.width = (uint8_t)width;
+    return dec_node_intern(cx, &n);
+}
+
+static uint16_t dec_make_preg(DecCtx *cx, int reg)
+{
+    DecNode n;
+    memset(&n, 0, sizeof n);
+    n.kind = DEX_PREG;
+    n.reg = (uint8_t)(reg >= 0 && reg < 16 ? reg : 0);
+    n.width = 64;
     return dec_node_intern(cx, &n);
 }
 
@@ -1678,6 +1693,10 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
         break;
     case DEX_REG:
         dec_put_reg_width(out, n->reg, n->width);
+        break;
+    case DEX_PREG:
+        buf_lit(out, "reg_");
+        buf_lit(out, dec_canon_reg_names[n->reg & 15]);
         break;
     case DEX_ARG:
         if (n->text && n->text_len)
@@ -3150,7 +3169,8 @@ static void dec_put_return(Buf *line, DecCtx *cx, const DecState *s)
         buf_lit(line, " (");
         buf_lit(line, dec_ret_type);
         buf_lit(line, ")rax;");
-    } else if (dec_ret_type[0] && !strcmp(dec_ret_type, "void")) {
+    } else if ((dec_ret_type[0] && !strcmp(dec_ret_type, "void"))
+               || !(cx && (cx->def_mask & 1u))) {
         buf_ch(line, ';');
     } else {
         buf_lit(line, " rax;");
@@ -3698,6 +3718,24 @@ static void dec_insn_use_def(const cs_insn *ci, uint16_t *use_out,
     int is_call = insn_is_call(ci);
     int is_ret = insn_is_ret(ci);
     int is_jump = insn_is_jump(ci) || ci->id == X86_INS_JMP;
+    if (!strcmp(mn, "nop") || !strncmp(mn, "nopw", 4) || !strncmp(mn, "nopl", 4)
+        || !strncmp(mn, "endbr", 5) || !strcmp(mn, "data16")
+        || !strcmp(mn, "vzeroupper")) {
+        *use_out = 0;
+        *def_out = 0;
+        return;
+    }
+    if (!strcmp(mn, "push") || !strcmp(mn, "pop")) {
+        if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG) {
+            int c = reg_canon_idx(x->operands[0].reg);
+            if (c == 6 || c == 1 || c == 7 || (c >= 12 && c <= 15)
+                || (G.image_format == IMAGE_FMT_PE && (c == 4 || c == 5))) {
+                *use_out = 0;
+                *def_out = 0;
+                return;
+            }
+        }
+    }
     if (is_call) {
         /* Caller-saved registers are clobbered; arguments are consumed on
            the way in, and the return value is defined at the call. */
@@ -5239,19 +5277,19 @@ static void dec_ty_callee_summary(uint64_t target, uint8_t out[6])
                 int is_lea = G.cfg_insn->id == X86_INS_LEA;
                 for (uint8_t oi = 0; oi < cx->op_count; ++oi) {
                     const cs_x86_op *op = &cx->operands[oi];
-                    if (is_lea || op->type != X86_OP_MEM
+                    if (op->type != X86_OP_MEM
                         || op->mem.base == X86_REG_INVALID)
                         continue;
-                    int bc = reg_canon_idx(op->mem.base);
-                    if (op->mem.index != X86_REG_INVALID || op->mem.disp == 0)
+                    if (!is_lea && op->mem.index != X86_REG_INVALID)
                         continue;
+                    int bc = reg_canon_idx(op->mem.base);
                     int ok = (bc == 6 && op->mem.disp < 0)
                           || (bc == 7 && op->mem.disp > -0x20001
                               && op->mem.disp < 0x20001);
                     if (ok) {
                         int64_t off = op->mem.disp < 0
                                     ? -op->mem.disp : op->mem.disp;
-                        dec_local_add(off, op->size, op->mem.disp);
+                        dec_local_add(off, is_lea ? 0 : op->size, op->mem.disp);
                     }
                 }
             }
@@ -5345,6 +5383,7 @@ static void dec_ctx_liveness(DecCtx *cx)
         }
         buse[bi] = u;
         bdef[bi] = d;
+        cx->def_mask = (uint16_t)(cx->def_mask | d);
     }
     for (int round = 0; round < 64; ++round) {
         int changed = 0;
@@ -5463,6 +5502,8 @@ static void dec_ctx_propagate(DecCtx *cx, size_t bi, size_t entry, const DecStat
     }
 }
 
+static void dec_eval_promote_sync(const DecCtx *cx, DecState *s);
+
 static void dec_eval_block(DecCtx *cx, size_t bi, DecState *s)
 {
     const RBlock *b = &cx->cfg->blocks[bi];
@@ -5474,8 +5515,10 @@ static void dec_eval_block(DecCtx *cx, size_t bi, DecState *s)
         const uint8_t *cp = ri->bytes;
         size_t clen = ri->size;
         uint64_t va = ri->va;
-        if (cs_disasm_iter(G.cfg_handle, &cp, &clen, &va, G.cfg_insn))
+        if (cs_disasm_iter(G.cfg_handle, &cp, &clen, &va, G.cfg_insn)) {
             dec_step_insn(cx, s, G.cfg_insn, ri, idx, &cond, 0);
+            dec_eval_promote_sync(cx, s);
+        }
     }
 }
 
@@ -5511,6 +5554,51 @@ static int dec_ctx_solve(DecCtx *cx, size_t entry, const DecState *initial)
             return 1;
     }
     return 0;
+}
+
+static void dec_ctx_promote_init(DecCtx *cx)
+{
+    cx->promoted = 0;
+    memset(cx->preg, 0, sizeof cx->preg);
+    memset(cx->preg_init, 0, sizeof cx->preg_init);
+    if (!cx)
+        return;
+    int entry = dec_block_index(cx->cfg, cx->func_addr);
+    uint16_t mask = 0;
+    for (size_t bi = 0; bi < cx->cfg->nblocks; ++bi) {
+        if (!cx->has[bi] || (int)bi == entry)
+            continue;
+        const RBlock *rb = &cx->cfg->blocks[bi];
+        if (rb->insn_count) {
+            const RInsn *last = &cx->cfg->insns[rb->first_insn + rb->insn_count - 1];
+            if (!strncmp(last->mnemonic, "ret", 3))
+                continue;
+        }
+        uint16_t live = cx->live_in[bi];
+        for (int c = 0; c < 16; ++c) {
+            if (c == 7 || !(live & (1u << c)))
+                continue;
+            if (!(cx->def_mask & (1u << c)))
+                continue;
+            if (cx->entry[bi].reg[c] == DEC_UNKNOWN)
+                mask = (uint16_t)(mask | (1u << c));
+        }
+    }
+    cx->promoted = mask;
+    for (int c = 0; c < 16; ++c)
+        if (mask & (1u << c))
+            cx->preg[c] = dec_make_preg(cx, c);
+    if (cx->failed)
+        cx->promoted = 0;
+}
+
+static void dec_eval_promote_sync(const DecCtx *cx, DecState *s)
+{
+    if (!cx || !cx->promoted || !s)
+        return;
+    for (int c = 0; c < 16; ++c)
+        if (cx->promoted & (1u << c))
+            s->reg[c] = cx->preg[c];
 }
 
 /* Start with the unambiguous case: two edges whose predecessor blocks
@@ -5868,10 +5956,25 @@ static DecCtx *dec_ctx_prepare(const CFG *cfg, uint64_t func_addr,
     for (int i = 0; i < 16; ++i)
         if (dec_xmm_param_mask & (1u << i))
             st.xmm[i] = dec_make_freg(cx, i, dec_xmm_param_width[i]);
-    if (dec_ctx_solve(cx, entry, &st))
+    int solved = dec_ctx_solve(cx, entry, &st);
+    if (solved)
         dec_ctx_find_joins(cx, entry);
     if (cx->njoins)
-        dec_ctx_solve(cx, entry, &st);
+        solved = dec_ctx_solve(cx, entry, &st);
+    if (solved) {
+        DecState promote_st = st;
+        dec_ctx_promote_init(cx);
+        if (cx->promoted) {
+            for (int c = 0; c < 16; ++c) {
+                if (!(cx->promoted & (1u << c)))
+                    continue;
+                uint16_t init = promote_st.reg[c];
+                cx->preg_init[c] = (init && init != DEC_UNKNOWN) ? init : 0;
+                promote_st.reg[c] = cx->preg[c];
+            }
+            dec_ctx_solve(cx, entry, &promote_st);
+        }
+    }
     dec_ctx_collect_globals(cx);
     g_dec_ctx = cx;
     return cx;
@@ -5915,6 +6018,42 @@ static int dec_preceding_eax_zero(const CFG *cfg, const RBlock *block,
             return 1;
     }
     return 0;
+}
+
+static void dec_render_step(DecCtx *cx, DecState *s, const cs_insn *ci,
+                            const RInsn *ri, size_t idx, DCond *cond)
+{
+    uint16_t oldv[16];
+    if (cx && cx->promoted) {
+        for (int c = 0; c < 16; ++c)
+            oldv[c] = s->reg[c];
+    }
+    dec_step_insn(cx, s, ci, ri, idx, cond, 1);
+    if (!cx || !cx->promoted)
+        return;
+    for (int c = 0; c < 16; ++c) {
+        if (!(cx->promoted & (1u << c)))
+            continue;
+        uint16_t nv = s->reg[c];
+        if (nv != oldv[c] && nv && nv != DEC_UNKNOWN && nv != cx->preg[c]) {
+            Buf line = {0};
+            dec_expr_emit_prec(cx, &line, cx->preg[c], 0, 0);
+            buf_lit(&line, " = ");
+            dec_expr_emit_prec(cx, &line, nv, 0, 0);
+            buf_ch(&line, ';');
+            dec_emit_buf_line(ri->va, &line);
+            free(line.data);
+            if (cond && cond->valid && cond->kind == 1 && cond->resid == nv) {
+                cond->resid = cx->preg[c];
+                Buf tmp = {0};
+                dec_expr_emit_prec(cx, &tmp, cx->preg[c], 0, 0);
+                dec_copy_buf(cond->lhs, sizeof cond->lhs, &tmp);
+                cond->rhs[0] = 0;
+                free(tmp.data);
+            }
+        }
+        s->reg[c] = cx->preg[c];
+    }
 }
 
 static void dec_render_block(const CFG *cfg, const RBlock *block,
@@ -6108,10 +6247,10 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
             continue;
         }
         if (dec_is_cmp_or_test(ci)) {
-            dec_step_insn(cx, &env, ci, ri, idx, &cond, 1);
+            dec_render_step(cx, &env, ci, ri, idx, &cond);
             continue;
         }
-        dec_step_insn(cx, &env, ci, ri, idx, &cond, 1);
+        dec_render_step(cx, &env, ci, ri, idx, &cond);
     }
     if (block->succ_count == 1 && !block->unresolved_indirect && block->insn_count
         && (block->succ_kind[0] == 1 || block->succ_kind[0] == 3)) {
@@ -7678,6 +7817,19 @@ static void dec_prepend_local_decls(DecCtx *cx)
         l->text = nt;
     }
     dec_collect_register_decls(&extra, &nextra, &capextra);
+    for (int c = 0; c < 16; ++c) {
+        if (!(cx->promoted & (1u << c)))
+            continue;
+        Buf decl = {0};
+        buf_lit(&decl, "u64 reg_");
+        buf_lit(&decl, dec_canon_reg_names[c]);
+        buf_lit(&decl, ";");
+        buf_ch(&decl, 0);
+        if (decl.failed)
+            free(decl.data);
+        else
+            dec_append_decl(&extra, &nextra, &capextra, (char *)decl.data);
+    }
     for (size_t gi = 0; gi < cx->nglobals; ++gi) {
         const DecGlobal *g = &cx->globals[gi];
         if (!g->valid || !g->width)
@@ -7763,7 +7915,7 @@ static void dec_prepend_local_decls(DecCtx *cx)
         if (!cx->local_used[i])
             continue;
         Buf b = {0};
-        dec_put_type(&b, dec_locals[i].size);
+        dec_put_type(&b, dec_locals[i].size ? dec_locals[i].size : 1);
         buf_ch(&b, ' ');
         buf_lit(&b, "local_");
         buf_dec(&b, (uint64_t)dec_locals[i].off);
@@ -7899,6 +8051,19 @@ static void dec_fold_call_temps(void)
 static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *dcx)
 {
     (void)func_start;
+    if (dcx && dcx->promoted) {
+        for (int c = 0; c < 16; ++c) {
+            if (!(dcx->promoted & (1u << c)) || !dcx->preg_init[c])
+                continue;
+            Buf line = {0};
+            dec_expr_emit_prec(dcx, &line, dcx->preg[c], 0, 0);
+            buf_lit(&line, " = ");
+            dec_expr_emit_prec(dcx, &line, dcx->preg_init[c], 0, 0);
+            buf_ch(&line, ';');
+            sline_push(func_start, (const char *)line.data, line.len, 0, 0);
+            free(line.data);
+        }
+    }
     StructInfo si;
     if (!dec_struct_prepare(cfg, &si))
         return 0;
@@ -8305,13 +8470,12 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
                     for (int ai = 0; ai < dec_arg_count; ++ai) {
                         if (bi == arg_canon[ai]) { arg_pointer[ai] = 1; break; }
                     }
-                if (!is_lea && op->mem.index == X86_REG_INVALID
-                    && op->mem.disp != 0) {
+                if (is_lea || op->mem.index == X86_REG_INVALID) {
                     int ok = (bi == 6 && op->mem.disp < 0)
                           || (bi == 7 && op->mem.disp > -0x20001 && op->mem.disp < 0x20001);
                     if (ok) {
                         int64_t off = op->mem.disp < 0 ? -op->mem.disp : op->mem.disp;
-                        dec_local_add(off, op->size, op->mem.disp);
+                        dec_local_add(off, is_lea ? 0 : op->size, op->mem.disp);
                     }
                 }
             }

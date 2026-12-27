@@ -4539,7 +4539,7 @@ dbuf[0x800+0x404:0x800+0x40c] = bytes(range(8))
 
 # ---------------- PDB fixture ----------------
 bs = 512
-pstreams = [bytearray() for _ in range(7)]
+pstreams = [bytearray() for _ in range(9)]
 pstreams[1] += struct.pack('<III', 20000404, 0x12345678, 1) + bytes.fromhex('00112233445566778899aabbccddeeff')
 tpi_records = bytearray()
 def trec(kind, payload): tpi_records.extend(struct.pack('<HH', len(payload)+2, kind) + payload)
@@ -4566,10 +4566,20 @@ def psym(kind, payload): return struct.pack('<HH', len(payload)+2, kind) + paylo
 pstreams[6] += psym(0x110e, struct.pack('<IIH', 2, 0x20, 1) + b'main\0')
 pstreams[6] += psym(0x110d, struct.pack('<IIH', 0x74, 0x100, 1) + b'g_count\0')
 pstreams[6] += psym(0x1108, struct.pack('<I', 0x1000) + b'Vec\0')
+def dsub(kind, payload): return struct.pack('<II', kind, len(payload)) + payload
+line_payload = struct.pack('<IHHI', 0x20, 1, 0, 0x10)
+line_payload += struct.pack('<III', 0, 2, 28)
+line_payload += struct.pack('<II', 0, 0x8000000a) + struct.pack('<II', 8, 11)
+chk_payload = struct.pack('<IBB', 2, 16, 1) + b'\0'*16 + b'\0\0'
+mod_lines = dsub(0xf2, line_payload) + dsub(0xf4, chk_payload)
+pstreams[7] += mod_lines
+names_buf = b'\0\0main.c\0'
+pstreams[8] += struct.pack('<III', 0xEFFEEFFE, 1, len(names_buf)) + names_buf
 modinfo = bytearray(64)
 struct.pack_into('<H', modinfo, 4, 1); struct.pack_into('<I', modinfo, 12, 0x100)
-struct.pack_into('<I', modinfo, 16, 0x60000020); struct.pack_into('<H', modinfo, 34, 0xffff)
-struct.pack_into('<H', modinfo, 48, 1)
+struct.pack_into('<I', modinfo, 16, 0x60000020); struct.pack_into('<H', modinfo, 34, 7)
+struct.pack_into('<I', modinfo, 36, 0); struct.pack_into('<I', modinfo, 40, 0)
+struct.pack_into('<I', modinfo, 44, len(mod_lines)); struct.pack_into('<H', modinfo, 48, 1)
 modinfo += b'main.obj\0' + b'C:\\src\\main.obj\0'
 optdbg = b''.join(struct.pack('<H', x) for x in [0xffff,0xffff,0xffff,0xffff,0xffff,5,0xffff,0xffff,0xffff,0xffff,0xffff])
 dbi = bytearray(64)
@@ -4802,6 +4812,11 @@ print('generated in', out)
         assert pdbq.stdout.contains("\"kind\":\"enumerator\",\"name\":\"NEG\",\"value\":-1")
         assert pdbq.stdout.contains("\"underlying_type\":\"0x74\",\"underlying_type_name\":\"int\"")
         assert pdbq.stdout.contains("\"symbols_total\":3") && pdbq.stdout.contains("\"types_emitted\":3")
+        assert pdbq.stdout.contains("\"line_file_items\":[{\"index\":0,\"name\":\"main.c\"}]")
+        assert pdbq.stdout.contains("\"line\":10") && pdbq.stdout.contains("\"rva\":\"0x1020\"")
+        assert pdbq.stdout.contains("\"line\":11") && pdbq.stdout.contains("\"rva\":\"0x1028\"")
+        assert pdbq.stdout.contains("\"is_stmt\":true")
+        assert pdbq.stdout.contains("\"lines_total\":2") && pdbq.stdout.contains("\"lines_emitted\":2")
         let pdbf = run_rex(["pdb", pdbp.clone(), "--name", "g_", "--limit", "5"])?
         assert pdbf.status == .Code(0) && pdbf.stdout.contains("\"symbols_matched\":1")
         assert pdbf.stdout.contains("\"name\":\"g_count\"")
