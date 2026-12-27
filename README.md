@@ -11,12 +11,12 @@
   <img alt="Pre-1.0" src="https://img.shields.io/badge/status-pre--1.0-c46a00?style=flat-square">
 </p>
 
-REX gives coding agents a compact, evidence-producing static analysis engine
-for Linux x86-64 ELF binaries. The agent chooses what to investigate; REX
-performs ELF parsing, address mapping, disassembly, function/CFG discovery,
-reference indexing, DWARF inspection and heuristic pseudocode lifting, and
-returns structured, bounded results instead of dumping an entire binary into
-context.
+REX gives people and coding agents a compact, read-only static analysis engine
+for x86-64 binaries. ELF has the deepest coverage; PE32+ and thin Mach-O also
+support address mapping, disassembly, function and CFG recovery, and heuristic
+decompilation. Separate readers inspect formats such as APK and WebAssembly
+without claiming to decompile their bytecode. Results are structured and
+bounded rather than dumping an entire binary into context.
 
 REX is written in [Blood](https://github.com/anomalyco/blood) with small native
 C helpers for Capstone bindings and hot SIMD scanning paths. Static analysis
@@ -56,7 +56,7 @@ never executes the input.
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`), persistent cross-binary BSim fingerprint DBs (`bsim build`/`bsim`, `similar --db`), and FLIRT-style signatures (`sig`) with 8192-byte full-length wildcard patterns, length ranges, CRC32/tail checks, arbitrary `??` patterns, and both REXSIG3 text and native REXSIGB1 binary databases |
 | IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
-| Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with bounded value/expression recovery (args, stack slots, fields, derefs, arithmetic, call args/results), materialized multi-write locals, DWARF names/types, stripped-signature argument inference, per-line VA provenance, paged/resumable output, bulk `decompile_all`, string/immediate annotations and return casts. DecBench comparison and wrapper: [`DecBench.md`](DecBench.md), `bench/rex_decbench_wrapper.py` |
+| Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with bounded value/expression recovery (args, stack slots, fields, derefs, arithmetic, scalar SSE/floating point, division/bit ops, call args/results), materialized multi-write locals, shared-return path values, DWARF names/types, stripped-signature argument inference, per-line VA provenance, paged/resumable output, bulk `decompile_all`, string/immediate annotations and return casts. DecBench comparison and wrapper: [`DecBench.md`](DecBench.md), `bench/rex_decbench_wrapper.py` |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -125,7 +125,8 @@ is reserved for MCP messages and diagnostics go to stderr.
 
 | MCP tool | Purpose |
 |---|---|
-| `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly |
+| `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly for supported x86-64 images |
+| `detect_format`, `pe_info`, `macho_info`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info` | Format detection and bounded metadata queries; see the [support matrix](#scope-and-limits) |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
 | `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
 | `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
@@ -147,6 +148,10 @@ and `search` for server-side string/byte/symbol lookup.
 ```sh
 # Header
 ./build/rex inspect ./program --json
+./build/rex detect ./program.exe
+./build/rex pe ./program.exe
+./build/rex macho ./program.o
+./build/rex apk ./application.apk --limit 32
 
 # Address and file-offset mapping
 ./build/rex map ./program --va 0x401000 --json
@@ -532,9 +537,31 @@ see [vendor/capstone/LICENSE.TXT](vendor/capstone/LICENSE.TXT) and
 
 ## Scope and limits
 
-REX is pre-1.0 and currently focuses on read-only static analysis of
-little-endian Linux x86-64 ELF images. Static analysis never executes the
-input.
+REX runs on Linux x86-64. Static queries never execute the input. Format
+detection reports `engine_supported` for the core x86-64 engine, not for
+every query or file variant.
+
+| Input | Code analysis | Metadata CLI / MCP |
+|---|---|---|
+| Little-endian x86-64 ELF | Primary target: disassembly, CFGs, native decompilation, DWARF and ELF-specific views | `inspect` / `inspect`; `summary` / `summary` |
+| x86-64 PE32+ EXE/DLL | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; `.pdata`, imports, exports and TLS seeds; Win64 integer-register arguments | `pe` / `pe_info` |
+| Little-endian thin x86-64 Mach-O | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; symbol, stub and `LC_FUNCTION_STARTS` evidence | `macho` / `macho_info` |
+| PE32, non-x86-64 PE and other Mach-O slices | Metadata only | `pe` / `pe_info`; `macho` / `macho_info` |
+| APK, ZIP and JAR | No container or bytecode decompilation | `apk` / `apk_info`; `zip` / `zip_entries` |
+| Standalone DEX, Java class and WebAssembly | Metadata only | `dex` / `dex_info`; `class` / `java_class`; `wasm` / `wasm_info` |
+
+For PE32+ and Mach-O, `inspect`, `map`, `disasm`, `funcs`, `cfg` and
+`decompile` use image addresses, not runtime addresses or PE RVAs. Mapping
+covers sections, not the full loader layout. ELF-specific metadata queries
+such as `dynamic`, `relocs` and `dwarf` do not apply. PE PDB data, Mach-O
+object relocations, fat-slice code analysis, ARM/AArch64 lifting and bytecode
+lifting are not supported. Pseudocode is heuristic: unresolved control flow
+and unlifted instructions remain visible.
+
+ZIP and APK use `next_cursor` to resume the central-directory listing. A
+malformed directory or the 65,536-entry scan cap returns a partial page with
+`stop_reason` set to `invalid_directory` or `scan_limit`. APK summaries
+independently report `summary_partial` if their directory scan was incomplete.
 
 Persistent function-discovery cache: after `analyze` (or discovery), the full
 normalized function table and analysis counters are saved under the cache

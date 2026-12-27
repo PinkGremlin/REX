@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Format detection and bounded metadata readers for PE32/PE32+, thin/fat
+  Mach-O, APK/ZIP/JAR, DEX, Java class and WebAssembly, with matching CLI
+  and MCP queries. The metadata readers do not lift bytecode. ZIP/APK directory
+  pages distinguish malformed input and scan limits from a complete listing.
+- The x86-64 engine supports PE32+ and little-endian thin Mach-O for
+  section-backed mapping, disassembly, function discovery, CFGs, IR and
+  heuristic decompilation. PE uses Win64 integer argument registers;
+  Mach-O preserves valid address-zero function symbols. ELF-only metadata
+  commands reject those images explicitly.
+
 - Multi-evidence function discovery: relocation targets (REL/RELA data pointers), bounded aligned data/vtable pointer scans, Go `.gopclntab` function seeds with names, reloc-aware init/ctor arrays, broader prologue/tail-target validation, and `analyze` diagnostics for each evidence source (`call`/`gap`/`reloc`/`data`/`vtable`/`gopclntab` functions, seed counts, scanned data bytes, `function_bytes`, scan limits). Function cache format bumped to v2.
 - Decompiler expression/value recovery: per-function deduplicated expression arena (bounded 8,192 nodes), per-block compact value state, constant/argument/stack-slot/field/deref/arithmetic/call expression folding, call argument inference, call-temp return folding, materialized multi-write/escaped stack locals, prologue/epilogue elision, DWARF field/type casts, depth/width-aware expression rendering, and stripped-signature argument count/width inference. `rex` MCP decompile output now uses fewer register/stack temporaries and folds simple functions to `return a + b;`/`return p->x + ...;`.
 - DecBench integration: `bench/rex_decbench_wrapper.py` converts `rex mcp` JSON decompilation into DecBench-compatible `.c` + `results.json` (and optionally packages via the eval kit); `DecBench.md`/`DecBench.svg` document measured speed/memory/accuracy comparison against Ghidra 12.2/12.1 and ZWord 0.2.6 on the DecBench sample-set (x86-64 ELF scope for REX).
@@ -102,6 +112,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   on both ELF and arbitrary files.
 
 ### Changed
+
+- CET PLT stubs retain the `endbr64` entry address even when the jump uses a
+  BND prefix. Decompilation keeps stack-guard checks as guard metadata rather
+  than source branches, recovers live values at simple two-predecessor joins,
+  splits shared return blocks per path, groups switch cases that share a
+  target, and marks unlifted atomic and repeated string operations rather
+  than replacing them with ordinary writes.
+- Decompiler scalar floating-point support: `movss`/`movsd`, scalar SSE
+  arithmetic and conversions, `comi`/`ucomi` comparisons, xmm argument/return
+  inference, and `double`/`float` declarations. Added integer `div`/`idiv`
+  quotient/remainder recovery, `btc`/`btr`/`bts` bit updates, and recovered
+  switch index expressions from two-step jump-table loads.
+- Object-file ET_REL code addresses now resolve `.rela.text`/`.rel.text`
+  PC-relative targets and `.rela.rodata` jump-table entries through the
+  synthetic section layout. Fixed `xor reg,reg` zeroing from being counted as
+  an argument read in decompiler signature inference.
 
 - Kept the 150 ms benchmark gate after P2 indexing/signature/dependency work (final `bench/features.py --runs 15 --slow-runs 3`: callgraph perf 0.41 ms, refs perf 62.07 ms, fixture fast paths 0.22-0.53 ms, warmed analyze build/rex 0.34 ms; `/usr/bin/perf` index 102,883 nodes / 226,527 edges / 7,775 fingerprints / 9 pages / 17 MiB cache / ~54 MiB RSS / 1.82 s, untruncated).
 - Kept the 150 ms benchmark gate after indirect/vtable resolution and switch hardening: final `bench/features.py --runs 15 --slow-runs 3` callgraph perf ~0.40-0.48 ms, refs perf ~65-66 ms, fixture fast paths ~0.23-0.51 ms, warmed analyze build/rex ~0.3-0.5 ms; cold single-core ~144-150 ms. `/usr/bin/perf` graph index remains untruncated (102,883 nodes / 225,907 edges, ~53 MiB RSS, ~1.8 s) and uses bounded table/vtable resolution.
