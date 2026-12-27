@@ -13,6 +13,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Coverage honesty and provenance: `analyze` now reports a `coverage` block
+  with executable/covered/unexplored byte totals, unexplored ranges with
+  reasons (zero/alignment padding vs unexplored code), `discovery_status`,
+  `partial`/`partial_reasons`, `provenance`, `observed`/`inferred` and
+  `confidence`; new `coverage`/`gaps` and MCP `coverage_gaps` page through
+  unexplored ranges with continuation calls. Every native answer now carries
+  consistent provenance/confidence/partial fields when the emitter has not
+  supplied richer values.
+- Durable local artifacts and background sweep jobs: `decompile --save`
+  stores a SHA-256-identified artifact returned as `artifact_id`/`binary_id`;
+  `read-artifact` and `read-decompilation` reload it without re-opening the
+  binary; `store`/MCP `list_store` lists artifacts, jobs and cache files.
+  `sweep start|status|page|cancel` (MCP `start_sweep`, `sweep_job_status`,
+  `read_sweep_page`, `cancel_sweep`) run a detached, bounded, resumable
+  whole-binary sweep with progress, paged function results and `next_call`
+  continuations. Paged answers now include replayable `next_call` arguments.
 - Mach-O Objective-C 2.0 metadata query (`rex objc` / MCP `objc_info`):
   paginated classes with superclass resolution, instance and metaclass class
   methods (including relative method lists), ivars with resolved offsets/types,

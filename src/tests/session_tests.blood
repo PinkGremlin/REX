@@ -1,0 +1,194 @@
+namespace rex
+
+priv const SESSION_CHILD_TIMEOUT: u64 = 10_000_000_000
+
+priv fn session_run_rex(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = SESSION_CHILD_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "durable artifacts, coverage gaps and resumable sweep jobs work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-session")?
+        defer dir.close_quiet()
+        let src = dir.join("session.c")?
+        let bin = dir.join("session")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("__attribute__((noinline)) int helper(int x) { return x * 3 + 1; }\n")
+        source.push_str("int main(int argc, char **argv) { return helper(argc); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O1", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = SESSION_CHILD_TIMEOUT
+        let compiled = std.sys.Process.run_status(cc)?
+        assert compiled.status == .Code(0)
+
+        let an = session_run_rex(["analyze", bin.clone()])?
+        assert an.status == .Code(0) && an.stderr.is_empty()
+        let aj = std.json.Cursor.new(an.stdout)
+        assert aj.field("schema_version")?.as_u64()? == 1
+        assert aj.field("coverage")?.field("schema_version")?.as_u64()? == 1
+        assert aj.field("coverage")?.field("exec_bytes")?.as_str()?.starts_with("0x")
+        assert aj.field("coverage")?.field("unexplored_bytes")?.as_str()?.starts_with("0x")
+        assert aj.field("discovery_status")?.as_str()? == "partial" || aj.field("discovery_status")?.as_str()? == "complete"
+        assert aj.field("partial_reasons")?.raw()?.len() >= 2
+        assert aj.field("provenance")?.field("engine")?.as_str()? == "rex"
+        assert aj.field("provenance")?.field("query")?.as_str()? == "analyze"
+        assert aj.field("confidence")?.field("min")?.as_f64()? > 0.0
+        assert aj.field("confidence")?.field("abi_assumed_calls")?.as_u64()? == 0
+
+        let cov = session_run_rex(["coverage", bin.clone(), "--limit", "4"])?
+        assert cov.status == .Code(0) && cov.stderr.is_empty()
+        let cj = std.json.Cursor.new(cov.stdout)
+        let gaps = cj.field("unexplored_ranges_count")?.as_u64()?
+        assert cj.field("items")?.raw()?.len() >= 2
+        if gaps > 0 {
+            assert cj.field("items")?.index(0)?.field("start")?.as_str()?.starts_with("0x")
+        }
+
+        let fns = session_run_rex(["funcs", bin.clone(), "--name", "helper"])?
+        assert fns.status == .Code(0) && fns.stderr.is_empty()
+        let addr = std.json.Cursor.new(fns.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+
+        let dec = session_run_rex(["decompile", bin.clone(), "--va", move addr, "--save", "--label", "helper-view"])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        let dj = std.json.Cursor.new(dec.stdout)
+        let artifact_id = dj.field("artifact_id")?.as_str()?.clone()
+        let binary_id = dj.field("binary_id")?.as_str()?.clone()
+        assert artifact_id.starts_with("decomp-")
+        assert binary_id.len() == 64
+        assert dj.field("saved")?.as_bool()? == true
+        assert dj.field("label")?.as_str()? == "helper-view"
+        assert dj.field("partial")?.as_bool()? == true || dj.field("partial")?.as_bool()? == false
+        assert dj.field("partial_reasons")?.raw()?.len() >= 2
+        assert dj.field("confidence")?.field("min")?.as_f64()? > 0.0
+        assert dj.field("observed")?.raw()?.len() >= 2
+        assert dj.field("inferred")?.raw()?.len() >= 2
+
+        let rd = session_run_rex(["read-decompilation", artifact_id.clone()])?
+        assert rd.status == .Code(0) && rd.stderr.is_empty()
+        assert rd.stdout.contains("\"kind\":\"decompilation\"")
+        assert rd.stdout.contains("\"artifact_id\":") && rd.stdout.contains(artifact_id)
+        assert rd.stdout.contains("\"decompilation\":{")
+        assert rd.stdout.contains("\"lines\":[")
+        let ra = session_run_rex(["read-artifact", artifact_id.clone()])?
+        assert ra.status == .Code(0) && ra.stderr.is_empty()
+        assert ra.stdout.contains("\"content_is_json\":true")
+
+        let st = session_run_rex(["store", "--filter", "helper-view", "--limit", "64"])?
+        assert st.status == .Code(0) && st.stderr.is_empty()
+        assert st.stdout.contains(artifact_id)
+        assert st.stdout.contains("\"kind\":\"decompilation\"")
+
+        let sw = session_run_rex(["sweep", "start", bin.clone()])?
+        assert sw.status == .Code(0) && sw.stderr.is_empty()
+        let sj = std.json.Cursor.new(sw.stdout)
+        let job_id = sj.field("job_id")?.as_str()?.clone()
+        assert job_id.starts_with("sweep-")
+        assert sj.field("next_call")?.field("tool")?.as_str()? == "sweep_job_status"
+        assert sj.field("binary_id")?.as_str()?.len() == 64
+
+        let done = false
+        let tries: u64 = 0
+        let page_ok = false
+        while tries < 200 && !done {
+            let status = session_run_rex(["sweep", "status", job_id.clone()])?
+            assert status.status == .Code(0) && status.stderr.is_empty()
+            let statusj = std.json.Cursor.new(status.stdout)
+            let s = statusj.field("status")?.as_str()?.clone()
+            if s == "complete" {
+                done = true
+                assert statusj.field("total_functions")?.as_u64()? >= 2
+                assert statusj.field("next_call_page")?.field("tool")?.as_str()? == "read_sweep_page"
+                let page = session_run_rex(["sweep", "page", job_id.clone()])?
+                assert page.status == .Code(0) && page.stderr.is_empty()
+                let pj = std.json.Cursor.new(page.stdout)
+                assert pj.field("items")?.raw()?.len() >= 2
+                assert pj.field("count")?.as_u64()? >= 2
+                page_ok = true
+            } else if s == "failed" || s == "canceled" {
+                assert false
+            }
+            tries += 1
+        }
+        assert done && page_ok
+        let cancel = session_run_rex(["sweep", "cancel", job_id.clone()])?
+        assert cancel.status == .Code(0) && cancel.stderr.is_empty()
+        assert cancel.stdout.contains("\"cancel_requested\":false")
+
+        let bad = session_run_rex(["read-artifact", "no-such-artifact"])?
+        assert bad.status == .Code(1)
+        assert bad.stderr.contains("\"code\":\"not_found\"")
+        let badjob = session_run_rex(["sweep", "status", "sweep-missing"])?
+        assert badjob.status == .Code(1)
+        assert badjob.stderr.contains("\"code\":\"not_found\"")
+    }
+}
+
+@tag("integration")
+test "MCP exposes durable store, coverage and sweep tools" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-session-mcp")?
+        defer dir.close_quiet()
+        let src = dir.join("mcp.c")?
+        let bin = dir.join("mcp")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("__attribute__((noinline)) int twice(int x) { return x + x; }\n")
+        source.push_str("int main(void) { return twice(2); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O1", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = SESSION_CHILD_TIMEOUT
+        assert std.sys.Process.run_status(cc)?.status == .Code(0)
+        let enc = std.json.encode(bin)
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}\n")
+        wire.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+        wire.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"coverage_gaps\",\"arguments\":{\"path\":$enc,\"limit\":4}}}\n")
+        wire.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_store\",\"arguments\":{\"limit\":4}}}\n")
+        wire.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"start_sweep\",\"arguments\":{\"path\":$enc}}}\n")
+        let cmd = std.sys.command("./build/rex")
+        cmd.args = ["mcp"]
+        cmd.timeout_ns = SESSION_CHILD_TIMEOUT
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        try { child.write_all(std.bytes.Bytes.into_str(move wire) ?? "")? } catch {
+            std.sys.IoError { kind, .. } => { child.abort(); fail std.sys.io(kind, "rex mcp") },
+        }
+        let out = child.close()?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let has_cov = false
+        let has_store = false
+        let has_sweep = false
+        let has_list = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id == 2 {
+                let tools = reply.field("result")?.field("tools")?
+                while tools.next_elem()? is .Some(tool) {
+                    let n = tool.field("name")?.as_str()?
+                    if n == "coverage_gaps" { has_list = true }
+                }
+            } else if id == 3 {
+                let payload = reply.field("result")?.field("structuredContent")?
+                assert payload.field("schema_version")?.as_u64()? == 1
+                assert payload.field("items")?.raw()?.len() >= 2
+                has_cov = true
+            } else if id == 4 {
+                let payload = reply.field("result")?.field("structuredContent")?
+                assert payload.field("items")?.raw()?.len() > 2
+                has_store = true
+            } else if id == 5 {
+                let payload = reply.field("result")?.field("structuredContent")?
+                assert payload.field("job_id")?.as_str()?.starts_with("sweep-")
+                assert payload.field("binary_id")?.as_str()?.len() == 64
+                has_sweep = true
+            }
+        }
+        assert has_cov && has_store && has_sweep && has_list
+    }
+}

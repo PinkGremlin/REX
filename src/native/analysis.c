@@ -42,4 +42,5 @@
 #include "analysis/24c_wasm.inc"
 #include "analysis/24d_clr.inc"
 #include "analysis/25_pdb.inc"
+#include "analysis/26_session.inc"
 #include "analysis/13_dispatcher.inc"

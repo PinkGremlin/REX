@@ -1,7 +1,7 @@
 namespace rex
 
 priv const VERSION: str = "0.2.0"
-pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex detect FILE | rex pe FILE [--limit N] | rex coff FILE [--cursor N] [--limit N] | rex clr FILE [--name SUBSTR] [--cursor N] [--limit N] | rex pdb FILE [--name SUBSTR] [--cursor N] [--limit N] | rex {macho|objc|wasm|zip|apk} FILE [--cursor N] [--limit N] | rex {class|dex} FILE [--name SUBSTR] [--cursor N] [--limit N] | rex bytecode FILE [--name SUBSTR] [--cursor N] [--limit N] [--method NAME|--index N] [--line-limit N] | rex mcp | rex --version"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--substring] [--ignore-case] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] [--save] [--label TEXT] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex coverage FILE [--cursor N] [--limit N] | rex {store|read-artifact ID|read-decompilation ID} | rex sweep {start FILE|status JOB|page JOB [--cursor N] [--limit N]|cancel JOB} | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex detect FILE | rex pe FILE [--limit N] | rex coff FILE [--cursor N] [--limit N] | rex clr FILE [--name SUBSTR] [--cursor N] [--limit N] | rex pdb FILE [--name SUBSTR] [--cursor N] [--limit N] | rex {macho|objc|wasm|zip|apk} FILE [--cursor N] [--limit N] | rex {class|dex} FILE [--name SUBSTR] [--cursor N] [--limit N] | rex bytecode FILE [--name SUBSTR] [--cursor N] [--limit N] [--method NAME|--index N] [--line-limit N] | rex mcp | rex --version"
 pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
 
 pub fn parse_view(word: str) -> Option<View> {
@@ -102,6 +102,94 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
     }
     if end == 2 && (first == "summary" || first == "dynamic" || first == "notes" || first == "segments" || first == "ctf" || first == "core" || first == "debuginfo") {
         return print_analysis(first, arg_at(1), 0, 0, 0, "")?
+    }
+    if end >= 2 && (first == "coverage" || first == "gaps") {
+        let cursor: u64 = 0
+        let limit: u64 = 256
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--cursor" => {
+                    let .Some(c) = parse_number(value) else { std.sys.Stdio.eprintln("invalid cursor"); return 2 }
+                    cursor = c
+                },
+                "--limit" => {
+                    let .Some(n) = parse_number(value) else { std.sys.Stdio.eprintln("invalid limit"); return 2 }
+                    limit = n
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("coverage", arg_at(1), cursor, limit, 0, "")?
+    }
+    if first == "store" && end >= 1 {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let filter = ""
+        let i: u64 = 1
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--cursor" => {
+                    let .Some(c) = parse_number(value) else { std.sys.Stdio.eprintln("invalid cursor"); return 2 }
+                    cursor = c
+                },
+                "--limit" => {
+                    let .Some(n) = parse_number(value) else { std.sys.Stdio.eprintln("invalid limit"); return 2 }
+                    limit = n
+                },
+                "--filter" => { filter = value },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("store", "", cursor, limit, 0, filter)?
+    }
+    if end == 2 && (first == "read-artifact" || first == "read-decompilation") {
+        if first == "read-artifact" {
+            return print_analysis("artifact", "", 0, 0, 0, arg_at(1))?
+        }
+        return print_analysis("read-decompilation", "", 0, 0, 0, arg_at(1))?
+    }
+    if end >= 3 && first == "sweep" {
+        let sub = arg_at(1)
+        if sub == "start" && end == 3 {
+            return print_analysis("sweep-start", arg_at(2), 0, 0, 0, "")?
+        }
+        if (sub == "status" || sub == "cancel") && end == 3 {
+            let op = if sub == "status" { "sweep-status" } else { "sweep-cancel" }
+            return print_analysis(op, "", 0, 0, 0, arg_at(2))?
+        }
+        if sub == "page" && end >= 3 {
+            let cursor: u64 = 0
+            let limit: u64 = 64
+            let i: u64 = 3
+            while i < end {
+                if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+                let flag = arg_at(i)
+                let value = arg_at(i + 1)
+                match flag {
+                    "--cursor" => {
+                        let .Some(c) = parse_number(value) else { std.sys.Stdio.eprintln("invalid cursor"); return 2 }
+                        cursor = c
+                    },
+                    "--limit" => {
+                        let .Some(n) = parse_number(value) else { std.sys.Stdio.eprintln("invalid limit"); return 2 }
+                        limit = n
+                    },
+                    _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+                }
+                i += 2
+            }
+            return print_analysis("sweep-page", "", cursor, limit, 0, arg_at(2))?
+        }
+        std.sys.Stdio.eprintln(USAGE); return 2
     }
     if end >= 2 && first == "foreign" {
         let fmt = "raw"
@@ -473,19 +561,31 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         }
         let line_start: u64 = 0
         let line_limit: u64 = 8192
+        let save = false
+        let label = ""
         let i: u64 = 4
         while i < end {
-            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
             let flag = arg_at(i)
+            if flag == "--save" {
+                save = true; i += 1; continue
+            }
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
             let value = arg_at(i + 1)
             match flag {
                 "--line-start" => { line_start = std.num.parse_u64(value) ?? 0 },
                 "--line-limit" => { line_limit = std.num.parse_u64(value) ?? 0 },
+                "--label" => { label = value },
                 _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
             }
             i += 2
         }
-        return print_analysis("decompile", arg_at(1), va, line_start, line_limit, "")?
+        if !save && !label.is_empty() { save = true }
+        let artifact_arg = if !save { "" } else if label.is_empty() { "save" } else {
+            let b = std.bytes.Bytes.with_capacity(label.len() + 6)
+            b.push_str("save:"); b.push_str(label)
+            std.bytes.Bytes.into_str(move b) ?? ""
+        }
+        return print_analysis("decompile", arg_at(1), va, line_start, line_limit, artifact_arg)?
     }
     if end >= 4 && first == "callgraph" && arg_at(2) == "--va" {
         let .Some(va) = parse_va(arg_at(3)) else {
@@ -762,7 +862,7 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             }
             i += 2
         }
-        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "refs" || op == "bytes" || op == "search" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all" || op == "detect" || op == "pe" || op == "coff" || op == "clr" || op == "pdb" || op == "macho" || op == "objc" || op == "class" || op == "wasm" || op == "zip" || op == "apk" || op == "dex" || op == "bytecode" || op == "bytecodemethod"
+        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "refs" || op == "bytes" || op == "search" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all" || op == "detect" || op == "pe" || op == "coff" || op == "clr" || op == "pdb" || op == "macho" || op == "objc" || op == "class" || op == "wasm" || op == "zip" || op == "apk" || op == "dex" || op == "bytecode" || op == "bytecodemethod" || op == "store" || op == "artifact" || op == "read-decompilation" || op == "sweep-start" || op == "sweep-status" || op == "sweep-cancel" || op == "sweep-page" || op == "coverage" || op == "gaps"
         if !allowed { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_query", message: "operation is not in the read-only query capability set" })); return 2 }
         return print_analysis(op, path, a, b, c, qname)?
     }

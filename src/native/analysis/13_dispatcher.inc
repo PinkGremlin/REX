@@ -69,6 +69,10 @@ static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
     const char *reason = g_timed_out ? "timeout" : st->scan_limited ? "scan_limit" :
                          st->decoder_error ? "decoder_error" : "complete";
     buf_json_cstr(out, reason, strlen(reason));
+    SessionCoverage cov;
+    session_coverage_collect(&cov, 64);
+    session_emit_coverage_summary(out, &first, &cov, st);
+    session_coverage_free(&cov);
     buf_ch(out, '}');
 }
 
@@ -102,6 +106,8 @@ static int emit_analyze_query(Buf *out)
 
 static int finish_output(uint8_t *out, size_t out_cap, int32_t *result)
 {
+    session_append_answer_metadata();
+    session_append_next_call();
     if (g_out.failed)
         return AN_ERR_OOM;
     if ((uint64_t)g_out.len > 0x7fffffffu)
@@ -127,6 +133,56 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
 {
     if (!op || op_len == 0)
         return AN_ERR_ARGS;
+    session_begin_query(op, op_len);
+    session_remember_request(path, path_len, a, b, c, name, name_len);
+    if (op_len == 5 && memcmp(op, "store", 5) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_store_query(&g_out, a, b ? b : 64, name, name_len);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 8 && memcmp(op, "artifact", 8) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_artifact_read_query(&g_out, name, name_len, 0);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 18 && memcmp(op, "read-decompilation", 18) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_artifact_read_query(&g_out, name, name_len, 1);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 12 && memcmp(op, "sweep-status", 12) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_sweep_status_query(&g_out, name, name_len);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 12 && memcmp(op, "sweep-cancel", 12) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_sweep_cancel_query(&g_out, name, name_len);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 10 && memcmp(op, "sweep-page", 10) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_sweep_page_query(&g_out, name, name_len, a, b ? b : SESSION_JOB_PAGE_SIZE);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
     if (op_len == 8 && memcmp(op, "demangle", 8) == 0) {
         buf_reset(&g_out);
         Buf dm = {0};
@@ -237,6 +293,8 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
                     : analysis_open(path, path_len);
     if (rc != AN_OK)
         return rc;
+    if (G.image_format != IMAGE_FMT_NONE)
+        session_note_image_open();
     if ((op_len == 13 && !memcmp(op, "image-inspect", 13))
         || (op_len == 9 && !memcmp(op, "image-map", 9))
         || (op_len == 12 && !memcmp(op, "image-disasm", 12))) {
@@ -561,6 +619,32 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = emit_decompile_query(&g_out, a, b, c);
         if (rc != AN_OK)
             return rc;
+        if (name_len > 0) {
+            const uint8_t *label = name;
+            size_t label_len = name_len;
+            if (label_len >= 5 && memcmp(label, "save:", 5) == 0) {
+                label += 5;
+                label_len -= 5;
+            } else if (label_len == 4 && memcmp(label, "save", 4) == 0) {
+                label = NULL;
+                label_len = 0;
+            }
+            if (!session_attach_decompile_artifact(&g_out, a, label, label_len))
+                return AN_ERR_IO;
+        }
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 11 && memcmp(op, "sweep-start", 11) == 0) {
+        rc = emit_sweep_start_query(&g_out, a, b);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if ((op_len == 8 && memcmp(op, "coverage", 8) == 0)
+        || (op_len == 4 && memcmp(op, "gaps", 4) == 0)) {
+        rc = emit_coverage_query(&g_out, a, b ? b : 256);
+        if (rc != AN_OK) return rc;
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
