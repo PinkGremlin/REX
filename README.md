@@ -139,7 +139,7 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly for supported x86-64 images |
 | `detect_format`, `pe_info`, `macho_info`, `objc_info`, `coff_info`, `clr_info`, `pdb_info`, `archive_members`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, Windows/Mach-O/container metadata, Objective-C metadata, PDB/CLR/COFF analysis, archive/package catalogs and bytecode listing/disassembly/CFG/pseudocode |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
-| `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
+| `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Format-native metadata model for ELF, PE and Mach-O (hardening, sections/segments, relocations, imports/exports/dylibs, notes/debug directory, resolved PLT stubs) |
 | `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
 | `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
 | `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
@@ -591,15 +591,22 @@ every query or file variant.
 
 For PE and Mach-O, `inspect`, `map`, `disasm`, `funcs`, `cfg` and
 `decompile` use image addresses, not runtime addresses or PE RVAs. Mapping
-covers sections, not the full loader layout. ELF-specific metadata queries
-such as `dynamic`, `relocs` and `dwarf` do not apply. Standalone PDB line/type
-queries use PE RVAs (`address_space:"rva"`); PE files do not automatically
-load adjacent PDBs. Mach-O catalog views, deep metadata and `objc` evaluate the
+covers sections, not the full loader layout. `summary`, `segments`, `relocs`,
+`dynamic`, `notes`, `line`, `inline`, `debuginfo`, `resolve`, `deps`, `go`,
+`dwarf`, `btf`, `ctf`, `core` and the catalog views provide format-native
+results for PE and Mach-O instead of rejecting the format: PE exposes
+imports/delay imports/exports, base relocations, debug/PDB metadata, IAT slot
+addresses and adjacent PDB line lookup; Mach-O exposes segments/sections,
+dylibs, load commands, dyld bind/chained imports, export tries, relocations,
+UUID/build/source versions and code-signature/encryption metadata. Standalone
+PDB line/type queries use PE RVAs (`address_space:"rva"`), and PE `line` /
+`debuginfo` optionally inspect an adjacent PDB with the stored filename or
+matching stem. Mach-O catalog views, deep metadata and `objc` evaluate the
 first fat slice; `objc` decodes Objective-C 2.0 classes/methods/ivars/
 properties/protocols/categories/selectors with bounded output, relative method
-lists and chained-fixup pointers inside `__objc_*` sections. Mach-O object
-section relocation tables, PDB local/scope/type-server tables and full
-source-level lifting for unsupported architectures remain out of scope.
+lists and chained-fixup pointers inside `__objc_*` sections. PDB
+local/scope/type-server tables and full source-level lifting for unsupported
+architectures remain out of scope.
 Pseudocode is heuristic: unresolved control flow, unsupported instructions and
 truncated or malformed bytecode remain explicitly marked rather than guessed.
 
@@ -735,7 +742,7 @@ Go type/pclntab tables are not parsed.
 Not included in v0.2.0: live process attach, process-memory writes and broad
 runtime instrumentation (deferred to v0.3.0), zstd-compressed DWARF decoding
 (reported explicitly as unsupported), full PDB local/scope/type-server tables,
-Mach-O section relocation tables, exhaustive multi-slice fat-binary analysis,
+exhaustive multi-slice fat-binary analysis,
 Swift runtime metadata and compiler-exact C recovery. Objective-C 2.0 metadata
 is exposed through `objc`/`objc_info` (first fat slice, bounded pages);
 Mach-O pointer fields are decoded through chained fixups for `__objc_*`

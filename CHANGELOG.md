@@ -7,6 +7,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Format-uniform PE and Mach-O queries: `summary`, `segments`, `relocs`,
+  `dynamic`, `notes`, `line`, `inline`, `debuginfo`, `resolve`, `deps`, `go`,
+  `dwarf`, `btf`, `ctf` and `core` now return format-native structured results
+  for PE32/PE32+ and Mach-O (thin/fat, 32/64) instead of rejecting the format.
+  PE coverage includes header/security/hardening summary, section segments,
+  paginated base relocations, imports/delay imports/exports/TLS callbacks/bound
+  imports, Rich/resources/version/manifest/debug/PDB/security notes, IAT slot
+  addresses in `resolve`/`deps`, adjacent PDB line lookup and structured
+  no-data reasons for absent DWARF/BTF/CTF/Go/core metadata. Mach-O coverage
+  includes load-command/segment/section/dylib metadata, paginated
+  `LC_DYSYMTAB` relocations, dyld bind/chained-fixup imports with slot
+  addresses, export-trie totals, UUID/build/source/code-signature/encryption
+  notes, dylib dependency metadata and structured line/inline/debuginfo views.
+  The dispatcher's blanket PE/Mach-O `unsupported_format` gate is removed;
+  ELF query paths and schemas are unchanged, and `emu` continues through the
+  existing emulator dispatcher.
+- MCP `browse_elf` and CLI catalog views now fall back to format-native
+  `image-sections`/`image-symbols`/`image-imports`/`image-functions` pages for
+  PE and Mach-O while preserving ELF cursor/limit/name semantics. Added native
+  regression coverage for PE/Mach-O uniform queries, pagination/filtering,
+  adjacent PDB lines, Go/BTF/CTF section parsing, fat Mach-O slices and CLI/MCP
+  parity.
+
 ### Fixed
 
 - `go` and MCP `go_symbols` now advance past the second page, including when filtering by name.
