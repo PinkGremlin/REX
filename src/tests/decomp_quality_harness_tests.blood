@@ -1,0 +1,147 @@
+namespace rex
+
+priv const DQ_TIMEOUT: u64 = 30_000_000_000
+
+priv fn dq_probe_toolchain() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let py = std.sys.command("python3")
+    py.args = [
+        "-c",
+        "import shutil,sys; sys.exit(0 if (shutil.which('clang') or shutil.which('gcc')) else 3)",
+    ]
+    py.timeout_ns = DQ_TIMEOUT
+    let out = std.sys.Process.run_status(py)?
+    out.status == .Code(0)
+}
+
+@tag("integration")
+test "decompilation quality harness quick mode reports readability metrics and gates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-dq")?
+        defer dir.close_quiet()
+        let available: bool = try {
+            dq_probe_toolchain()?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if available {
+            let json_path = dir.join("dq.json")?
+            let md_path = dir.join("dq.md")?
+            let run = std.sys.command("python3")
+            run.args = [
+                "bench/decomp_quality.py", "--quick", "--runs", "2",
+                "--json", json_path.clone(), "--markdown", md_path.clone(),
+            ]
+            run.timeout_ns = DQ_TIMEOUT
+            let out = std.sys.Process.run_status(run)?
+            assert out.status == .Code(0) && out.stderr.is_empty()
+            assert out.stdout.contains("REX decompilation quality evaluation")
+
+            let text = std.sys.Fs.read_text(json_path)?
+            let j = std.json.Cursor.new(text)
+            assert j.field("schema_version")?.as_u64()? == 1
+            assert j.field("mode")?.as_str()? == "quick"
+            assert j.field("runs")?.as_u64()? == 2
+            assert j.field("timing")?.as_bool()? == false
+
+            let counts = j.field("counts")?
+            assert counts.field("cases")?.as_u64()? >= 1
+            assert counts.field("functions_evaluated")?.as_u64()? > 0
+            assert counts.field("line_rows")?.as_u64()? > 0
+            assert counts.field("compile_checked_functions")?.as_u64()? > 0
+            assert counts.field("determinism_checks")?.as_u64()? > 0
+            assert counts.field("decompile_all_items")?.as_u64()? > 0
+
+            let metrics = j.field("metrics")?
+            assert metrics.field("target_found_rate")?.as_f64()? >= 0.95
+            assert metrics.field("pseudocode_success_rate")?.as_f64()? >= 0.95
+            assert metrics.field("decompile_all_success_rate")?.as_f64()? >= 0.98
+            assert metrics.field("argument_completeness")?.as_f64()? >= 0.90
+            assert metrics.field("unresolved_call_rate")?.as_f64()? <= 0.35
+            assert metrics.field("type_coverage")?.as_f64()? >= 0.85
+            assert metrics.field("goto_label_rate")?.as_f64()? <= 0.15
+            assert metrics.field("unreachable_label_rate")?.as_f64()? <= 0.20
+            assert metrics.field("duplication_rate")?.as_f64()? <= 0.15
+            assert metrics.field("block_duplication_rate")?.as_f64()? <= 0.10
+            assert metrics.field("machine_identifier_rate")?.as_f64()? <= 0.55
+            assert metrics.field("cryptic_local_identifier_rate")?.as_f64()? <= 0.20
+            assert metrics.field("prototype_presence_rate")?.as_f64()? >= 0.95
+            assert metrics.field("declaration_presence_rate")?.as_f64()? >= 0.90
+            assert metrics.field("declaration_syntax_valid_rate")?.as_f64()? >= 0.95
+            assert metrics.field("duplicate_declaration_rate")?.as_f64()? <= 0.05
+            assert metrics.field("unsupported_rate")?.as_f64()? <= 0.03
+            assert metrics.field("line_provenance_coverage")?.as_f64()? >= 1.0
+            assert metrics.field("line_confidence_coverage")?.as_f64()? >= 1.0
+            assert metrics.field("line_provenance_confidence_coverage")?.as_f64()? >= 1.0
+            assert metrics.field("verification_failure_rate")?.as_f64()? <= 0.30
+            assert metrics.field("determinism_rate")?.as_f64()? >= 1.0
+            assert metrics.field("structural_check_rate")?.as_f64()? >= 0.90
+            assert metrics.field("compile_check_rate")?.as_f64()? >= 0.85
+
+            let latency = j.field("latency")?
+            assert latency.field("samples")?.as_u64()? > 0
+            assert latency.field("bucket")?.as_str()?.len() > 0
+            assert latency.field("budget_ms")?.as_f64()? > 0.0
+            assert latency.opt_field("median_ms")? is .None
+
+            let breakdown = j.field("breakdown")?
+            assert breakdown.field("arch")?.field("x86_64")?.field("cases")?.as_u64()? >= 1
+            assert breakdown.field("format")?.field("ELF")?.field("cases")?.as_u64()? >= 1
+            assert breakdown.field("compiler")?.field("clang")?.field("cases")?.as_u64()? >= 1
+            assert breakdown.field("optimization")?.field("O1")?.field("cases")?.as_u64()? >= 1
+
+            let gates = j.field("gates")?
+            let gate_count: u64 = 0
+            let saw_latency_gate = false
+            while gates.next_elem()? is .Some(gate) {
+                assert gate.field("passed")?.as_bool()? == true
+                if gate.field("name")?.as_str()? == "latency_per_decompile_ms" {
+                    assert gate.opt_field("value")? is .None
+                    assert gate.field("value_bucket")?.as_str()?.len() > 0
+                    saw_latency_gate = true
+                }
+                gate_count += 1
+            }
+            assert gate_count >= 20 && saw_latency_gate
+
+            let cases = j.field("cases")?
+            let case_count: u64 = 0
+            while cases.next_elem()? is .Some(item) {
+                if case_count == 0 {
+                    assert item.field("format")?.as_str()? == "ELF"
+                    assert item.field("arch")?.as_str()? == "x86_64"
+                    assert item.field("targets_decompiled")?.as_u64()? > 0
+                }
+                case_count += 1
+            }
+            assert case_count >= 1
+
+            let md = std.sys.Fs.read_text(md_path)?
+            assert md.contains("Aggregate readability metrics")
+            assert md.contains("Category breakdown")
+            assert md.contains("machine_identifier_rate")
+            assert md.contains("All regression gates passed.")
+
+            let fail_path = dir.join("dq-fail.json")?
+            let fail_run = std.sys.command("python3")
+            fail_run.args = [
+                "bench/decomp_quality.py", "--quick", "--runs", "1",
+                "--json", fail_path.clone(),
+                "--threshold", "machine_identifier_rate=0.0",
+            ]
+            fail_run.timeout_ns = DQ_TIMEOUT
+            let fail_out = std.sys.Process.run_status(fail_run)?
+            assert fail_out.status == .Code(1)
+            let fail_text = std.sys.Fs.read_text(fail_path)?
+            let fj = std.json.Cursor.new(fail_text)
+            let fgates = fj.field("gates")?
+            let saw_failure = false
+            while fgates.next_elem()? is .Some(gate) {
+                if gate.field("name")?.as_str()? == "machine_identifier_rate" {
+                    assert gate.field("passed")?.as_bool()? == false
+                    saw_failure = true
+                }
+            }
+            assert saw_failure
+        }
+    }
+}
