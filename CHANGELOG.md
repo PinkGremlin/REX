@@ -9,6 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Held-out decompiler fidelity evaluation (`bench/fidelity.py`,
+  `bench/EVALUATION.md`): generates local ELF/PE fixtures across available
+  compilers/languages/optimisations, measures argument completeness,
+  unresolved-call rate, type coverage, structural quality (gotos/unstructured
+  edges/duplicates), lift coverage and unsupported rate, verification
+  failures, determinism, format-query success and decompile/emulation
+  consistency; supports `--quick`, `--runs`, JSON/markdown output, per-gate
+  thresholds and nonzero exit on regression gates. New conditional
+  `eval_harness_tests.blood` covers quick-mode metrics and forced gate failure.
 - Semantic IR and lifting quality layer: x86-64 instruction lift
   classification with per-row full/partial/unsupported status, confidence,
   assumptions and aggregate `lift_coverage` (including unsupported mnemonic

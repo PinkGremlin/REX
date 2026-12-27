@@ -502,9 +502,18 @@ Run the comparison harness and profiler yourself:
 ```sh
 python3 bench/run.py --runs 3
 python3 bench/features.py --runs 15 --slow-runs 3
+python3 bench/fidelity.py --quick
 blood build --release --symbols -o build/rex-profile
 python3 bench/profile.py --target /usr/lib/libLLVM.so.23.1 --view strings --view symbols --limit 4096
 ```
+
+`bench/fidelity.py` is the held-out decompiler fidelity and regression gate:
+it builds a local multi-language/multi-optimisation ELF/PE corpus and measures
+argument completeness, unresolved-call rate, type coverage, structural
+quality, lift coverage/unsupported rate, verification failures, determinism,
+format-query parity and decompile/emulation consistency. See
+[`bench/EVALUATION.md`](bench/EVALUATION.md) for metric definitions and gate
+thresholds.
 
 `bench/profile.py` wraps `rex mcp` in `perf record` and `perf stat` and saves
 symbol-level samples and hardware counters under `bench/results/`. On hosts
