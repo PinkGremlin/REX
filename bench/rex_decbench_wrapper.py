@@ -225,6 +225,44 @@ def convert_decompile(result: dict, addr: int) -> tuple[str, str, list[dict]] | 
     return name, defn, lines
 
 
+def convert_variables(result: dict) -> list[dict]:
+    """Return structured variable metadata compatible with DecBench backends.
+
+    REX exposes parameters and materialized stack locals with explicit native
+    argument indices and stack offsets. This keeps type matching anchored to
+    recovered evidence instead of re-parsing C declarations from text.
+    """
+    raw = result.get("variables")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        typ = item.get("type")
+        if not isinstance(name, str) or not isinstance(typ, str):
+            continue
+        kind_raw = item.get("kind")
+        kind = "arg" if kind_raw == "param" else "stack"
+        entry: dict = {
+            "name": name,
+            "type": map_rex_types(typ),
+            "kind": kind,
+        }
+        arg_index = item.get("arg_index")
+        if isinstance(arg_index, int):
+            entry["arg_index"] = arg_index
+        stack_offset = item.get("stack_offset")
+        if isinstance(stack_offset, int):
+            entry["stack_offset"] = stack_offset
+        size = item.get("size")
+        if isinstance(size, int) and size > 0:
+            entry["size"] = size
+        out.append(entry)
+    return out
+
+
 def decompile_binary(
     rex_bin: Path,
     binary_path: Path,
