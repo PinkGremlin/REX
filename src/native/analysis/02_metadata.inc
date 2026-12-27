@@ -776,9 +776,10 @@ static void version_for(uint32_t sym_index, int *has, const uint8_t **str, size_
         for (uint64_t n = 0; n < V.verdef_count && at + 20 <= V.verdef_size; ++n) {
             const uint8_t *p = V.verdef + at;
             uint32_t ndx = rex_rd16(p + 4) & 0x7fffu;
-            uint32_t name = rex_rd32(p + 12);
+            uint32_t aux = rex_rd32(p + 12);
             uint32_t next = rex_rd32(p + 16);
-            if (ndx == ver) {
+            if (ndx == ver && at + aux + 4 <= V.verdef_size) {
+                uint32_t name = rex_rd32(V.verdef + at + aux);
                 str_at(V.strtab, (size_t)V.strsz, name, str, len);
                 *has = 1;
                 return;

@@ -1561,6 +1561,232 @@ test "decompile pagination, cfg paging, callers and string annotations work" {
 }
 
 @tag("integration")
+test "CFG-aware references, task graph, similarity and wildcard signatures work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-suite")?
+        defer dir.close_quiet()
+        let src = dir.join("suite.c")?
+        let bin = dir.join("suite")?
+        let db = dir.join("wild.sig")?
+        let code = std.bytes.Bytes.new()
+        code.push_str("volatile int sink = 3;\n")
+        code.push_str("__attribute__((noinline)) int target_fn(void){return sink + 7;}\n")
+        code.push_str("__attribute__((noinline)) int call_fn(void){return target_fn();}\n")
+        code.push_str("__attribute__((noinline)) int switch_fn(int x){switch(x){case 0:return 11;case 1:return 23;case 2:return 5;case 3:return 42;case 4:return 99;default:return -1;}}\n")
+        code.push_str("const char marker_text[] = \"graph-string-marker\";\n")
+        code.push_str("__attribute__((noinline)) int use_marker(int i){return marker_text[i];}\n")
+        code.push_str("__attribute__((noinline)) int alpha(int x){int s=0; for(int i=0;i<x;i++) s += i*3+1; return s;}\n")
+        code.push_str("__attribute__((noinline)) int beta(int x){int s=0; for(int i=0;i<x;i++) s += i*3+1; return s;}\n")
+        code.push_str("__attribute__((noinline)) int gamma(int x){return x ? alpha(x-1)+7 : 0;}\n")
+        code.push_str("int main(int argc, char **argv){return call_fn()+use_marker(argc)+alpha(argc)+beta(argc)+gamma(argc);}\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move code))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-no-pie", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let fq = run_rex(["funcs", bin.clone(), "--name", "target_fn"])?
+        assert fq.status == .Code(0) && fq.stderr.is_empty()
+        let target_addr = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let aq = run_rex(["funcs", bin.clone(), "--name", "alpha"])?
+        let alpha_addr = std.json.Cursor.new(aq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+
+        let refs = run_rex(["refs", bin.clone(), "--va", target_addr.clone(), "--limit", "16"])?
+        assert refs.status == .Code(0) && refs.stderr.is_empty()
+        let rj = std.json.Cursor.new(refs.stdout)
+        assert rj.field("target_kind")?.as_str()? == "function"
+        let ritems = rj.field("items")?
+        let saw_call = false
+        while ritems.next_elem()? is .Some(item) {
+            let role = item.field("role")?.as_str()?
+            if role != "call" && role != "tail_call" { continue }
+            assert item.field("validated")?.as_bool()? == true
+            assert item.field("target_kind")?.as_str()? == "function"
+            if item.field("function_name")?.as_str()? == "call_fn" { saw_call = true }
+        }
+        assert saw_call
+
+        let sq = run_rex(["search", bin.clone(), "--string", "graph-string-marker", "--limit", "1"])?
+        assert sq.status == .Code(0) && sq.stderr.is_empty()
+        let str_off = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("file_offset")?.as_str()?
+        let mq = run_rex(["map", bin.clone(), "--offset", str_off])?
+        assert mq.status == .Code(0) && mq.stderr.is_empty()
+        let str_va = std.json.Cursor.new(mq.stdout).field("va")?.as_str()?
+        let sref = run_rex(["refs", bin.clone(), "--va", str_va.clone(), "--limit", "16"])?
+        assert sref.status == .Code(0) && sref.stderr.is_empty()
+        let srj = std.json.Cursor.new(sref.stdout)
+        assert srj.field("target_kind")?.as_str()? == "string"
+        assert srj.field("target_name")?.as_str()?.contains("graph-string-marker")
+        let sritems = srj.field("items")?
+        let saw_data = false
+        while sritems.next_elem()? is .Some(item) {
+            if item.field("role")?.as_str()? == "data_reference" {
+                assert item.field("validated")?.as_bool()? == true
+                saw_data = true
+            }
+        }
+        assert saw_data
+
+        let ix1 = run_rex(["index", bin.clone()])?
+        assert ix1.status == .Code(0) && ix1.stderr.is_empty()
+        let ij1 = std.json.Cursor.new(ix1.stdout)
+        assert ij1.field("nodes")?.as_u64()? > 0
+        assert ij1.field("edges")?.as_u64()? > 0
+        assert ij1.field("functions")?.as_u64()? >= 6
+        assert ij1.field("strings")?.as_u64()? >= 1
+        let ix2 = run_rex(["index", bin.clone()])?
+        assert ix2.status == .Code(0) && ix2.stderr.is_empty()
+        assert std.json.Cursor.new(ix2.stdout).field("cache_hit")?.as_bool()? == true
+
+        let gq = run_rex(["graph", bin.clone(), "--va", alpha_addr.clone(), "--limit", "32"])?
+        assert gq.status == .Code(0) && gq.stderr.is_empty()
+        let gj = std.json.Cursor.new(gq.stdout)
+        assert gj.field("kind")?.as_str()? == "function"
+        assert gj.field("name")?.as_str()? == "alpha"
+        let incoming = gj.field("incoming")?
+        let saw_in = false
+        while incoming.next_elem()? is .Some(edge) {
+            if edge.field("role")?.as_str()? == "call" && edge.field("target_kind")?.as_str()? == "function" {
+                saw_in = true
+            }
+        }
+        assert saw_in
+        let gl = run_rex(["graph", bin.clone(), "--kind", "string", "--limit", "16"])?
+        assert gl.status == .Code(0) && gl.stderr.is_empty()
+        let gli = std.json.Cursor.new(gl.stdout).field("items")?
+        let saw_str = false
+        while gli.next_elem()? is .Some(item) {
+            if item.field("name")?.as_str()?.contains("graph-string-marker") {
+                assert item.field("kind")?.as_str()? == "string"
+                saw_str = true
+            }
+        }
+        assert saw_str
+
+        let sim = run_rex(["similar", bin.clone(), "--va", alpha_addr, "--limit", "8"])?
+        assert sim.status == .Code(0) && sim.stderr.is_empty()
+        let simj = std.json.Cursor.new(sim.stdout)
+        assert simj.field("target")?.field("name")?.as_str()? == "alpha"
+        let sitems = simj.field("items")?
+        let beta_score: u64 = 0
+        let gamma_score: u64 = 0
+        while sitems.next_elem()? is .Some(item) {
+            if item.field("name")?.as_str()? == "beta" {
+                beta_score = item.field("score")?.as_u64()?
+            }
+            if item.field("name")?.as_str()? == "gamma" {
+                gamma_score = item.field("score")?.as_u64()?
+            }
+        }
+        assert beta_score >= 800
+        assert gamma_score < beta_score
+
+        let sfq = run_rex(["funcs", bin.clone(), "--name", "switch_fn"])?
+        assert sfq.status == .Code(0) && sfq.stderr.is_empty()
+        let sw_addr = std.json.Cursor.new(sfq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let scfg = run_rex(["cfg", bin.clone(), "--va", sw_addr, "--limit", "32"])?
+        assert scfg.status == .Code(0) && scfg.stderr.is_empty()
+        let blocks = std.json.Cursor.new(scfg.stdout).field("blocks")?
+        let case_va = ""
+        while blocks.next_elem()? is .Some(block) {
+            let edges = block.field("edges")?
+            while edges.next_elem()? is .Some(edge) {
+                if edge.field("kind")?.as_str()? == "jump_table" && case_va.is_empty() {
+                    case_va = edge.field("target")?.as_str()?
+                }
+            }
+        }
+        assert !case_va.is_empty()
+        let swref = run_rex(["refs", bin.clone(), "--va", case_va, "--limit", "8"])?
+        assert swref.status == .Code(0) && swref.stderr.is_empty()
+        let switems = std.json.Cursor.new(swref.stdout).field("items")?
+        let saw_switch = false
+        while switems.next_elem()? is .Some(item) {
+            if item.field("role")?.as_str()? == "switch_table" {
+                assert item.field("kind")?.as_str()? == "switch_table"
+                assert item.field("validated")?.as_bool()? == true
+                assert item.field("table")?.as_str()?.starts_with("0x")
+                saw_switch = true
+            }
+        }
+        assert saw_switch
+
+        let wild = std.bytes.Bytes.new()
+        wild.push_str("* 4 ?? ?? ?? ?? wildcard_any\n")
+        std.sys.Fs.write(db, std.bytes.Bytes.into_vec(move wild))?
+        let wm = run_rex(["sig", "match", bin, "--db", db, "--limit", "4"])?
+        assert wm.status == .Code(0) && wm.stderr.is_empty()
+        let witems = std.json.Cursor.new(wm.stdout).field("items")?
+        let saw_wild = false
+        while witems.next_elem()? is .Some(item) {
+            if item.field("matched_name")?.as_str()? == "wildcard_any" { saw_wild = true }
+        }
+        assert saw_wild
+    }
+}
+
+@tag("integration")
+test "shared library dependencies and versioned imports resolve" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-deps")?
+        defer dir.close_quiet()
+        let dirpath = dir.join(".")?
+        let dep_src = dir.join("dep.c")?
+        let main_src = dir.join("main.c")?
+        let ver = dir.join("ver.map")?
+        let lib = dir.join("libdep.so")?
+        let app = dir.join("app")?
+        let a = std.bytes.Bytes.new()
+        a.push_str("int dep_func(int x){return x*7+1;}\n")
+        std.sys.Fs.write(dep_src, std.bytes.Bytes.into_vec(move a))?
+        let b = std.bytes.Bytes.new()
+        b.push_str("int dep_func(int); int main(void){return dep_func(3);}\n")
+        std.sys.Fs.write(main_src, std.bytes.Bytes.into_vec(move b))?
+        let v = std.bytes.Bytes.new()
+        v.push_str("VERS_1.0 { global: dep_func; local: *; };\n")
+        std.sys.Fs.write(ver, std.bytes.Bytes.into_vec(move v))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-shared", "-fPIC", "-Wl,--version-script=${ver}", "-Wl,-soname,libdep.so", "-o", lib.clone(), dep_src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let lk = std.sys.command("clang")
+        lk.args = ["-o", app.clone(), main_src.clone(), "-L", dirpath, "-ldep", "-Wl,-rpath,${dirpath}"]
+        lk.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(lk)?).status == .Code(0)
+
+        let deps = run_rex(["deps", app.clone(), "--limit", "8"])?
+        assert deps.status == .Code(0) && deps.stderr.is_empty()
+        let dj = std.json.Cursor.new(deps.stdout)
+        let ditem = dj.field("items")?
+        let found_dep = false
+        while ditem.next_elem()? is .Some(item) {
+            if item.field("name")?.as_str()? == "libdep.so" {
+                assert item.field("found")?.as_bool()? == true
+                assert item.field("valid")?.as_bool()? == true
+                assert item.field("soname")?.as_str()? == "libdep.so"
+                found_dep = true
+            }
+        }
+        assert found_dep
+
+        let res = run_rex(["resolve", app.clone(), "--name", "dep_func", "--limit", "4"])?
+        assert res.status == .Code(0) && res.stderr.is_empty()
+        let ritems = std.json.Cursor.new(res.stdout).field("items")?
+        let saw = false
+        while ritems.next_elem()? is .Some(item) {
+            if item.field("name")?.as_str()? != "dep_func" { continue }
+            assert item.field("resolved")?.as_bool()? == true
+            assert item.field("library")?.as_str()? == "libdep.so"
+            assert item.field("version_required")?.as_str()? == "VERS_1.0"
+            assert item.field("version_found")?.as_str()? == "VERS_1.0"
+            assert item.field("version_matched")?.as_bool()? == true
+            saw = true
+        }
+        assert saw
+    }
+}
+
+@tag("integration")
 test "wstrings and raw substring search work on non-ELF files" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-wstrings")?
@@ -1675,6 +1901,11 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"demangle\",\"arguments\":{\"name\":\"_ZN3Foo3barEi\"}",
             "\"name\":\"signatures\",\"arguments\":{\"path\":$encoded,\"mode\":\"make\",\"limit\":4}",
             "\"name\":\"inline\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"dependencies\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"resolve_imports\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"similar_functions\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"build_index\",\"arguments\":{\"path\":$encoded}",
+            "\"name\":\"reference_graph\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
         ]
         for i in 0..calls.len() {
             wire.push(frame(3 + i, "tools/call", calls[i], true))
@@ -1705,6 +1936,11 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("vtables")
                 assert list.contains("demangle")
                 assert list.contains("inline")
+                assert list.contains("dependencies")
+                assert list.contains("resolve_imports")
+                assert list.contains("similar_functions")
+                assert list.contains("build_index")
+                assert list.contains("reference_graph")
                 seen_tools = true
             } else if id >= 3 {
                 let result = reply.field("result")?

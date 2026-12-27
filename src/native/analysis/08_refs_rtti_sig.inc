@@ -41,6 +41,362 @@ static const RexSec *section_for_va(uint64_t va)
     return NULL;
 }
 
+enum {
+    TGT_UNKNOWN = 0,
+    TGT_FUNCTION,
+    TGT_CODE,
+    TGT_STRING,
+    TGT_GLOBAL,
+    TGT_TYPEINFO,
+    TGT_TYPE_NAME,
+    TGT_VTABLE,
+    TGT_RODATA,
+    TGT_DATA,
+    TGT_BSS,
+};
+
+typedef struct {
+    uint8_t kind;
+    const uint8_t *name;
+    size_t name_len;
+} TargetInfo;
+
+static const char *target_kind_str(uint8_t kind)
+{
+    switch (kind) {
+    case TGT_FUNCTION: return "function";
+    case TGT_CODE: return "code";
+    case TGT_STRING: return "string";
+    case TGT_GLOBAL: return "global";
+    case TGT_TYPEINFO: return "typeinfo";
+    case TGT_TYPE_NAME: return "type_name";
+    case TGT_VTABLE: return "vtable";
+    case TGT_RODATA: return "rodata";
+    case TGT_DATA: return "data";
+    case TGT_BSS: return "bss";
+    default: return "unknown";
+    }
+}
+
+static int xref_read_printable_string(uint64_t va, const uint8_t **str, size_t *len)
+{
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(va, &off, &avail) || avail < 4)
+        return 0;
+    const uint8_t *p = G.map + off;
+    size_t max = avail < 512 ? (size_t)avail : 512;
+    size_t n = 0;
+    while (n < max && p[n] && p[n] >= 0x20 && p[n] <= 0x7e)
+        n++;
+    if (n < 4)
+        return 0;
+    /* Long messages may be concatenated/truncated in .rodata; accept a
+       printable run if it terminates at NUL, non-printable bytes, or the
+       section window limit. */
+    if (n < max && p[n] != 0) {
+        uint8_t c = p[n];
+        if (c >= 0x20 && c <= 0x7e)
+            return 0;
+    }
+    *str = p;
+    *len = n > 160 ? 160 : n;
+    return 1;
+}
+
+static int xref_symbol_exact(uint64_t va, const uint8_t **name, size_t *len,
+                             uint8_t *type_out, uint8_t *binding_out)
+{
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return 0;
+    int found = 0;
+    uint8_t best_bind = 0;
+    for (size_t si = 0; si < G.shnum; ++si) {
+        const RexSec *ss = &G.secs[si];
+        if (ss->type != 2 && ss->type != 11)
+            continue;
+        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+            continue;
+        const RexSec *strsec = section_by_index(ss->link);
+        if (!strsec || strsec->type != 3 || strsec->off > G.size
+            || strsec->size > G.size - strsec->off)
+            continue;
+        uint64_t count = ss->size / 24;
+        const uint8_t *tab = G.map + ss->off;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint8_t *p = tab + i * 24;
+            uint8_t info = p[4];
+            uint8_t ty = info & 15;
+            if (ty == 0 || ty == 3 || ty == 4)
+                continue;
+            if (rex_rd16(p + 6) == 0 || rex_rd64(p + 8) != va)
+                continue;
+            const uint8_t *nm = NULL;
+            size_t nl = 0;
+            str_at(G.map + strsec->off, (size_t)strsec->size, rex_rd32(p), &nm, &nl);
+            if (!nl)
+                continue;
+            uint8_t bind = info >> 4;
+            if (!found || bind > best_bind) {
+                *name = nm;
+                *len = nl;
+                if (type_out) *type_out = ty;
+                if (binding_out) *binding_out = bind;
+                best_bind = bind;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+static void classify_target_va(uint64_t va, TargetInfo *ti)
+{
+    memset(ti, 0, sizeof *ti);
+    ti->kind = TGT_UNKNOWN;
+    if (!va)
+        return;
+    if (is_exec_va(va)) {
+        RexFunc ff;
+        if (fast_resolve_func(va, &ff, 0) && ff.addr == va) {
+            ti->kind = TGT_FUNCTION;
+            ti->name = ff.name;
+            ti->name_len = ff.name_len;
+        } else {
+            ti->kind = TGT_CODE;
+        }
+        return;
+    }
+    const uint8_t *sym = NULL;
+    size_t sl = 0;
+    uint8_t sty = 0;
+    int have_sym = xref_symbol_exact(va, &sym, &sl, &sty, NULL);
+    if (have_sym) {
+        if (sl >= 4 && memcmp(sym, "_ZTV", 4) == 0) {
+            ti->kind = TGT_VTABLE;
+            ti->name = sym;
+            ti->name_len = sl;
+            return;
+        }
+        if (sl >= 4 && memcmp(sym, "_ZTI", 4) == 0) {
+            ti->kind = TGT_TYPEINFO;
+            ti->name = sym;
+            ti->name_len = sl;
+            return;
+        }
+        if (sl >= 4 && memcmp(sym, "_ZTS", 4) == 0) {
+            ti->kind = TGT_TYPE_NAME;
+            ti->name = sym;
+            ti->name_len = sl;
+            return;
+        }
+        if (sty == 2 || sty == 10) {
+            ti->kind = TGT_FUNCTION;
+            ti->name = sym;
+            ti->name_len = sl;
+            return;
+        }
+    }
+    const uint8_t *str = NULL;
+    size_t strl = 0;
+    if (xref_read_printable_string(va, &str, &strl)) {
+        ti->kind = TGT_STRING;
+        ti->name = str;
+        ti->name_len = strl;
+        return;
+    }
+    if (have_sym) {
+        ti->kind = TGT_GLOBAL;
+        ti->name = sym;
+        ti->name_len = sl;
+        return;
+    }
+    const RexSec *sc = section_for_va(va);
+    if (sc) {
+        if (sc->type == 8)
+            ti->kind = TGT_BSS;
+        else if (sc->flags & 1)
+            ti->kind = TGT_DATA;
+        else
+            ti->kind = TGT_RODATA;
+    }
+}
+
+typedef struct {
+    int loaded;
+    int ok;
+    uint64_t start;
+    uint64_t end;
+    CFG cfg;
+} XrefCfgCache;
+
+static void xref_cfg_cache_free(XrefCfgCache *c)
+{
+    if (c->loaded)
+        cfg_free(&c->cfg);
+    memset(c, 0, sizeof *c);
+}
+
+static int xref_cfg_cache_get(XrefCfgCache *c, const RexFunc *ff)
+{
+    if (c->loaded && c->start == ff->addr)
+        return c->ok;
+    if (c->loaded)
+        cfg_free(&c->cfg);
+    memset(c, 0, sizeof *c);
+    c->loaded = 1;
+    c->start = ff->addr;
+    c->end = ff->end;
+    if (cfg_parse(ff->addr, ff->end, &c->cfg) && c->cfg.nblocks > 0) {
+        c->ok = 1;
+        return 1;
+    }
+    cfg_free(&c->cfg);
+    return 0;
+}
+
+static int xref_cfg_has_insn(const CFG *cfg, uint64_t va)
+{
+    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+        const RBlock *b = &cfg->blocks[bi];
+        if (va < b->start || va >= b->end)
+            continue;
+        uint32_t lo = 0, hi = b->insn_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            uint64_t iva = cfg->insns[b->first_insn + mid].va;
+            if (iva < va) lo = mid + 1; else hi = mid;
+        }
+        return lo < b->insn_count
+            && cfg->insns[b->first_insn + lo].va == va;
+    }
+    return 0;
+}
+
+static const RInsn *xref_cfg_insn_at(const CFG *cfg, uint64_t va)
+{
+    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+        const RBlock *b = &cfg->blocks[bi];
+        if (va < b->start || va >= b->end)
+            continue;
+        for (uint32_t i = 0; i < b->insn_count; ++i) {
+            const RInsn *ri = &cfg->insns[b->first_insn + i];
+            if (ri->va == va)
+                return ri;
+        }
+    }
+    return NULL;
+}
+
+static int xref_functions_cover_exec(void)
+{
+    if (G.funcs_expanded)
+        return 1;
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return 1;
+    uint64_t exec = 0;
+    for (size_t si = 0; si < G.shnum; ++si) {
+        const RexSec *sc = &G.secs[si];
+        if ((sc->flags & 4) && sc->type != 8)
+            exec += sc->size;
+    }
+    if (!exec)
+        return 1;
+    uint64_t covered = 0, cur = 0;
+    int have = 0;
+    for (size_t i = 0; i < G.nfuncs; ++i) {
+        const RexFunc *f = &G.funcs[i];
+        if (!(f->source & (FUNC_SRC_SYMBOL | FUNC_SRC_EH_FRAME | FUNC_SRC_PLT
+                           | FUNC_SRC_CALL | FUNC_SRC_ADDR | FUNC_SRC_GAP)))
+            continue; /* seed ranges with unknown ends are not coverage proof */
+        uint64_t a = f->addr;
+        uint64_t e = f->end > f->addr ? f->end : f->addr;
+        if (!analyze_is_code_va(a))
+            continue;
+        if (have && e <= cur)
+            continue;
+        if (have && a < cur)
+            a = cur;
+        if (!have || a > cur)
+            cur = a;
+        if (e > cur) {
+            covered += e - cur;
+            cur = e;
+        }
+        have = 1;
+    }
+    return covered * 100 >= exec * 94;
+}
+
+static int xref_cfg_find_switch(const CFG *cfg, uint64_t site, uint64_t target,
+                                const RJumpTable **jt_out, uint32_t *case_idx)
+{
+    for (size_t j = 0; j < cfg->njtables; ++j) {
+        const RJumpTable *jt = &cfg->jtables[j];
+        if (jt->site != site)
+            continue;
+        for (uint32_t k = 0; k < jt->case_count; ++k) {
+            if (jt->case_targets[k] == target) {
+                if (jt_out) *jt_out = jt;
+                if (case_idx) *case_idx = k;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static const char *ref_role_for_operand(int is_call, int is_uncond_jump,
+                                        int is_jump, int outside, uint8_t target_kind)
+{
+    if (is_call) return "call";
+    if (is_uncond_jump) return outside ? "tail_call" : "jump";
+    if (is_jump) return "conditional_jump";
+    return (target_kind == TGT_FUNCTION || target_kind == TGT_CODE)
+        ? "code_reference" : "data_reference";
+}
+
+static void emit_ref_row(Buf *out, uint64_t insn_va, const char *mn, size_t mn_len,
+                         const char *op, size_t op_len, const char *kind,
+                         const char *role, const TargetInfo *ti, int validated,
+                         const RexFunc *ff, int have_ff, const RJumpTable *jt,
+                         uint32_t case_idx, int has_switch)
+{
+    buf_ch(out, '{');
+    int rf = 1;
+    buf_hex_field(out, "from", insn_va, &rf);
+    uint64_t foff = 0, avail = 0;
+    if (va_to_file(insn_va, &foff, &avail))
+        buf_hex_field(out, "file_offset", foff, &rf);
+    buf_key(out, "mnemonic", &rf);
+    buf_json_str(out, (const uint8_t *)mn, mn_len);
+    buf_key(out, "operands", &rf);
+    buf_json_str(out, (const uint8_t *)op, op_len);
+    buf_key(out, "kind", &rf);
+    buf_json_cstr(out, kind, strlen(kind));
+    buf_key(out, "role", &rf);
+    buf_json_cstr(out, role, strlen(role));
+    buf_key(out, "target_kind", &rf);
+    const char *tk = target_kind_str(ti->kind);
+    buf_json_cstr(out, tk, strlen(tk));
+    if (ti->name && ti->name_len)
+        buf_str_field(out, "target_name", ti->name, ti->name_len, &rf);
+    if (have_ff && ff->addr) {
+        buf_hex_field(out, "function", ff->addr, &rf);
+        buf_key(out, "function_name", &rf);
+        emit_func_name(out, ff);
+    }
+    buf_bool_field(out, "validated", validated, &rf);
+    if (has_switch && jt) {
+        buf_hex_field(out, "table", jt->table_base, &rf);
+        buf_hex_field(out, "table_entry",
+                      jt->table_base + (uint64_t)case_idx * jt->entry_size, &rf);
+        buf_dec_field(out, "case_index", case_idx, &rf);
+    }
+    buf_ch(out, '}');
+}
+
 typedef struct {
     int rows;
     int limit;
@@ -51,7 +407,7 @@ typedef struct {
 } DataRefState;
 
 static int emit_data_ref_row(Buf *out, DataRefState *st, uint64_t from,
-                             const char *kind,
+                             const char *kind, const TargetInfo *ti,
                              const uint8_t *symbol, size_t symbol_len,
                              const RexSec *relsec, const RexSec *srcsec,
                              const RexSec *targetsec)
@@ -70,6 +426,11 @@ static int emit_data_ref_row(Buf *out, DataRefState *st, uint64_t from,
     buf_hex_field(out, "from", from, &f);
     buf_key(out, "kind", &f);
     buf_json_cstr(out, kind, strlen(kind));
+    buf_key(out, "role", &f);
+    buf_json_cstr(out, "data_reference", 15);
+    buf_key(out, "target_kind", &f);
+    const char *tk = target_kind_str(ti ? ti->kind : TGT_UNKNOWN);
+    buf_json_cstr(out, tk, strlen(tk));
     if (symbol && symbol_len)
         buf_str_field(out, "symbol", symbol, symbol_len, &f);
     if (relsec && relsec->name_len)
@@ -93,6 +454,8 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
     DataRefState st;
     memset(&st, 0, sizeof st);
     st.limit = limit;
+    TargetInfo ti;
+    classify_target_va(target, &ti);
     buf_ch(out, '[');
     const RexSec *targetsec = section_for_va(target);
     if (G.sec_valid && G.secs) {
@@ -123,7 +486,7 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                             addend = (int64_t)rex_rd64(G.map + voff);
                     }
                     if ((rtype == 8 || rtype == 37) && (uint64_t)addend == target) {
-                        emit_data_ref_row(out, &st, roff, "relative_relocation",
+                        emit_data_ref_row(out, &st, roff, "relative_relocation", &ti,
                                           NULL, 0, rs, NULL, rel_targetsec);
                         continue;
                     }
@@ -135,7 +498,7 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                         const uint8_t *nm = NULL;
                         size_t nl = 0;
                         str_at(strtab, (size_t)strsz, sym.name_off, &nm, &nl);
-                        emit_data_ref_row(out, &st, roff, "symbol_relocation",
+                        emit_data_ref_row(out, &st, roff, "symbol_relocation", &ti,
                                           nm, nl, rs, NULL, rel_targetsec);
                     }
                 }
@@ -154,7 +517,7 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                         uint64_t foff = 0, avail = 0;
                         if (va_to_file(loc, &foff, &avail) && avail >= 8
                             && rex_rd64(G.map + foff) == target) {
-                            emit_data_ref_row(out, &st, loc, "relative_relocation",
+                            emit_data_ref_row(out, &st, loc, "relative_relocation", &ti,
                                               NULL, 0, rs, NULL, targetsec);
                         }
                         loc += 8;
@@ -166,7 +529,7 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                                 if (va_to_file(where, &foff, &avail) && avail >= 8
                                     && rex_rd64(G.map + foff) == target) {
                                     emit_data_ref_row(out, &st, where,
-                                                      "relative_relocation",
+                                                      "relative_relocation", &ti,
                                                       NULL, 0, rs, NULL, targetsec);
                                 }
                             }
@@ -204,7 +567,7 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
                 uint64_t val = rex_rd64(G.map + off + p);
                 if (val != target)
                     continue;
-                if (!emit_data_ref_row(out, &st, va + p, "pointer", NULL, 0,
+                if (!emit_data_ref_row(out, &st, va + p, "pointer", &ti, NULL, 0,
                                        NULL, sc, targetsec))
                     break;
             }
@@ -219,6 +582,139 @@ static int emit_data_refs(Buf *out, uint64_t target, int limit)
     return st.rows;
 }
 
+typedef struct {
+    uint64_t from;
+    uint64_t file_off;
+    char mn[40];
+    size_t mn_len;
+    char op[160];
+    size_t op_len;
+    const char *kind;
+    const char *role;
+    int validated;
+    int has_switch;
+    uint64_t table;
+    uint32_t entry_size;
+    uint32_t case_index;
+} XrefHit;
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    size_t func_idx;
+} XrefRange;
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} XrefIv;
+
+static int xref_hit_cmp(const void *a, const void *b)
+{
+    const XrefHit *ha = a, *hb = b;
+    if (ha->from < hb->from) return -1;
+    if (ha->from > hb->from) return 1;
+    if (ha->has_switch != hb->has_switch) return ha->has_switch ? -1 : 1;
+    return strcmp(ha->role, hb->role);
+}
+
+static int xref_iv_cmp(const void *a, const void *b)
+{
+    const XrefIv *ia = a, *ib = b;
+    if (ia->start < ib->start) return -1;
+    if (ia->start > ib->start) return 1;
+    return 0;
+}
+
+static int xref_ranges_build(XrefRange **out, size_t *nout)
+{
+    load_phdrs();
+    ensure_funcs_loaded();
+    XrefIv iv[64];
+    size_t niv = 0;
+    if (G.ph_valid) {
+        for (uint32_t i = 0; i < G.phnum && niv < 64; ++i) {
+            const RexPhdr *p = &G.phdrs[i];
+            if (p->type != 1 || !(p->flags & 1) || p->filesz == 0)
+                continue;
+            if (p->off > G.size || p->filesz > G.size - p->off)
+                continue;
+            if (p->filesz > UINT64_MAX - p->vaddr)
+                continue;
+            iv[niv++] = (XrefIv){ p->vaddr, p->vaddr + p->filesz };
+        }
+    }
+    if (!niv) {
+        *out = NULL;
+        *nout = 0;
+        return 1;
+    }
+    if (niv > 1)
+        qsort(iv, niv, sizeof *iv, xref_iv_cmp);
+    size_t merged = 0;
+    for (size_t i = 0; i < niv; ++i) {
+        if (merged && iv[i].start <= iv[merged - 1].end) {
+            if (iv[i].end > iv[merged - 1].end)
+                iv[merged - 1].end = iv[i].end;
+        } else {
+            iv[merged++] = iv[i];
+        }
+    }
+    niv = merged;
+    size_t cap = G.nfuncs * 2 + 32;
+    XrefRange *r = malloc(cap * sizeof *r);
+    if (!r)
+        return 0;
+    size_t n = 0;
+    for (size_t ii = 0; ii < niv; ++ii) {
+        uint64_t cur = iv[ii].start;
+        for (size_t fi = 0; fi < G.nfuncs; ++fi) {
+            const RexFunc *f = &G.funcs[fi];
+            if (f->addr < iv[ii].start || f->addr >= iv[ii].end)
+                continue;
+            if (f->end <= f->addr)
+                continue;
+            uint64_t s = f->addr;
+            uint64_t e = f->end < iv[ii].end ? f->end : iv[ii].end;
+            if (s < cur) s = cur;
+            if (e <= s)
+                continue;
+            if (n + 2 > cap) {
+                cap = cap * 2 + 2;
+                XrefRange *nr = realloc(r, cap * sizeof *nr);
+                if (!nr) { free(r); return 0; }
+                r = nr;
+            }
+            if (s > cur)
+                r[n++] = (XrefRange){ cur, s, SIZE_MAX };
+            r[n++] = (XrefRange){ s, e, fi };
+            cur = e;
+        }
+        if (cur < iv[ii].end) {
+            if (n == cap) {
+                cap *= 2;
+                XrefRange *nr = realloc(r, cap * sizeof *nr);
+                if (!nr) { free(r); return 0; }
+                r = nr;
+            }
+            r[n++] = (XrefRange){ cur, iv[ii].end, SIZE_MAX };
+        }
+    }
+    /* Sort by start (functions may have been added out of interval order). */
+    for (size_t i = 1; i < n; ++i) {
+        XrefRange key = r[i];
+        size_t j = i;
+        while (j > 0 && r[j - 1].start > key.start) {
+            r[j] = r[j - 1];
+            j--;
+        }
+        r[j] = key;
+    }
+    *out = r;
+    *nout = n;
+    return 1;
+}
+
 static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t limit)
 {
     if (limit == 0 || limit > AN_MAX_XREFS)
@@ -226,6 +722,15 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
     if (!cfg_ensure_handle())
         return AN_ERR_OOM;
     load_phdrs();
+    ensure_funcs_loaded();
+    if (!xref_functions_cover_exec())
+        ensure_functions_expanded();
+    TargetInfo tinfo;
+    classify_target_va(target, &tinfo);
+    XrefRange *ranges = NULL;
+    size_t nranges = 0;
+    if (!xref_ranges_build(&ranges, &nranges))
+        return AN_ERR_OOM;
     buf_lit(out, "{\"schema_version\":1,\"target\":\"");
     buf_hex(out, target);
     buf_lit(out, "\",");
@@ -242,75 +747,201 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         buf_json_str(out, tnm, tnl);
         buf_lit(out, ",");
     }
-    buf_lit(out, "\"items\":[");
+    buf_lit(out, "\"target_kind\":");
+    const char *tks = target_kind_str(tinfo.kind);
+    buf_json_cstr(out, tks, strlen(tks));
+    if (tinfo.name && tinfo.name_len) {
+        buf_lit(out, ",\"target_name\":");
+        buf_json_str(out, tinfo.name, tinfo.name_len);
+    }
+    buf_lit(out, ",\"items\":[");
     uint64_t rows = 0;
     uint64_t next_cursor = 0;
     int has_next = 0;
+    int cfg_limited = 0;
+    uint64_t cfg_budget = 64ull * 1024 * 1024;
     uint64_t global_va_limit = cursor;
-    if (G.ph_valid) {
-        for (uint32_t pi = 0; pi < G.phnum && !has_next; ++pi) {
-            const RexPhdr *p = &G.phdrs[pi];
-            if (p->type != 1 || !(p->flags & 1) || p->filesz == 0)
-                continue;
-            if (p->off > G.size || p->filesz > G.size - p->off)
-                continue;
-            const uint8_t *ptr = G.map + p->off;
-            size_t left = (size_t)p->filesz;
-            uint64_t va = p->vaddr;
-            while (left > 0) {
-                uint64_t insn_va = va;
-                const uint8_t *before = ptr;
-                uint64_t addr = va;
-                if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
-                    if (cs_errno(G.cfg_handle) != CS_ERR_OK)
-                        cfg_reset_handle();
-                    break;
-                }
-                (void)before;
-                va = addr;
-                if (insn_va < global_va_limit) {
-                    /* cursor skips earlier addresses on continuation */
+    for (size_t ri = 0; ri < nranges && !has_next; ++ri) {
+        const XrefRange *rg = &ranges[ri];
+        if (rg->end <= global_va_limit)
+            continue;
+        const RexFunc *f = rg->func_idx != SIZE_MAX ? &G.funcs[rg->func_idx] : NULL;
+        XrefHit *hits = NULL;
+        size_t nhits = 0, caphits = 0;
+        int has_indirect = 0;
+        uint64_t va = rg->start;
+        uint64_t foff_cur = 0, avail0 = 0;
+        if (!va_to_file(va, &foff_cur, &avail0) || avail0 == 0)
+            continue;
+        const uint8_t *ptr = G.map + foff_cur;
+        size_t left = (size_t)avail0;
+        while (va < rg->end && left > 0) {
+            uint64_t insn_va = va;
+            uint64_t foff = foff_cur;
+            const uint8_t *before = ptr;
+            uint64_t addr = va;
+            if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
+                if (!f) {
+                    va++;
+                    foff_cur++;
+                    if (left) { ptr++; left--; }
+                    if (!left) {
+                        if (!va_to_file(va, &foff_cur, &avail0) || !avail0) break;
+                        ptr = G.map + foff_cur;
+                        left = (size_t)avail0;
+                    }
                     continue;
                 }
-                uint8_t kind = 0;
-                if (ref_kind_for_insn(G.cfg_insn, target, &kind)) {
-                    if (rows >= limit) {
-                        has_next = 1;
-                        next_cursor = insn_va;
-                        break;
+                break;
+            }
+            size_t used = (size_t)(ptr - before);
+            if (!G.cfg_insn->size || !used) {
+                if (!f) {
+                    va = insn_va + 1;
+                    foff_cur++;
+                    if (left) { ptr++; left--; }
+                    if (!left) {
+                        if (!va_to_file(va, &foff_cur, &avail0) || !avail0) break;
+                        ptr = G.map + foff_cur;
+                        left = (size_t)avail0;
                     }
-                    if (rows) buf_ch(out, ',');
-                    buf_ch(out, '{');
-                    int rf = 1;
-                    buf_hex_field(out, "from", insn_va, &rf);
-                    uint64_t foff = 0, avail = 0;
-                    if (va_to_file(insn_va, &foff, &avail))
-                        buf_hex_field(out, "file_offset", foff, &rf);
-                    const char *mn_end = memchr(G.cfg_insn->mnemonic, 0, sizeof G.cfg_insn->mnemonic);
-                    const char *op_end = memchr(G.cfg_insn->op_str, 0, sizeof G.cfg_insn->op_str);
-                    size_t mn_len = mn_end ? (size_t)(mn_end - G.cfg_insn->mnemonic) : 0;
-                    size_t op_len = op_end ? (size_t)(op_end - G.cfg_insn->op_str) : 0;
-                    buf_key(out, "mnemonic", &rf);
-                    buf_json_str(out, (const uint8_t *)G.cfg_insn->mnemonic, mn_len);
-                    buf_key(out, "operands", &rf);
-                    buf_json_str(out, (const uint8_t *)G.cfg_insn->op_str, op_len);
-                    buf_key(out, "kind", &rf);
-                    const char *kn = kind == 1 ? "rip_relative" : kind == 2 ? "immediate" : "absolute_memory";
-                    buf_json_cstr(out, kn, strlen(kn));
-                    RexFunc ff;
-                    if (fast_resolve_func(insn_va, &ff, 0)) {
-                        buf_hex_field(out, "function", ff.addr, &rf);
-                        buf_key(out, "function_name", &rf);
-                        emit_func_name(out, &ff);
-                    }
-                    buf_ch(out, '}');
-                    rows++;
+                    continue;
                 }
+                break;
+            }
+            va = insn_va + used;
+            foff_cur += used;
+            if (insn_va < global_va_limit)
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            int is_uncond = ci->id == X86_INS_JMP;
+            if (is_uncond && ci->detail && ci->detail->x86.op_count >= 1
+                && ci->detail->x86.operands[0].type != X86_OP_IMM)
+                has_indirect = 1;
+            uint8_t op_kind = 0;
+            int op_hit = ref_kind_for_insn(ci, target, &op_kind);
+            if (!op_hit)
+                continue;
+            int is_call = ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL);
+            int is_jump = insn_has_group(ci, CS_GRP_JUMP);
+            int outside = 0;
+            if (f) {
+                outside = f->end > f->addr
+                    ? (target < f->addr || target >= f->end)
+                    : (target != f->addr);
+            }
+            const char *kind = op_kind == 1 ? "rip_relative"
+                : op_kind == 2 ? "immediate" : "absolute_memory";
+            const char *role = ref_role_for_operand(is_call, is_uncond, is_jump,
+                                                    outside, tinfo.kind);
+            if (nhits == caphits) {
+                size_t nc = caphits ? caphits * 2 : 8;
+                XrefHit *nh = realloc(hits, nc * sizeof *nh);
+                if (!nh) break;
+                hits = nh;
+                caphits = nc;
+            }
+            XrefHit *h = &hits[nhits++];
+            memset(h, 0, sizeof *h);
+            h->from = insn_va;
+            h->file_off = foff;
+            h->kind = kind;
+            h->role = role;
+            const char *mn_end = memchr(ci->mnemonic, 0, sizeof ci->mnemonic);
+            const char *op_end = memchr(ci->op_str, 0, sizeof ci->op_str);
+            h->mn_len = mn_end ? (size_t)(mn_end - ci->mnemonic) : 0;
+            h->op_len = op_end ? (size_t)(op_end - ci->op_str) : 0;
+            if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
+            if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
+            memcpy(h->mn, ci->mnemonic, h->mn_len);
+            memcpy(h->op, ci->op_str, h->op_len);
+            if (!f) h->validated = 0;
+        }
+        if (f && (nhits || has_indirect)) {
+            uint64_t fsz = f->end > f->addr ? f->end - f->addr : 4096;
+            if (fsz <= cfg_budget) {
+                cfg_budget -= fsz;
+                CFG cfg;
+                if (cfg_parse(f->addr, f->end, &cfg) && cfg.nblocks > 0) {
+                    for (size_t j = 0; j < cfg.njtables; ++j) {
+                        const RJumpTable *jt = &cfg.jtables[j];
+                        for (uint32_t k = 0; k < jt->case_count; ++k) {
+                            if (jt->case_targets[k] != target)
+                                continue;
+                            const RInsn *sri = xref_cfg_insn_at(&cfg, jt->site);
+                            if (!sri)
+                                continue;
+                            if (nhits == caphits) {
+                                size_t nc = caphits ? caphits * 2 : 8;
+                                XrefHit *nh = realloc(hits, nc * sizeof *nh);
+                                if (!nh) break;
+                                hits = nh;
+                                caphits = nc;
+                            }
+                            XrefHit *h = &hits[nhits++];
+                            memset(h, 0, sizeof *h);
+                            h->from = jt->site;
+                            h->file_off = sri->file_off;
+                            h->mn_len = strnlen(sri->mnemonic, sizeof h->mn);
+                            if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
+                            memcpy(h->mn, sri->mnemonic, h->mn_len);
+                            h->op_len = strnlen(sri->operands, sizeof h->op);
+                            if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
+                            memcpy(h->op, sri->operands, h->op_len);
+                            h->kind = "switch_table";
+                            h->role = "switch_table";
+                            h->validated = 1;
+                            h->has_switch = 1;
+                            h->table = jt->table_base;
+                            h->entry_size = jt->entry_size;
+                            h->case_index = k;
+                        }
+                    }
+                    size_t w = 0;
+                    for (size_t hi = 0; hi < nhits; ++hi) {
+                        if (hits[hi].has_switch) {
+                            hits[w++] = hits[hi];
+                        } else if (xref_cfg_has_insn(&cfg, hits[hi].from)) {
+                            hits[hi].validated = 1;
+                            hits[w++] = hits[hi];
+                        }
+                    }
+                    nhits = w;
+                    cfg_free(&cfg);
+                }
+            } else {
+                if (has_indirect) cfg_limited = 1;
             }
         }
+        if (nhits > 1)
+            qsort(hits, nhits, sizeof *hits, xref_hit_cmp);
+        for (size_t hi = 0; hi < nhits; ++hi) {
+            const XrefHit *h = &hits[hi];
+            if (h->from < global_va_limit)
+                continue;
+            if (hi > 0 && hits[hi - 1].from == h->from
+                && hits[hi - 1].has_switch)
+                continue;
+            if (rows >= limit) {
+                has_next = 1;
+                next_cursor = h->from;
+                break;
+            }
+            if (rows) buf_ch(out, ',');
+            emit_ref_row(out, h->from, h->mn, h->mn_len, h->op, h->op_len,
+                         h->kind, h->role, &tinfo, h->validated, f, f != NULL,
+                         h->has_switch ? &(RJumpTable){ .table_base = h->table,
+                             .entry_size = (uint8_t)h->entry_size } : NULL,
+                         h->case_index, h->has_switch);
+            rows++;
+        }
+        free(hits);
     }
+    free(ranges);
     buf_lit(out, "],\"data_refs\":");
     emit_data_refs(out, target, 512);
+    if (cfg_limited)
+        buf_lit(out, ",\"cfg_scan_limited\":true");
     buf_lit(out, ",\"stop_reason\":");
     buf_ch(out, '"');
     buf_lit(out, has_next ? "page_limit" : "end");
@@ -545,12 +1176,14 @@ static int rtti_read_string_va(uint64_t va, const uint8_t **str, size_t *len)
     return 1;
 }
 
-#define FLIRT_SIG_MAX 96
+#define FLIRT_SIG_MAX 256
+#define AN_MAX_FLIRT_ENTRIES 16384u
 typedef struct {
     uint8_t bytes[FLIRT_SIG_MAX];
     uint8_t mask[FLIRT_SIG_MAX];
     uint32_t len;
     uint32_t total_len;
+    uint8_t wildcard;
     uint64_t hash;
     char name[256];
 } FlirtSig;
@@ -720,7 +1353,7 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
                 continue;
             if (rows >= limit) { truncated = 1; break; }
             if (db_len) {
-                char line[1024];
+                char line[2048];
                 int n = snprintf(line, sizeof line, "%u %u ", sig.total_len, sig.len);
                 if (n > 0 && (size_t)n + (size_t)sig.len * 3 + f->name_len + 2 < sizeof line) {
                     for (uint32_t k = 0; k < sig.len; ++k)
@@ -809,6 +1442,7 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
     buf[fsz] = 0;
     FlirtSig *ents = NULL;
     size_t nents = 0, capents = 0;
+    int db_truncated = 0;
     size_t pos = 0;
     while (pos < fsz) {
         size_t eol = pos;
@@ -818,10 +1452,15 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
         if (pos >= line_end || buf[pos] == '#') { pos = eol; continue; }
         size_t p = pos;
         uint64_t total_len = 0;
-        while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
-            total_len = total_len * 10 + (uint64_t)(buf[p] - '0'); p++;
+        if (p < line_end && buf[p] == '*') {
+            p++;
+        } else {
+            while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
+                total_len = total_len * 10 + (uint64_t)(buf[p] - '0'); p++;
+            }
+            if (p == pos) { pos = eol; continue; }
         }
-        if (p == pos || p >= line_end || buf[p] != ' ') { pos = eol; continue; }
+        if (p >= line_end || buf[p] != ' ') { pos = eol; continue; }
         p++;
         uint64_t plen = 0;
         size_t plen_start = p;
@@ -831,16 +1470,78 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
         if (p == plen_start || p >= line_end || buf[p] != ' ' || plen == 0
             || plen > FLIRT_SIG_MAX) { pos = eol; continue; }
         p++;
-        if (p + plen >= line_end || buf[p + plen] != ' ') { pos = eol; continue; }
-        const uint8_t *mask_s = buf + p;
-        p += plen + 1;
-        if (p + plen * 2 >= line_end || buf[p + plen * 2] != ' ') { pos = eol; continue; }
-        const uint8_t *pat_s = buf + p;
-        p += plen * 2 + 1;
-        size_t nl = line_end - p;
+        /* Two accepted pattern forms:
+           total plen <0/1 mask> <hex> name   (REXSIG2)
+           total plen <hex/?? wildcard> name  (wildcards at any byte) */
+        size_t t1_start = p;
+        while (p < line_end && buf[p] != ' ') p++;
+        if (p >= line_end) { pos = eol; continue; }
+        size_t t1_len = p - t1_start;
+        p++;
+        const uint8_t *mask_s = NULL;
+        const uint8_t *pat_s = NULL;
+        char pathex[FLIRT_SIG_MAX * 2];
+        size_t name_start = p;
+        int wildcard_form = 0;
+        if (t1_len == plen && p + plen * 2 < line_end
+            && buf[p + plen * 2] == ' ') {
+            int is_mask = 1;
+            for (size_t k = 0; k < t1_len; ++k)
+                if (buf[t1_start + k] != '0' && buf[t1_start + k] != '1') {
+                    is_mask = 0; break;
+                }
+            if (is_mask) {
+                mask_s = buf + t1_start;
+                pat_s = buf + p;
+                p += plen * 2 + 1;
+                name_start = p;
+                goto have_pattern;
+            }
+        }
+        {
+            /* Wildcard form: contiguous hex bytes or whitespace-separated
+               byte tokens (?? allowed for any nibble). */
+            size_t chars = 0;
+            size_t at = t1_start;
+            int badpat = 0;
+            for (;;) {
+                size_t ts = at;
+                while (at < line_end && buf[at] != ' ') at++;
+                size_t tl = at - ts;
+                if (!tl || (tl & 1) || chars + tl > sizeof pathex) {
+                    badpat = 1;
+                    break;
+                }
+                if (chars == 0 && tl == plen * 2) {
+                    memcpy(pathex, buf + ts, tl);
+                    chars = tl;
+                } else if (tl <= plen * 2 && chars + tl <= plen * 2) {
+                    memcpy(pathex + chars, buf + ts, tl);
+                    chars += tl;
+                } else {
+                    badpat = 1;
+                    break;
+                }
+                if (chars == plen * 2)
+                    break;
+                while (at < line_end && buf[at] == ' ') at++;
+                if (at >= line_end) { badpat = 1; break; }
+            }
+            if (badpat || chars != plen * 2) { pos = eol; continue; }
+            while (at < line_end && buf[at] == ' ') at++;
+            if (at >= line_end) { pos = eol; continue; }
+            wildcard_form = 1;
+            pat_s = (const uint8_t *)pathex;
+            name_start = at;
+            goto have_pattern;
+        }
+    have_pattern:;
+        size_t nl = line_end - name_start;
         if (nl == 0 || nl >= 256) { pos = eol; continue; }
+        if (nents >= AN_MAX_FLIRT_ENTRIES) { db_truncated = 1; pos = eol; continue; }
         if (nents == capents) {
             size_t nc = capents ? capents * 2 : 256;
+            if (nc > AN_MAX_FLIRT_ENTRIES) nc = AN_MAX_FLIRT_ENTRIES;
             FlirtSig *ne = realloc(ents, nc * sizeof *ne);
             if (!ne) break;
             ents = ne;
@@ -850,24 +1551,50 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
         memset(e, 0, sizeof *e);
         e->total_len = (uint32_t)total_len;
         e->len = (uint32_t)plen;
+        e->wildcard = (uint8_t)wildcard_form;
         int bad = 0;
         for (uint32_t k = 0; k < plen; ++k) {
-            if (mask_s[k] != '0' && mask_s[k] != '1') { bad = 1; break; }
-            e->mask[k] = mask_s[k] == '1';
-            int hi = flirt_hex_val(pat_s[k * 2]);
-            int lo = flirt_hex_val(pat_s[k * 2 + 1]);
-            if (hi < 0 || lo < 0) { bad = 1; break; }
-            e->bytes[k] = (uint8_t)((hi << 4) | lo);
+            if (wildcard_form) {
+                uint8_t a = pat_s[k * 2], b = pat_s[k * 2 + 1];
+                if (a == '?' || b == '?') {
+                    e->mask[k] = 0;
+                    e->bytes[k] = 0;
+                    if (a != '?' && flirt_hex_val(a) < 0) { bad = 1; break; }
+                    if (b != '?' && flirt_hex_val(b) < 0) { bad = 1; break; }
+                } else {
+                    int hi = flirt_hex_val(a), lo = flirt_hex_val(b);
+                    if (hi < 0 || lo < 0) { bad = 1; break; }
+                    e->mask[k] = 1;
+                    e->bytes[k] = (uint8_t)((hi << 4) | lo);
+                }
+            } else {
+                if (mask_s[k] != '0' && mask_s[k] != '1') { bad = 1; break; }
+                e->mask[k] = mask_s[k] == '1';
+                int hi = flirt_hex_val(pat_s[k * 2]);
+                int lo = flirt_hex_val(pat_s[k * 2 + 1]);
+                if (hi < 0 || lo < 0) { bad = 1; break; }
+                e->bytes[k] = (uint8_t)((hi << 4) | lo);
+            }
         }
         if (bad) { nents--; pos = eol; continue; }
-        memcpy(e->name, buf + p, nl);
+        memcpy(e->name, buf + name_start, nl);
         e->name[nl] = 0;
         e->hash = flirt_hash(e->bytes, e->mask, e->len, e->total_len);
+        (void)wildcard_form;
         pos = eol;
     }
     free(buf);
     if (nents > 1)
         qsort(ents, nents, sizeof *ents, flirt_db_cmp);
+    size_t *wild = NULL;
+    size_t nwild = 0;
+    if (nents) {
+        wild = malloc(nents * sizeof *wild);
+        if (!wild) { free(ents); return AN_ERR_OOM; }
+        for (size_t i = 0; i < nents; ++i)
+            if (ents[i].wildcard)
+                wild[nwild++] = i;
+    }
     buf_lit(out, "{\"schema_version\":1,\"mode\":\"match\",\"format\":\"flirt-bytes\",\"items\":[");
     uint64_t rows = 0;
     int truncated = 0;
@@ -893,6 +1620,15 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
                     break;
                 }
             }
+            if (!match) {
+                for (size_t wi = 0; wi < nwild; ++wi) {
+                    const FlirtSig *e = &ents[wild[wi]];
+                    if (flirt_match_sig(e, raw, tsig.total_len, avail)) {
+                        match = e;
+                        break;
+                    }
+                }
+            }
         }
         if (!match)
             continue;
@@ -915,7 +1651,10 @@ static int emit_sig_query(Buf *out, uint64_t mode, uint64_t limit, const uint8_t
     buf_lit(out, truncated ? "true" : "false");
     buf_lit(out, ",\"database_entries\":");
     buf_dec(out, nents);
+    buf_lit(out, ",\"database_truncated\":");
+    buf_lit(out, db_truncated ? "true" : "false");
     buf_ch(out, '}');
+    free(wild);
     free(ents);
     (void)flirt_db_sorted;
     return AN_OK;

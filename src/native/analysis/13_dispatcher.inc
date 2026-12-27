@@ -210,6 +210,41 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
+    if (op_len == 4 && memcmp(op, "deps", 4) == 0) {
+        rc = emit_deps_query(&g_out, a ? a : 64);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "resolve", 7) == 0) {
+        rc = emit_resolve_query(&g_out, a, b ? b : 64, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "similar", 7) == 0) {
+        rc = emit_similar_query(&g_out, a, b ? b : 16, c);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "index", 5) == 0) {
+        rc = emit_index_query(&g_out, a != 0);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "graph", 5) == 0) {
+        rc = emit_graph_query(&g_out, a, b, c ? c : 64, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
     if (op_len == 8 && memcmp(op, "segments", 8) == 0) {
         emit_segments_query(&g_out);
         rc = finish_output(out, out_cap, &result);

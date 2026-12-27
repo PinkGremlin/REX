@@ -559,6 +559,7 @@ typedef struct {
     uint64_t table_base;
     uint32_t count;
     uint8_t index_reg;
+    uint8_t entry_size;
     uint32_t case_count;
     uint64_t *targets;
     uint64_t *case_targets;

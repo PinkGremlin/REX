@@ -757,6 +757,19 @@ static void jt_step(const RJtOp *o, JTReg regs[16], int reg_bound[16],
             regs[di].add_base = regs[o->src_reg].addr;
             return;
         }
+        if (o->src_type == 1 && o->src_reg < 16
+            && regs[di].kind == 1 && regs[o->src_reg].kind == 2) {
+            /* LLVM/GCC may add a table-loaded relative offset into the
+               base register (`add base, loaded_offset`) instead of adding
+               the base into the loaded register. */
+            uint64_t base = regs[di].addr;
+            JTReg tmp = regs[o->src_reg];
+            tmp.kind = 3;
+            tmp.add_base = base;
+            regs[di] = tmp;
+            reg_bound[di] = reg_bound[o->src_reg];
+            return;
+        }
         if (o->src_type == 2 && regs[di].kind == 1) {
             regs[di].addr += o->val;
             return;
@@ -787,7 +800,8 @@ static void jt_step(const RJtOp *o, JTReg regs[16], int reg_bound[16],
 }
 
 static int cfg_add_jumptable(CFG *cfg, uint64_t from, uint64_t site, uint64_t base,
-                             uint8_t index_reg, uint64_t *targets, uint32_t count,
+                             uint8_t index_reg, uint8_t entry_size,
+                             uint64_t *targets, uint32_t count,
                              uint64_t *cases, uint32_t case_count)
 {
     if (count == 0 || cfg->njtables >= 256)
@@ -816,6 +830,7 @@ static int cfg_add_jumptable(CFG *cfg, uint64_t from, uint64_t site, uint64_t ba
     t->site = site;
     t->table_base = base;
     t->index_reg = index_reg;
+    t->entry_size = entry_size;
     t->count = count;
     t->case_count = case_count;
     t->targets = copy;
@@ -918,6 +933,7 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
         return 0;
     if (!cfg_add_jumptable(cfg, b->start, ci->address, table_base,
                            index_reg < 0 ? 0xff : (uint8_t)index_reg,
+                           (uint8_t)entry_size,
                            targets, ntargets, cases, ncases))
         return 0;
     for (uint32_t i = 0; i < ntargets; ++i) {
