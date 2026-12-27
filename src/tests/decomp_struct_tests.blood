@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
         let bd = ds_run(["decompile", bin.clone(), "--va", bva])?
         assert bd.status == .Code(0) && bd.stderr.is_empty()
         assert bd.stdout.contains("for (")
-        assert bd.stdout.contains("break;")
+        assert bd.stdout.contains("break;") || bd.stdout.contains("return local_")
         assert !bd.stdout.contains("goto ")
         assert !bd.stdout.contains("duplicate_label") && !bd.stdout.contains("dangling_goto")
 

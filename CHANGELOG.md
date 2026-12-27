@@ -9,6 +9,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- General CFG structuring and goto elimination: Cooper–Harvey–Kennedy
+  idom/ipdom and loop-local post-dominators, `while (cond)`, `do { … }
+  while (cond)` and counted `for` recovery, guard-clause flattening,
+  empty-branch inversion/collapse, else-if chain flattening, break/continue
+  recognition, shared-return coalescing, trampoline/exit-chain collapsing and
+  optimized verification reachability (filters false `unreachable_block`
+  reports when jump tables make all blocks reachable). Irreducible or
+  unresolved indirect flow retains commented gotos. New
+  `decomp_struct_tests.blood` covers nested/do/break loops, guards, else-if,
+  switches and irreducible fallback; existing loop assertions updated for
+  structured forms.
 - Decompiler clarity and presentation overhaul: deterministic naming policy
   (symbol/demangled → prototype/API parameter → type-derived → stable `vN`)
   eliminating raw register fallbacks and most address-bearing temporaries;
