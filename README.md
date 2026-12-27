@@ -145,6 +145,7 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
 | `line`, `dwarf`, `decompile`, `decompile_all`, `inline` | DWARF or PDB C13 source-line lookup, DWARF units/types/variables/ranges/locations, pageable heuristic C-like pseudocode (single function or function pages) and reconstructed inlined call frames |
 | `analyze`, `vtables`, `demangle`, `signatures`, `similar_functions`, `bsim_build`, `build_index`, `reference_graph`, `ir_function`, `dataflow_function`, `dependencies`, `resolve_imports`, `diff_binaries`, `annotate`, `list_annotations`, `delete_annotation`, `patch_preview`, `patch_apply`, `emulate_function`, `debug_run`, `cache_gc`, `query`, `btf`, `ctf`, `go_symbols`, `core_dump`, `debug_info`, `inspect_foreign` | Coverage, RTTI/vtables, demangling/signatures, similarity/BSim, persistent graph cache, IR/dataflow, dependency resolution, diff/patch/annotation workflows, bounded emulation/debug launch, cache GC, capability-scoped queries and additional metadata readers |
+| `coverage_gaps`, `list_store`, `read_artifact`, `read_decompilation`, `start_sweep`, `sweep_job_status`, `read_sweep_page`, `cancel_sweep` | Page through unexplored executable ranges with reasons, list/reload SHA-256-identified durable artifacts and cache files, and run resumable detached sweep jobs with progress, paged results and replayable `next_call` continuations |
 
 Legacy `browse_elf` symbol/function/import views reflect ELF symbol tables and return
 `no_symbol_table` when none exist; use `list_functions`/`analyze` for discovered
@@ -234,8 +235,16 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex bytecode ./classes.dex --index 0
 ./build/rex bytecode ./module.wasm --name add
 
-# Stripped coverage, RTTI/vtables, demangling, similarity, signatures and shared libraries
+# Stripped coverage, durable artifacts/jobs, RTTI/vtables, demangling, similarity, signatures and shared libraries
 ./build/rex analyze ./program
+./build/rex coverage ./program --limit 64
+./build/rex decompile ./program --va 0x401000 --save --label main-view
+./build/rex read-decompilation decomp-...
+./build/rex store --filter main-view
+./build/rex sweep start ./program
+./build/rex sweep status sweep-...
+./build/rex sweep page sweep-... --cursor 0x0 --limit 64
+./build/rex sweep cancel sweep-...
 ./build/rex vtables ./program --limit 32
 ./build/rex demangle _ZNSt6vectorIiSaIiEE9push_backEOi
 ./build/rex similar ./program --va 0x401000 --limit 16 --min-score 40
@@ -494,7 +503,7 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 60 native tests covering malformed and
+`src/tests/elf_tests.blood` and `src/tests/session_tests.blood` cover malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
@@ -508,7 +517,10 @@ make/match, decompiler use-type/prototype/ABI-clear recovery, DWARF location lis
 Go build metadata summaries, stripped coverage analysis, CFG-aware typed
 references and switch-table detection, persistent reference-graph cache,
 BSim-style function similarity, wildcard signature matching, shared-library
-dependency and versioned-symbol resolution, and CLI/MCP agreement on both
+dependency and versioned-symbol resolution, coverage gap paging and partial
+reason accounting, provenance/confidence blocks on every answer, SHA-256
+durable decompilation artifacts, resumable background sweep jobs with
+replayable `next_call` continuations, and CLI/MCP agreement on both
 supported protocol revisions. The writerless-pipe test requires
 `mkfifo`.
 
