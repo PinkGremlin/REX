@@ -27,6 +27,7 @@
 #include "analysis/12_decompiler.inc"
 #include "analysis/17b_ir_passes.inc"
 #include "analysis/23_arch_decompiler.inc"
+#include "analysis/23b_arch_ir_passes.inc"
 #include "analysis/14_libs.inc"
 #include "analysis/15_similar.inc"
 #include "analysis/16_graph.inc"

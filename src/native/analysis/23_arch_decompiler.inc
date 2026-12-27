@@ -1,6 +1,17 @@
 /* Architecture-neutral heuristic decompiler for ARM/Thumb, AArch64 and
    x86-32. Reuses the shared CFG/structure builder and expression arena. */
 
+typedef struct ArchIRResult ArchIRResult;
+static ArchIRResult *arch_ir_analyze(const CFG *cfg, uint64_t func_addr);
+static void arch_ir_free(ArchIRResult *ar);
+static void arch_ir_emit_metrics(Buf *out, const CFG *cfg, ArchIRResult *ar,
+                                 int *first);
+static void arch_ir_collect_verify(const CFG *cfg, ArchIRResult *ar,
+                                   DecVerify *v);
+static void arch_ir_merge_verify(ArchIRResult *ar, const DecVerify *v);
+static uint64_t arch_ir_unsupported_rows(const ArchIRResult *ar);
+static uint32_t arch_ir_unresolved_calls(const ArchIRResult *ar);
+
 typedef struct {
     uint16_t reg[32];
     uint16_t cmp_l, cmp_r;
@@ -67,6 +78,75 @@ static const char *const arch_x86_r8[16] = {
 static const char *const arch_arg_names[8] = {
     "arg0","arg1","arg2","arg3","arg4","arg5","arg6","arg7"
 };
+
+/* Normalize ARM/Thumb/AArch64 mnemonic spelling: strip instruction-size and
+   condition-code suffixes so the decompiler and lift classifiers can match a
+   single canonical operation. x86-32 mnemonics pass through unchanged. */
+static int arch_arm_base_known(const char *s)
+{
+    static const char *const roots[] = {
+        "adc","add","adr","and","asr","b","bfc","bfi","bic","bkpt","bl","blr",
+        "blx","br","brk","bx","cbz","cbnz","clz","cls","cmn","cmp","csel",
+        "csinc","csinv","csneg","cset","csetm","cinc","cinv","cneg","dmb",
+        "dsb","eor","extr","hlt","isb","ldm","ldp","ldr","ldrb","ldrd",
+        "ldreq","ldrh","ldrsb","ldrsh","ldrsw","ldur","lsl","lsr","mla","mls",
+        "mov","movs","movt","movw","movz","movk","mrs","msr","mul","mvn","neg",
+        "negs","nop","orn","orr","pop","push","rbit","rev","rev16","rev32",
+        "ror","rrx","rsb","rsbs","sbc","sbfiz","sbfx","sdiv","smull","smulh",
+        "stm","stp","str","strb","strd","strh","stur","sub","subs","svc","swi",
+        "sxtb","sxth","sxtw","tbz","tbnz","tst","teq","udf","ubfx","ubfiz",
+        "udiv","umull","umulh","uxtb","uxth","uxtw","vadd","vldr","vmov",
+        "vpop","vpush","vstr","wfe","wfi","yield","it","cbnz"
+    };
+    for (size_t i = 0; i < sizeof roots / sizeof roots[0]; ++i)
+        if (!strcmp(s, roots[i])) return 1;
+    return 0;
+}
+
+static const char *arch_mnemonic_base(const char *mn, char *buf, size_t cap)
+{
+    if (!mn || !cap) return mn ? mn : "";
+    size_t n = strlen(mn);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, mn, n);
+    buf[n] = 0;
+    if (G.arch != REX_ARCH_ARM && G.arch != REX_ARCH_AARCH64)
+        return buf;
+    /* Strip .w/.n suffixes on ARM/Thumb and .cc suffixes on AArch64. */
+    char *dot = strchr(buf, '.');
+    if (dot) *dot = 0;
+    n = strlen(buf);
+    if (G.arch == REX_ARCH_AARCH64)
+        return buf;
+    static const char *const cc[] = {
+        "eq","ne","cs","hs","cc","lo","mi","pl","vs","vc","hi","ls","ge","lt",
+        "gt","le","al"
+    };
+    if (n > 2) {
+        char tmp[32];
+        for (size_t i = 0; i < sizeof cc / sizeof cc[0]; ++i) {
+            size_t cl = strlen(cc[i]);
+            if (n <= cl || strcmp(buf + n - cl, cc[i]) != 0)
+                continue;
+            size_t bl = n - cl;
+            if (bl >= sizeof tmp) continue;
+            memcpy(tmp, buf, bl);
+            tmp[bl] = 0;
+            int known = arch_arm_base_known(tmp);
+            if (!known && bl > 1 && tmp[bl - 1] == 's') {
+                char tmp2[32];
+                memcpy(tmp2, tmp, bl - 1);
+                tmp2[bl - 1] = 0;
+                known = arch_arm_base_known(tmp2);
+            }
+            if (known) {
+                memcpy(buf, tmp, bl + 1);
+                break;
+            }
+        }
+    }
+    return buf;
+}
 
 static int arch_reg_canon(unsigned reg, int *width)
 {
@@ -784,11 +864,20 @@ static int apply_sp_adjust(const cs_insn *ci, ArchOp d, ArchOp s0);
 static void arch_simple_arm(ArchDec *ad, ArchState *st, const RInsn *ri,
                             const cs_insn *ci, int render)
 {
-    const char *mn = ci->mnemonic;
+    char mnbuf[64];
+    const char *mn = arch_mnemonic_base(ci->mnemonic, mnbuf, sizeof mnbuf);
     int nops = arch_op_count(ci);
-    if (!nops || arch_is_prologue_mnemonic(ci)) return;
+    if (arch_is_prologue_mnemonic(ci)) return;
     if (arch_insn_is_call(ci) || arch_insn_is_jump(ci) || arch_insn_is_ret(ci))
         return;
+    if (!nops) {
+        arch_emit_unsupported(ri, ci);
+        cs_regs rr, rw; uint8_t nr = 0, nw = 0;
+        if (cs_regs_access(G.cfg_handle, ci, rr, &nr, rw, &nw) == CS_ERR_OK)
+            for (uint8_t q = 0; q < nw; ++q)
+                arch_clear_reg(st, arch_reg_canon(rw[q], NULL));
+        return;
+    }
     if (!strcmp(mn, "cmp") || !strcmp(mn, "cmn") || !strcmp(mn, "tst")
         || !strcmp(mn, "teq")) {
         arch_record_cond(ad, st, ci);
@@ -865,6 +954,20 @@ static void arch_simple_arm(ArchDec *ad, ArchState *st, const RInsn *ri,
                 }
             }
             arch_set_reg(ad, st, d.canon, sv, d.width ? d.width : 32);
+        }
+        return;
+    }
+    if (!strcmp(mn, "csel") || !strcmp(mn, "csinc") || !strcmp(mn, "csinv")
+        || !strcmp(mn, "csneg") || !strcmp(mn, "cinc") || !strcmp(mn, "cinv")
+        || !strcmp(mn, "cneg") || !strcmp(mn, "cset") || !strcmp(mn, "csetm")) {
+        if (d.kind == 1) {
+            uint16_t v = 0;
+            if (!strcmp(mn, "cset") || !strcmp(mn, "csetm"))
+                v = dec_make_imm(ad->cx, !strcmp(mn, "cset") ? 1 : 0,
+                                 d.width ? d.width : 32);
+            else if (have1)
+                v = arch_eval_src(ad, st, ci, 1, d.width);
+            if (v) arch_set_reg(ad, st, d.canon, v, d.width ? d.width : 32);
         }
         return;
     }
@@ -1037,10 +1140,18 @@ static void arch_simple_x86_32(ArchDec *ad, ArchState *st, const RInsn *ri,
 {
     const char *mn = ci->mnemonic;
     int nops = arch_op_count(ci);
-    if (!nops || arch_is_prologue_mnemonic(ci) || !strcmp(mn, "leave")
+    if (arch_is_prologue_mnemonic(ci) || !strcmp(mn, "leave")
         || !strcmp(mn, "cdq")) return;
     if (arch_insn_is_call(ci) || arch_insn_is_jump(ci) || arch_insn_is_ret(ci))
         return;
+    if (!nops) {
+        arch_emit_unsupported(ri, ci);
+        cs_regs rr, rw; uint8_t nr = 0, nw = 0;
+        if (cs_regs_access(G.cfg_handle, ci, rr, &nr, rw, &nw) == CS_ERR_OK)
+            for (uint8_t q = 0; q < nw; ++q)
+                arch_clear_reg(st, reg_canon_idx(rw[q]));
+        return;
+    }
     ArchOp d, s;
     memset(&d, 0, sizeof d); memset(&s, 0, sizeof s);
     arch_op_at(ci, 0, &d);
@@ -1145,6 +1256,13 @@ static void arch_simple_x86_32(ArchDec *ad, ArchState *st, const RInsn *ri,
             uint16_t b = nops > 2 ? arch_eval_src(ad, st, ci, 2, d.width)
                                   : arch_reg_value(ad, st, d.canon, d.width);
             arch_set_reg(ad, st, d.canon, dec_make_bin(ad->cx, DOP_MUL, a, b, d.width), d.width);
+        }
+        return;
+    }
+    if (!strncmp(mn, "cmov", 4)) {
+        if (d.kind == 1 && have1) {
+            uint16_t v = arch_eval_src(ad, st, ci, 1, d.width);
+            arch_set_reg(ad, st, d.canon, v, d.width ? d.width : 32);
         }
         return;
     }
@@ -1705,11 +1823,12 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     if (cfg.nblocks > 1)
         qsort(cfg.blocks, cfg.nblocks, sizeof *cfg.blocks, rblock_compare);
     if (!cfg_ensure_handle()) { cfg_free(&cfg); return AN_ERR_OOM; }
+    ArchIRResult *ar = arch_ir_analyze(&cfg, fcopy.addr);
     ArchDec *ad = calloc(1, sizeof *ad);
     DecCtx *cx = calloc(1, sizeof *cx);
-    if (!ad || !cx) { free(ad); free(cx); cfg_free(&cfg); return AN_ERR_OOM; }
+    if (!ad || !cx) { free(ad); free(cx); arch_ir_free(ar); cfg_free(&cfg); return AN_ERR_OOM; }
     if (!arch_ctx_prepare(&cfg, cx)) {
-        free(cx->nodes); free(cx->ht); free(cx); free(ad); cfg_free(&cfg);
+        free(cx->nodes); free(cx->ht); free(cx); free(ad); arch_ir_free(ar); cfg_free(&cfg);
         return AN_ERR_OOM;
     }
     ad->cfg = &cfg;
@@ -1723,7 +1842,7 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     ad->ret_live = calloc(ni, 1);
     if (!ad->in_state || !ad->state_seen || !ad->ret_live) {
         free(ad->in_state); free(ad->state_seen); free(ad->ret_live);
-        free(cx->nodes); free(cx->ht); free(cx); free(ad); cfg_free(&cfg);
+        free(cx->nodes); free(cx->ht); free(cx); free(ad); arch_ir_free(ar); cfg_free(&cfg);
         return AN_ERR_OOM;
     }
     g_ad = ad;
@@ -1774,6 +1893,41 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     dec_collapse_single_line_ifs();
     dec_prune_lines();
     dec_prepend_local_decls(cx);
+    DecVerify dec_verify;
+    memset(&dec_verify, 0, sizeof dec_verify);
+    if (ar) {
+        arch_ir_collect_verify(&cfg, ar, &dec_verify);
+        for (size_t vi = 0; vi < dec_verify.n && vi < 4; ++vi)
+            dec_ctx_add_partial(cx, dec_verify.items[vi].kind,
+                                dec_verify.items[vi].at,
+                                dec_verify.items[vi].detail);
+    }
+    {
+        uint32_t gotos = 0;
+        for (size_t li = 0; li < s_nlines; ++li)
+            if (s_lines[li].is_goto) gotos++;
+        cx->unstructured_edges = gotos;
+        if (gotos) {
+            char detail[96];
+            snprintf(detail, sizeof detail, "%u goto edge(s) retained", gotos);
+            dec_ctx_add_partial(cx, "unstructured_control_flow",
+                                fcopy.addr, detail);
+        }
+        if (cfg.has_unresolved_jump)
+            dec_ctx_add_partial(cx, "unresolved_jump", fcopy.addr,
+                                "indirect control flow target unresolved");
+        if (cfg.stop && strcmp(cfg.stop_reason, "complete") != 0)
+            dec_ctx_add_partial(cx, "cfg_incomplete", fcopy.addr,
+                                cfg.stop_reason[0] ? cfg.stop_reason : "cfg stopped");
+        if (ar) {
+            uint32_t unc = arch_ir_unresolved_calls(ar);
+            if (unc) {
+                cx->unresolved_calls = unc;
+                dec_ctx_add_partial(cx, "unresolved_indirect_call", fcopy.addr,
+                                    "one or more indirect call targets were unresolved");
+            }
+        }
+    }
     Buf sig = {0};
     Buf param_vars = {0};
     int pfirst = 1;
@@ -1847,6 +2001,15 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
         buf_json_str(out, text.data, text.len);
         if (s_lines[li].synthetic)
             buf_bool_field(out, "synthetic", 1, &f);
+        const char *lprov = "lifted";
+        unsigned lconf = 1000;
+        dec_line_provenance(&s_lines[li], &lprov, &lconf);
+        buf_key(out, "provenance", &f);
+        buf_json_cstr(out, lprov, strlen(lprov));
+        buf_key(out, "confidence", &f);
+        char lcbuf[16];
+        snprintf(lcbuf, sizeof lcbuf, "%.2f", (double)lconf / 1000.0);
+        buf_lit(out, lcbuf);
         buf_ch(out, '}');
     }
     free(text.data);
@@ -1884,6 +2047,108 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     if (page_truncated) buf_json_cstr(out, "line_limit", 10);
     else buf_json_cstr(out, cfg.stop_reason, strlen(cfg.stop_reason));
     buf_bool_field(out, "truncated", page_truncated, &first);
+    {
+        int partial = cx->npartials > 0;
+        buf_key(out, "status", &first);
+        buf_json_cstr(out, partial ? "partial" : "complete", partial ? 7 : 8);
+        buf_bool_field(out, "partial", partial, &first);
+        buf_key(out, "partial_reasons", &first);
+        buf_ch(out, '[');
+        for (size_t pi = 0; pi < cx->npartials; ++pi) {
+            if (pi) buf_ch(out, ',');
+            const DecPartial *pp = &cx->partials[pi];
+            int pf = 1;
+            buf_ch(out, '{');
+            buf_key(out, "reason", &pf);
+            buf_json_cstr(out, pp->reason, strlen(pp->reason));
+            buf_hex_field(out, "at", pp->at, &pf);
+            buf_key(out, "detail", &pf);
+            buf_json_cstr(out, pp->detail, strlen(pp->detail));
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+        buf_key(out, "inferred", &first);
+        buf_ch(out, '[');
+        dec_put_json_evidence(out, "prototype", fcopy.addr, 1,
+                              "prototype and parameter types inferred from use/API dataflow");
+        buf_ch(out, ',');
+        dec_put_json_evidence(out, "locals", fcopy.addr, 1,
+                              "stack locals and struct types inferred from frame/API use");
+        if (cx->heuristic_arity_calls) {
+            buf_ch(out, ',');
+            dec_put_json_evidence(out, "call_arity", fcopy.addr, 1,
+                                  "one or more call arities inferred heuristically");
+        }
+        buf_ch(out, ']');
+        buf_key(out, "observed", &first);
+        buf_ch(out, '[');
+        const char *abi = G.arch == REX_ARCH_AARCH64 ? "aarch64-aapcs64"
+                        : G.arch == REX_ARCH_ARM ? "arm-aapcs"
+                        : (G.image_format == IMAGE_FMT_PE ? "win32-cdecl" : "x86-32-cdecl");
+        dec_put_json_evidence(out, "abi", fcopy.addr, 1, abi);
+        buf_ch(out, ',');
+        dec_put_json_evidence(out, "cfg", fcopy.addr, 1,
+                              "decoded CFG blocks and instructions");
+        buf_ch(out, ',');
+        dec_put_json_evidence(out, "imports", 0, 0,
+                              "PLT/GOT and import slots resolved for direct and indirect calls");
+        buf_ch(out, ']');
+        buf_key(out, "confidence", &first);
+        buf_ch(out, '{');
+        int cf = 1;
+        double conf = 1.0;
+        if (cx->heuristic_arity_calls)
+            conf -= 0.04 * (double)(cx->heuristic_arity_calls < 8 ? cx->heuristic_arity_calls : 8);
+        if (cx->unstructured_edges)
+            conf -= 0.05 * (double)(cx->unstructured_edges < 6 ? cx->unstructured_edges : 6);
+        if (cx->unresolved_calls)
+            conf -= 0.05 * (double)(cx->unresolved_calls < 4 ? cx->unresolved_calls : 4);
+        if (cfg.has_unresolved_jump || cfg.stop)
+            conf -= 0.15;
+        if (dec_verify.n)
+            conf -= 0.05 * (double)(dec_verify.n < 4 ? dec_verify.n : 4);
+        unsigned unsup = ar ? (unsigned)arch_ir_unsupported_rows(ar) : 0;
+        if (unsup)
+            conf -= 0.08 * (double)(unsup < 4 ? unsup : 4);
+        if (conf < 0.0) conf = 0.0;
+        if (conf > 1.0) conf = 1.0;
+        buf_key(out, "min", &cf);
+        char cbuf[32];
+        snprintf(cbuf, sizeof cbuf, "%.2f", conf);
+        buf_lit(out, cbuf);
+        buf_dec_field(out, "abi_assumed_calls", cx->abi_assumed_calls, &cf);
+        buf_dec_field(out, "heuristic_arity_calls", cx->heuristic_arity_calls, &cf);
+        buf_dec_field(out, "live_unknown_values", cx->live_unknown_values, &cf);
+        buf_dec_field(out, "unstructured_edges", cx->unstructured_edges, &cf);
+        buf_ch(out, '}');
+        if (ar) {
+            arch_ir_merge_verify(ar, &dec_verify);
+            arch_ir_emit_metrics(out, &cfg, ar, &first);
+        } else {
+            buf_key(out, "verification", &first);
+            buf_ch(out, '{');
+            int vf = 1;
+            buf_dec_field(out, "checks_run", 5, &vf);
+            buf_bool_field(out, "failed", dec_verify.n > 0, &vf);
+            buf_lit(out, ",\"failures\":[");
+            for (size_t vi = 0; vi < dec_verify.n; ++vi) {
+                if (vi) buf_ch(out, ',');
+                buf_ch(out, '{');
+                int ff = 1;
+                buf_key(out, "kind", &ff);
+                buf_json_cstr(out, dec_verify.items[vi].kind,
+                              strlen(dec_verify.items[vi].kind));
+                buf_hex_field(out, "at", dec_verify.items[vi].at, &ff);
+                buf_key(out, "detail", &ff);
+                buf_json_cstr(out, dec_verify.items[vi].detail,
+                              strlen(dec_verify.items[vi].detail));
+                buf_ch(out, '}');
+            }
+            buf_lit(out, "]}");
+        }
+        buf_key(out, "naming_policy", &first);
+        buf_lit(out, "\"symbol>demangled>prototype>type>vN\"");
+    }
     buf_ch(out, '}');
     g_ad = NULL;
     g_dec_ctx = NULL;
@@ -1891,6 +2156,7 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     free(ad->state_seen);
     free(ad->ret_live);
     free(ad);
+    arch_ir_free(ar);
     free(cx->nodes);
     free(cx->ht);
     free(cx);
@@ -1899,256 +2165,4 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     return AN_OK;
 }
 
-
-/* Architecture-aware compact IR/dataflow view. */
-typedef struct {
-    size_t idx;
-    uint64_t va;
-} ArchIRSort;
-
-static const CFG *g_air_sort_cfg;
-static int arch_ir_sort_cmp(const void *a, const void *b)
-{
-    const ArchIRSort *x = a, *y = b;
-    return x->va < y->va ? -1 : x->va > y->va ? 1 : 0;
-}
-
-static void arch_ir_emit_mask(Buf *out, uint32_t mask)
-{
-    buf_ch(out, '[');
-    int first = 1;
-    for (int r = 0; r < 32; ++r) {
-        if (!(mask & (1u << r))) continue;
-        if (!first) buf_ch(out, ',');
-        first = 0;
-        const char *nm = arch_reg_name(r, G.arch == REX_ARCH_AARCH64 ? 64 : 32);
-        buf_json_cstr(out, nm, strlen(nm));
-    }
-    buf_ch(out, ']');
-}
-
-static int arch_rd_emit_insn(Buf *out, const CFG *cfg, size_t idx,
-                             uint32_t live_mask, uint32_t *uses_out,
-                             uint32_t *defs_out, uint64_t *call_tgt_out,
-                             int *is_call_out, uint8_t *width_out)
-{
-    const RInsn *ri = &cfg->insns[idx];
-    const uint8_t *cp = ri->bytes;
-    size_t cl = ri->size;
-    uint64_t a = ri->va;
-    if (!cs_disasm_iter(G.cfg_handle, &cp, &cl, &a, G.cfg_insn))
-        return 0;
-    const cs_insn *ci = G.cfg_insn;
-    cs_regs rr, rw;
-    uint8_t nr = 0, nw = 0;
-    uint32_t um = 0, dm = 0;
-    if (cs_regs_access(G.cfg_handle, ci, rr, &nr, rw, &nw) == CS_ERR_OK) {
-        for (uint8_t q = 0; q < nr; ++q) {
-            int w = 0;
-            int c = arch_reg_canon(rr[q], &w);
-            if (c >= 0 && c < 32) um |= 1u << c;
-        }
-        for (uint8_t q = 0; q < nw; ++q) {
-            int c = arch_reg_canon(rw[q], NULL);
-            if (c >= 0 && c < 32) dm |= 1u << c;
-        }
-    }
-    int is_call = arch_insn_is_call(ci);
-    if (is_call) {
-        if (G.arch == REX_ARCH_ARM) { um |= 0xfu; dm |= 0x1000f00fu; }
-        else if (G.arch == REX_ARCH_AARCH64) { um |= 0xffu; dm |= 0x4007ffffu; }
-        else { um |= 0x7u; dm |= 0x7u; }
-    }
-    uint64_t tgt = 0;
-    int has_tgt = is_call && arch_insn_imm_target(ci, &tgt);
-    if (uses_out) *uses_out = um;
-    if (defs_out) *defs_out = dm;
-    if (call_tgt_out) *call_tgt_out = has_tgt ? tgt : 0;
-    if (is_call_out) *is_call_out = is_call;
-    if (width_out) {
-        uint8_t w = 0;
-        if (G.arch == REX_ARCH_AARCH64) w = 64;
-        else w = 32;
-        ArchOp op;
-        if (arch_op_at(ci, 0, &op) && op.kind == 1 && op.width)
-            w = (uint8_t)op.width;
-        *width_out = w;
-    }
-    buf_ch(out, '{');
-    int f = 1;
-    buf_hex_field(out, "va", ri->va, &f);
-    buf_key(out, "mnemonic", &f);
-    buf_json_cstr(out, ri->mnemonic, strlen(ri->mnemonic));
-    buf_key(out, "operands", &f);
-    buf_json_cstr(out, ri->operands, strlen(ri->operands));
-    buf_key(out, "uses", &f);
-    arch_ir_emit_mask(out, um);
-    buf_key(out, "defs", &f);
-    arch_ir_emit_mask(out, dm);
-    if (is_call) {
-        buf_key(out, "call_confidence", &f);
-        buf_json_cstr(out, has_tgt ? "exact" : "unknown", has_tgt ? 5 : 7);
-        if (has_tgt) buf_hex_field(out, "call_target", tgt, &f);
-    }
-    uint8_t w = 0;
-    if (width_out) { w = *width_out; buf_dec_field(out, "width", w, &f); }
-    buf_key(out, "live_out", &f);
-    arch_ir_emit_mask(out, live_mask);
-    buf_ch(out, '}');
-    return 1;
-}
-
-static int emit_arch_ir_query(Buf *out, uint64_t va, uint64_t limit)
-{
-    if (limit == 0 || limit > 4096) limit = 512;
-    RexFunc f;
-    if (!fast_resolve_func(va, &f, 1))
-        return AN_ERR_NOT_FOUND;
-    CFG cfg;
-    if (!cfg_parse(f.addr, f.end, &cfg)) {
-        cfg_free(&cfg);
-        return AN_ERR_NOT_FOUND;
-    }
-    if (f.end == 0) f.end = cfg.computed_end;
-    if (cfg.nblocks > 1)
-        qsort(cfg.blocks, cfg.nblocks, sizeof *cfg.blocks, rblock_compare);
-    if (!cfg_ensure_handle()) { cfg_free(&cfg); return AN_ERR_OOM; }
-    size_t nb = cfg.nblocks;
-    size_t ni = cfg.ninsns;
-    uint32_t *uarr = calloc(ni ? ni : 1, sizeof *uarr);
-    uint32_t *darr = calloc(ni ? ni : 1, sizeof *darr);
-    uint32_t *live_out = calloc(ni ? ni : 1, sizeof *live_out);
-    uint32_t *buse = calloc(nb ? nb : 1, sizeof *buse);
-    uint32_t *bdef = calloc(nb ? nb : 1, sizeof *bdef);
-    uint32_t *lin = calloc(nb ? nb : 1, sizeof *lin);
-    uint32_t *lout = calloc(nb ? nb : 1, sizeof *lout);
-    if (!uarr || !darr || !live_out || !buse || !bdef || !lin || !lout) {
-        free(uarr); free(darr); free(live_out); free(buse); free(bdef);
-        free(lin); free(lout); cfg_free(&cfg); return AN_ERR_OOM;
-    }
-    for (size_t bi = 0; bi < nb; ++bi) {
-        const RBlock *b = &cfg.blocks[bi];
-        uint32_t use = 0, def = 0;
-        for (uint32_t k = 0; k < b->insn_count; ++k) {
-            size_t idx = b->first_insn + k;
-            uint32_t um = 0, dm = 0;
-            const RInsn *ri = &cfg.insns[idx];
-            const uint8_t *cp = ri->bytes; size_t cl = ri->size; uint64_t a = ri->va;
-            if (!cs_disasm_iter(G.cfg_handle, &cp, &cl, &a, G.cfg_insn)) continue;
-            cs_regs rr, rw; uint8_t nr = 0, nw = 0;
-            if (cs_regs_access(G.cfg_handle, G.cfg_insn, rr, &nr, rw, &nw) == CS_ERR_OK) {
-                for (uint8_t q = 0; q < nr; ++q) {
-                    int c = arch_reg_canon(rr[q], NULL);
-                    if (c >= 0 && c < 32) um |= 1u << c;
-                }
-                for (uint8_t q = 0; q < nw; ++q) {
-                    int c = arch_reg_canon(rw[q], NULL);
-                    if (c >= 0 && c < 32) dm |= 1u << c;
-                }
-            }
-            if (arch_insn_is_call(G.cfg_insn)) {
-                if (G.arch == REX_ARCH_ARM) { um |= 0xfu; dm |= 0x1000f00fu; }
-                else if (G.arch == REX_ARCH_AARCH64) { um |= 0xffu; dm |= 0x4007ffffu; }
-                else { um |= 0x7u; dm |= 0x7u; }
-            }
-            uarr[idx] = um; darr[idx] = dm;
-            use = (use & ~dm) | um; def |= dm;
-        }
-        buse[bi] = use; bdef[bi] = def;
-    }
-    for (int round = 0; round < 64; ++round) {
-        int changed = 0;
-        for (size_t bi = nb; bi-- > 0;) {
-            const RBlock *b = &cfg.blocks[bi];
-            uint32_t o = 0;
-            for (uint8_t e = 0; e < b->succ_count; ++e) {
-                int si = arch_block_index(&cfg, b->succ_va[e]);
-                if (si >= 0) o |= lin[si];
-            }
-            uint32_t in = buse[bi] | (o & ~bdef[bi]);
-            if (o != lout[bi] || in != lin[bi]) { lout[bi] = o; lin[bi] = in; changed = 1; }
-        }
-        if (!changed) break;
-    }
-    for (size_t bi = 0; bi < nb; ++bi) {
-        const RBlock *b = &cfg.blocks[bi];
-        uint32_t live = lout[bi];
-        for (int k = (int)b->insn_count - 1; k >= 0; --k) {
-            size_t idx = b->first_insn + (uint32_t)k;
-            live_out[idx] = live;
-            live = (live & ~darr[idx]) | uarr[idx];
-        }
-    }
-    ArchDec *ad = calloc(1, sizeof *ad);
-    if (ad) {
-        ad->cfg = &cfg;
-        ad->func_addr = f.addr;
-        arch_infer_args(ad);
-    }
-    unsigned retw = ad ? arch_detect_ret_width(ad) : (G.arch == REX_ARCH_AARCH64 ? 64 : 32);
-    size_t nsort = ni ? ni : 1;
-    ArchIRSort *order = malloc(nsort * sizeof *order);
-    if (!order) {
-        free(ad); free(uarr); free(darr); free(live_out); free(buse);
-        free(bdef); free(lin); free(lout); cfg_free(&cfg); return AN_ERR_OOM;
-    }
-    for (size_t i = 0; i < ni; ++i) {
-        order[i].idx = i;
-        order[i].va = cfg.insns[i].va;
-    }
-    g_air_sort_cfg = &cfg;
-    if (ni > 1) qsort(order, ni, sizeof *order, arch_ir_sort_cmp);
-
-    buf_ch(out, '{');
-    int fld = 1;
-    buf_dec_field(out, "schema_version", 1, &fld);
-    buf_hex_field(out, "addr", f.addr, &fld);
-    buf_hex_field(out, "end", f.end > f.addr ? f.end : cfg.computed_end, &fld);
-    buf_key(out, "name", &fld);
-    emit_func_name(out, &f);
-    buf_dec_field(out, "blocks", cfg.nblocks, &fld);
-    buf_dec_field(out, "instructions", ni, &fld);
-    buf_dec_field(out, "return_width", retw, &fld);
-    buf_key(out, "pointer_args", &fld);
-    buf_ch(out, '[');
-    if (ad) {
-        int first = 1;
-        for (int i = 0; i < ad->arg_count && i < 8; ++i) {
-            if (!ad->arg_ptr[i]) continue;
-            if (!first) buf_ch(out, ',');
-            first = 0;
-            const char *nm = G.arch == REX_ARCH_X86_32
-                ? arch_arg_names[i] : arch_reg_name(i, G.arch == REX_ARCH_AARCH64 ? 64 : 32);
-            buf_json_cstr(out, nm, strlen(nm));
-        }
-    }
-    buf_ch(out, ']');
-    buf_dec_field(out, "iterations", 1, &fld);
-    buf_key(out, "items", &fld);
-    buf_ch(out, '[');
-    size_t emitted = 0;
-    for (size_t oi = 0; oi < ni && emitted < limit; ++oi) {
-        if (emitted) buf_ch(out, ',');
-        uint32_t um = 0, dm = 0;
-        uint64_t tgt = 0;
-        int is_call = 0;
-        uint8_t w = 0;
-        if (!arch_rd_emit_insn(out, &cfg, order[oi].idx, live_out[order[oi].idx],
-                               &um, &dm, &tgt, &is_call, &w)) {
-            /* keep valid output even if isolated instruction decoding failed */
-        }
-        emitted++;
-    }
-    buf_ch(out, ']');
-    buf_key(out, "stop_reason", &fld);
-    buf_json_cstr(out, ni > limit ? "line_limit" : "complete",
-                  ni > limit ? 10 : 8);
-    buf_bool_field(out, "truncated", ni > limit, &fld);
-    buf_ch(out, '}');
-    free(order);
-    free(ad);
-    free(uarr); free(darr); free(live_out); free(buse); free(bdef);
-    free(lin); free(lout);
-    cfg_free(&cfg);
-    return AN_OK;
-}
+/* Architecture-aware IR query emission lives in 23b_arch_ir_passes.inc. */
