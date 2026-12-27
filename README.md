@@ -50,10 +50,10 @@ never executes the input.
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
 | Functions and CFG | Discovery from symbols/FDEs/entry/init arrays/PLT plus recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, cross-block jump-table recovery (4/8-byte plus byte/word relative-base and PIC base+index variants, bounded computed-goto propagation), unresolved jump evidence (`unresolved_jump_sites`), paged CFG, call graph with resolution confidence and reverse `callers` |
-| References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles plus vtable-dispatch `virtual_call` hits, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`), relocation/pointer data refs, persistent whole-program reference-graph cache (`index`/`graph`) across sessions with `virtual_call`/`vtable_reference` edges, and bounded dependency resolution (`deps`/`resolve`) with shared-library symbol/version matching |
+| References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles plus vtable-dispatch `virtual_call` hits, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`, `import`, `library`), relocation/pointer data refs, paged persistent whole-program reference-graph cache (`index`/`graph`) across sessions with `virtual_call`/`vtable_reference`/`dependency_import` edges, per-function BSim fingerprints, cache-reusing `refs` provenance, and bounded dependency resolution (`deps`/`resolve`) with `/etc/ld.so.cache`, `$LIB`/`$PLATFORM`, shared-library symbol/version matching and diagnostics |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
-| Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`) and normalized 256-byte FLIRT-style signatures with arbitrary `??` wildcard database patterns and optional any-length matching (`sig`) |
+| Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`), persistent cross-binary BSim fingerprint DBs (`bsim build`/`bsim`, `similar --db`), and FLIRT-style signatures (`sig`) with 8192-byte full-length wildcard patterns, length ranges, CRC32/tail checks, arbitrary `??` patterns, and both REXSIG3 text and native REXSIGB1 binary databases |
 | IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, string/immediate annotations and return casts |
@@ -372,14 +372,13 @@ not an algorithmic regression.
 
 New static-analysis first answers remain sub-millisecond in the local
 `python3 bench/features.py --runs 15 --slow-runs 3` harness: `funcs` 16 rows
-on `perf` ~0.46 ms and on `libLLVM.so` ~0.83 ms, `func` ~0.39 ms, `cfg`
-~0.44 ms, `callgraph` ~0.40-0.48 ms, `analyze` on a small fixture ~0.23 ms,
-`line` ~0.23 ms, `dwarf` ~0.24 ms, `inline` ~0.24 ms, `decompile` ~0.38-0.42
-ms, paged `decompile` ~0.40 ms, resumed `decompile` ~0.39 ms, `decompile-all`
-~0.51 ms, paged `cfg` ~0.37 ms, `callers` on a fixture ~0.40 ms, `demangle`
-~0.23 ms, `refs /usr/bin/perf` ~65-66 ms, and warmed
-`analyze build/rex`/`funcs --discover` ~0.3-0.5 ms (cold single-core
-~144-150 ms, still under the 150 ms gate).
+on `perf` ~0.43 ms and on `libLLVM.so` ~0.76 ms, `func` ~0.39 ms, `cfg`
+~0.39 ms, `callgraph` ~0.41 ms, `analyze` on a small fixture ~0.23 ms, `line`
+~0.24 ms, `dwarf` ~0.26 ms, `inline` ~0.28 ms, `decompile` ~0.43 ms, paged
+`decompile` ~0.46 ms, resumed `decompile` ~0.45 ms, `decompile-all` ~0.53 ms,
+paged `cfg` ~0.38 ms, `callers` on a fixture ~0.39 ms, `demangle` ~0.22 ms,
+`refs /usr/bin/perf` ~62 ms, and warmed `analyze build/rex`/`funcs --discover`
+~0.34-0.53 ms (cold single-core ~145-150 ms, still under the 150 ms gate).
 Whole-binary operations are bounded and substantially faster after the
 discovery/CFG cleanup: cold `analyze ./build/rex` ~147 ms and
 `funcs --discover ./build/rex` ~147 ms (complete recovery of ~2.6k functions
@@ -585,28 +584,46 @@ reported separately within a 64 MiB scan budget. A function table that does
 not cover the executable image enough (ignoring unresolved seeds) triggers
 bounded discovery before scanning.
 
-`index`/`build_index` builds and persists a compact whole-program reference
-graph (functions, strings, globals, RTTI/type names, vtables, typed edges from
-CFG instructions, switch tables, relocations, data pointers and vtable methods)
-under `$REX_CACHE_DIR`, `$XDG_CACHE_HOME/rex` or `~/.cache/rex`, validated
-against file identity (dev/inode/size/mtime/ctime) and mmap-loaded for
-low-memory queries. `graph`/`reference_graph` returns incident incoming/outgoing
-edges or paginated node listings by kind. The cache is bounded to 262,144 nodes,
-1,048,576 edges and 8 MiB of names per image and reports `truncated` when capped.
+`index`/`build_index` builds and persists a paged whole-program reference graph
+(functions, strings, globals, RTTI/type names, vtables, resolved imports, typed
+edges from CFG instructions, switch tables, relocations, data pointers, vtable
+methods, virtual calls, exception edges and dependency-import edges) under
+`$REX_CACHE_DIR`, `$XDG_CACHE_HOME/rex` or `~/.cache/rex`, validated against
+file identity (dev/inode/size/mtime/ctime) and mmap-loaded for low-memory
+queries. Cache format version 5 stores nodes, edges, outgoing indexes, names and
+function fingerprints in bounded pages (65,536 nodes / 131,072 edges / 2 MiB
+names / 4,096 fingerprints per page), raising effective limits to 4M nodes,
+8M edges, 128 MiB names and 1M fingerprints with `paged:true`, `pages`,
+`fingerprints`, `imports` and `truncated:false` on supported binaries. `graph`/
+`reference_graph` returns incident incoming/outgoing edges or paginated node
+listings by kind. `refs`/`references` reuses a valid identity-matched index
+cache when present, reporting `cache_hit`, `cache_source` (`graph_cache` or
+`cfg_scan`), `cache_path`, `cache_version` and `cache_pages` while preserving
+cached validation flags and decoding instruction mnemonics/operands; an absent,
+stale or corrupt cache falls back transparently to the CFG scan.
 `similar` ranks functions by a compact 24-lane MinHash sketch over normalized
 instruction/bigram tokens plus CFG shape statistics within a bounded scan
-budget; signatures serialize up to a 256-byte pattern with automatic masking
-of branches/addresses/immediates, and databases may contain arbitrary `??`
-wildcards (contiguous or space-separated bytes) with `*` length wildcard.
+budget. Function fingerprints are persisted in the index cache and in standalone
+`REXBSIM1` databases built by `bsim build FILE --out DB`; `similar FILE --va VA
+--db DB` (CLI alias `bsim FILE --va VA --db DB`) ranks foreign-image matches
+deterministically with `image`/`source_addr` labels instead of current-image
+addresses. FLIRT-style signatures store 8,192-byte full-function wildcard
+patterns in compact per-entry allocations under a 16 MiB database budget, with
+length ranges, CRC32 over masked bytes, tail patterns, arbitrary `??` patterns
+and `*` length wildcard; `sig make` writes REXSIG3 text or `--binary` REXSIGB1
+binary databases and `sig match` auto-detects both.
 `deps` resolves direct and transitive `DT_NEEDED` libraries through
-RPATH/RUNPATH/`$ORIGIN`/`LD_LIBRARY_PATH`, `/etc/ld.so.conf` /
-`/etc/ld.so.conf.d`, and standard directories (bounded to 64 libraries), and
-`resolve` matches undefined dynamic imports (including GNU version requirements
-from `.gnu.version_r`) against each dependency's `.dynsym` and
-`.gnu.version_d` exports with exact/unversioned fallback reporting. Dependency
-parsing falls back to DT_SYMTAB/DT_STRTAB plus DT_HASH/GNU_HASH when section
-headers are absent; local file identity is used for cache validation rather
-than a daemon or global database.
+RPATH/RUNPATH/`$ORIGIN`/`$LIB`/`$PLATFORM`/`LD_LIBRARY_PATH`,
+`/etc/ld.so.cache`, `/etc/ld.so.conf` / `/etc/ld.so.conf.d`, and standard
+directories (bounded to 64 libraries), and `resolve` matches undefined dynamic
+imports (including GNU version requirements from `.gnu.version_r`) against each
+dependency's `.dynsym` and `.gnu.version_d` exports with exact/unversioned
+fallback reporting plus `version_mismatch`/`version_available` diagnostics.
+Dependency parsing falls back to DT_SYMTAB/DT_STRTAB plus DT_HASH/GNU_HASH when
+section headers are absent; local file identity is used for cache validation
+rather than a daemon or global database. `index`/`graph` integrates resolved
+dependency symbols as `import` nodes (for example `dep_func@VERS_1.0
+[libdep.so]`) linked from PLT stubs by `dependency_import` edges.
 
 The decompiler is a heuristic lifter: it computes dominators/postdominators
 and natural loops to emit structured `if`/`else`, `while`/`break`/`continue` and
@@ -635,6 +652,7 @@ Go type/pclntab tables are not parsed.
 
 Not yet implemented: runtime debugging, core-dump inspection, binary
 comparison, copy-only patching, emulation, full DWARF location lists,
-annotations/comments persistence and non-ELF formats. Cross-binary BSim
-matching and section-less dependency parsing are not exposed yet; signature
+annotations/comments persistence and non-ELF formats. Paged index/refs cache,
+cross-binary BSim databases, native binary signatures and section-less
+dependency parsing are implemented; signature
 patterns cover up to 256 bytes.
