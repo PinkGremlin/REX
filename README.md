@@ -50,9 +50,10 @@ never executes the input.
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
 | Functions and CFG | Discovery from symbols/FDEs/entry/init arrays/PLT plus recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, cross-block jump-table recovery, paged CFG, call graph and reverse `callers` |
-| References | Executable operand xrefs plus relocation and absolute pointer data references with function attribution |
+| References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`), relocation/pointer data refs, persistent whole-program reference-graph cache (`index`/`graph`) across sessions, and bounded dependency resolution (`deps`/`resolve`) with shared-library symbol/version matching |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
+| Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`) and normalized 256-byte FLIRT-style signatures with arbitrary `??` wildcard database patterns and optional any-length matching (`sig`) |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, string/immediate annotations and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
@@ -165,8 +166,9 @@ and `search` for server-side string/byte/symbol lookup.
 # Exact symbol lookup
 ./build/rex functions ./program --name main
 
-# Direct operand references to an ELF virtual address
+# CFG-validated references to an ELF virtual address (xrefs is an alias)
 ./build/rex xrefs ./program --va 0x310030 --limit 64
+./build/rex refs ./program --va 0x310030 --limit 64
 
 # Static ELF model
 ./build/rex summary ./program
@@ -199,12 +201,18 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex decompile ./program --va 0x401000 --line-start 512 --line-limit 512
 ./build/rex decompile-all ./program --limit 4 --line-limit 128
 
-# Stripped coverage, RTTI/vtables, demangling and signatures
+# Stripped coverage, RTTI/vtables, demangling, similarity, signatures and shared libraries
 ./build/rex analyze ./program
 ./build/rex vtables ./program --limit 32
 ./build/rex demangle _ZNSt6vectorIiSaIiEE9push_backEOi
+./build/rex similar ./program --va 0x401000 --limit 16 --min-score 40
 ./build/rex sig make ./lib.so --out lib.sig
 ./build/rex sig match ./program --db lib.sig
+./build/rex index ./program [--rebuild]
+./build/rex graph ./program --va 0x401000
+./build/rex graph ./program --kind vtable --limit 16
+./build/rex deps ./program --limit 32
+./build/rex resolve ./program --name printf
 ```
 
 Use `--json` for explicit JSON output on commands that accept it; REX's JSON is
@@ -364,12 +372,12 @@ New static-analysis first answers remain sub-millisecond in the local
 `decompile` ~0.40 ms, `decompile-all` ~0.60 ms, paged `cfg` ~0.40 ms,
 `callers` on a fixture ~0.43 ms, `demangle` ~0.23 ms, and `vtables`
 ~0.35 ms. Whole-binary operations are bounded and substantially faster after
-the discovery/CFG cleanup: `analyze ./build/rex` ~212 ms and
-`funcs --discover ./build/rex` ~216 ms (complete recovery of 2,526 functions
+the discovery/CFG cleanup: `analyze ./build/rex` ~222 ms and
+`funcs --discover ./build/rex` ~224 ms (complete recovery of 2,574 functions
 and 100% of `.text`, including gap scanning and cross-block jump-table
 resolution, down from ~655/658 ms before optimization). `refs` is a
-whole-executable operand sweep plus data-reference scan: ~184 ms on `/usr/bin/perf`
-(3 MB `.text`) and ~7 ms on `/usr/bin/ls`; `callers` is likewise a linear
+CFG-aware function-range scan plus data-reference scan: ~213 ms on `/usr/bin/perf`
+(3 MB `.text`); `callers` is likewise a linear
 executable sweep (~104 ms on `build/rex` after analysis, plus one-time
 discovery on cold stripped queries). Use paged `function_cfg`/`decompile`,
 `references`/`callers` with limits, or a fixture-sized target when latency
@@ -384,6 +392,15 @@ pages around 0.4 ms; in an analyzed MCP session the fully recovered
 structured body (10,621 lines) is recovered before slicing. On a cold stripped
 binary, the first query for an address outside symbol/FDE coverage pays the
 one-time recursive discovery cost so boundaries match the post-`analyze` state.
+
+The new indexing path is bounded and memory-conscious: on `build/rex`,
+`index` builds a 2,574-function / ~17k-edge cache in ~0.55 s with ~24 MiB peak
+RSS, subsequent `graph` queries run in ~3-4 ms / ~3.6 MiB RSS using the
+mmap-backed cache, and `refs` runs in ~213 ms on `/usr/bin/perf` (~11 MiB RSS).
+CFG-aware `refs` uses function-range linear candidate scans and parses the CFG
+only for functions containing candidate hits or indirect jumps; on small
+fixtures it stays around 1-2 ms. `similar` and signature matching are bounded
+by function/CFG limits and use compact fixed-size sketches/patterns.
 
 The speedup comes from keeping results unchanged while removing repeated
 whole-binary work: the linear executable sweep uses a detail-free decoder and
@@ -440,7 +457,7 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 36 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 38 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
@@ -449,8 +466,11 @@ lookup, type-aware decompilation and stack locals, static pointer data
 references, UTF-16LE strings, C++/legacy Rust/Rust v0/Go demangling,
 RTTI/vtables (including stripped relocation recovery), exact masked signature
 make/match, DWARF location lists and `inline` frame/variable reconstruction,
-Go build metadata summaries, stripped coverage analysis, and CLI/MCP agreement
-on both supported protocol revisions. The writerless-pipe test requires
+Go build metadata summaries, stripped coverage analysis, CFG-aware typed
+references and switch-table detection, persistent reference-graph cache,
+BSim-style function similarity, wildcard signature matching, shared-library
+dependency and versioned-symbol resolution, and CLI/MCP agreement on both
+supported protocol revisions. The writerless-pipe test requires
 `mkfifo`.
 
 The GitHub Actions workflow in `.github/workflows/ci.yml` installs the pinned
@@ -497,12 +517,39 @@ REX is pre-1.0 and currently focuses on read-only static analysis of
 little-endian Linux x86-64 ELF images. Static analysis never executes the
 input.
 
-`find_xrefs` is a linear operand sweep: constants that happen to equal the
-target may appear, and embedded data can desynchronize a sweep; an undecodable
-instruction is reported as `stop_reason: "undecodable"`. Disassembly start
-addresses are caller-provided decode starts, not proof of function boundaries.
-The `refs` command adds relocation and aligned absolute-pointer data references
-from allocated non-executable sections within a 64 MiB scan budget.
+`refs`/`references` (and the `xrefs`/`find_xrefs` CLI/MCP aliases) are
+CFG-aware: references are validated against recovered function instruction
+boundaries, classified by role (`call`, `tail_call`, `jump`,
+`conditional_jump`, `switch_table`, `code_reference`, `data_reference`) and
+target kind (`function`, `code`, `string`, `global`, `typeinfo`, `type_name`,
+`vtable`, `rodata`, `data`, `bss`), and avoid linear-sweep desynchronization
+across padding/data. References found outside recovered functions are marked
+`validated:false`; relocation and aligned absolute-pointer data references are
+reported separately within a 64 MiB scan budget. A function table that does
+not cover the executable image enough (ignoring unresolved seeds) triggers
+bounded discovery before scanning.
+
+`index`/`build_index` builds and persists a compact whole-program reference
+graph (functions, strings, globals, RTTI/type names, vtables, typed edges from
+CFG instructions, switch tables, relocations, data pointers and vtable methods)
+under `$REX_CACHE_DIR`, `$XDG_CACHE_HOME/rex` or `~/.cache/rex`, validated
+against file identity (dev/inode/size/mtime/ctime) and mmap-loaded for
+low-memory queries. `graph`/`reference_graph` returns incident incoming/outgoing
+edges or paginated node listings by kind. The cache is bounded to 65,536 nodes,
+131,072 edges and 2 MiB of names per image and reports `truncated` when capped.
+`similar` ranks functions by a compact 24-lane MinHash sketch over normalized
+instruction/bigram tokens plus CFG shape statistics within a bounded scan
+budget; signatures serialize up to a 256-byte pattern with automatic masking
+of branches/addresses/immediates, and databases may contain arbitrary `??`
+wildcards (contiguous or space-separated bytes) with `*` length wildcard.
+`deps` resolves direct and transitive `DT_NEEDED` libraries through
+RPATH/RUNPATH/`$ORIGIN`/`LD_LIBRARY_PATH` and standard directories (bounded to
+64 libraries), and `resolve` matches undefined dynamic imports (including GNU
+version requirements from `.gnu.version_r`) against each dependency's `.dynsym`
+and `.gnu.version_d` exports with exact/unversioned fallback reporting.
+Dependency parsing requires section headers for `.dynsym`/version tables; local
+file identity is used for cache validation rather than a daemon or global
+database.
 
 The decompiler is a heuristic lifter: it computes dominators/postdominators
 and natural loops to emit structured `if`/`else`, `while`/`break`/`continue` and
@@ -531,4 +578,6 @@ Go type/pclntab tables are not parsed.
 
 Not yet implemented: runtime debugging, core-dump inspection, binary
 comparison, copy-only patching, emulation, full DWARF location lists,
-annotations/session persistence and non-ELF formats.
+annotations/comments persistence and non-ELF formats. Cross-binary BSim
+matching and section-less dependency parsing are not exposed yet; signature
+patterns cover up to 256 bytes.

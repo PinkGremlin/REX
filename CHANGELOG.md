@@ -9,6 +9,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- CFG-aware typed references: `refs`/`references` and the CLI/MCP `xrefs`/`find_xrefs` aliases validate candidates against recovered CFG instruction boundaries, distinguish call/tail-call/jump/conditional-jump/switch-table/code/data roles, classify target kinds (function, string, global, typeinfo, type_name, vtable, data/rodata/bss), expose `validated` and switch `table`/`table_entry`/`case_index`, and fall back to marked unvalidated gap scans when no function CFG exists. CFG jump-table recovery now also handles LLVM/GCC's `add base, loaded_offset` pattern.
+- Persistent whole-program reference graph: `index`/`build_index` builds a compact mmap-backed cache (dev/inode/size/mtime/ctime validated, bounded 65,536 nodes / 131,072 edges / 2 MiB names) with function, string, global, type/RTTI, vtable and data nodes and typed edges from CFG references, switch tables, relocations, data pointers and vtable methods; `graph`/`reference_graph` queries incoming/outgoing edges or paginated nodes by kind across sessions and reuses the cache in ~3-4 ms.
+- Shared-library dependency and symbol/version resolution: `deps` resolves direct and transitive `DT_NEEDED` libraries through RPATH/RUNPATH/`$ORIGIN`/`LD_LIBRARY_PATH`/system paths and parses `.dynsym`, `.gnu.version` and `.gnu.version_d`; `resolve` matches dynamic imports (including `.gnu.version_r` requirements) to defining libraries, exported symbol values/sizes/types and exact/unversioned version matches.
+- BSim-style function similarity (`similar`/`similar_functions`) using a compact 24-lane MinHash sketch of normalized instruction/bigram tokens plus CFG shape statistics (bounded scan budget and score threshold), and expanded FLIRT-style signatures to 256-byte patterns with arbitrary `??` wildcard byte patterns (contiguous or space-separated, `*` length wildcard) in signature databases.
 - Structured decompiler control-flow recovery: dominators/postdominators and
   natural-loop detection now emit `if`/`else`, `while`/`break`/`continue`,
   coupled `switch`/`case` bodies, compact single-line conditional branches and
@@ -114,6 +118,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Fixed symbol version resolution for `VERDEF` entries to read the `Verdaux` name offset correctly, and added regression coverage for shared-library versioned imports.
+- Fixed CLI/MCP `xrefs`/`find_xrefs` routing to the CFG-aware reference engine while preserving the legacy result model.
 - Closed executable coverage gaps and recovered cold code:
   - Jump-table detection now infers bounds from `movzx`/`movsx`/`and` masks
     without an explicit `cmp`, probes contiguous relative/absolute tables,
@@ -148,6 +154,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Performance
 
+- Added bounded, memory-conscious indexing and analysis paths: persistent graph cache uses mmap and fixed 32-byte edge records (~24 MiB peak RSS to build `build/rex`, ~3.6 MiB RSS for `graph` queries); CFG-aware `refs` parses only candidate/indirect-jump functions and stays ~213 ms on `/usr/bin/perf`; similarity sketches are 24 lanes (~few hundred bytes per active function) and signature DB entries are capped at 16,384 with 256-byte patterns.
 - Cut whole-binary analysis cost while preserving coverage and fast paths:
   detail-free linear call sweep, persistent discovery dedup across gap rounds,
   compact cached jump-table transfer ops (`RJtOp`) avoiding block
