@@ -5,7 +5,7 @@ All notable changes to REX are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-28
 
 ### Added
 
@@ -196,10 +196,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   deduplicated selector references. Handles both raw pointers and
   `LC_DYLD_CHAINED_FIXUPS` pointer decoding for `__objc_*` sections, with
   bounded fixup tables, validators and pagination (`cursor`/`limit`).
-
-## [0.2.0] - 2026-12-27
-
-### Added
 
 - Windows static reverse-engineering suite: deep PE32/PE32+ metadata (Rich header, resource tree/version/translations/manifest, delay imports, load config/GuardFlags, debug directories RSDS/NB10, TLS callbacks, x64 `.pdata` unwind, certificate summary, forwarded/ordinal exports and overlay); COFF `.obj` objects, `.lib`/import libraries, archives and relocation-aware code analysis; .NET CLR metadata (COR20, streams, assembly identity/SHA1 token, assembly refs, module/MVID, P/Invoke ImplMap, paginated types with fields/methods/signatures/parameters/nesting) and CIL/IL opcode decoding through `bytecode`; standalone PDB 7.0 MSF reader with modules/sections/CodeView symbols/TPI aggregate types/field-list members/enumerators and C13 module source lines, plus PDB RVA line lookup through `line`; bounded native MSVC C++ demangling wired into `demangle` and symbol metadata; Windows API prototypes and PE IAT/thunk call resolution in the decompiler.
 - Mach-O depth: build/source versions, header security flags, bounded dyld export-trie walking, dyld bind/weak/lazy opcode decoding with dylib/segment addresses, chained-fixup import summaries, LC_FUNCTION_STARTS, LC_DYSYMTAB relocations, encryption metadata, and generic `sections`/`symbols`/`imports`/`functions` catalog support for thin/fat first slices.
@@ -508,6 +504,5 @@ AI agents.
 - `find_xrefs` is a linear operand sweep and may report constants or lose
   alignment after embedded data.
 
-[Unreleased]: https://github.com/PinkGremlin/REX/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/PinkGremlin/REX/releases/tag/v0.2.0
+[0.2.0]: https://github.com/PinkGremlin/REX/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/PinkGremlin/REX/releases/tag/v0.1.0
