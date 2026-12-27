@@ -49,12 +49,12 @@ never executes the input.
 | Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
-| Functions and CFG | Discovery from symbols/FDEs/entry/init arrays/PLT plus recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, cross-block jump-table recovery, paged CFG, call graph and reverse `callers` |
-| References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`), relocation/pointer data refs, persistent whole-program reference-graph cache (`index`/`graph`) across sessions, and bounded dependency resolution (`deps`/`resolve`) with shared-library symbol/version matching |
+| Functions and CFG | Discovery from symbols/FDEs/entry/init arrays/PLT plus recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, cross-block jump-table recovery (4/8-byte plus byte/word relative-base and PIC base+index variants, bounded computed-goto propagation), unresolved jump evidence (`unresolved_jump_sites`), paged CFG, call graph with resolution confidence and reverse `callers` |
+| References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles plus vtable-dispatch `virtual_call` hits, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`), relocation/pointer data refs, persistent whole-program reference-graph cache (`index`/`graph`) across sessions with `virtual_call`/`vtable_reference` edges, and bounded dependency resolution (`deps`/`resolve`) with shared-library symbol/version matching |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`) and normalized 256-byte FLIRT-style signatures with arbitrary `??` wildcard database patterns and optional any-length matching (`sig`) |
-| IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), and resolved constant indirect call targets |
+| IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, string/immediate annotations and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
@@ -372,13 +372,14 @@ not an algorithmic regression.
 
 New static-analysis first answers remain sub-millisecond in the local
 `python3 bench/features.py --runs 15 --slow-runs 3` harness: `funcs` 16 rows
-on `perf` ~0.48 ms and on `libLLVM.so` ~0.78 ms, `func` ~0.40 ms, `cfg`
-~0.42 ms, `callgraph` ~0.46 ms, `analyze` on a small fixture ~0.24 ms, `line`
-~0.24 ms, `dwarf` ~0.25 ms, `inline` ~0.26 ms, `decompile` ~0.39 ms, paged
-`decompile` ~0.43 ms, resumed `decompile` ~0.44 ms, `decompile-all` ~0.54 ms,
-paged `cfg` ~0.39 ms, `callers` on a fixture ~0.40 ms, `demangle` ~0.24 ms,
-`refs /usr/bin/perf` ~64 ms, and warmed `analyze build/rex`/`funcs --discover`
-~0.4-0.6 ms (cold single-core ~147-149 ms, still under the 150 ms gate).
+on `perf` ~0.46 ms and on `libLLVM.so` ~0.83 ms, `func` ~0.39 ms, `cfg`
+~0.44 ms, `callgraph` ~0.40-0.48 ms, `analyze` on a small fixture ~0.23 ms,
+`line` ~0.23 ms, `dwarf` ~0.24 ms, `inline` ~0.24 ms, `decompile` ~0.38-0.42
+ms, paged `decompile` ~0.40 ms, resumed `decompile` ~0.39 ms, `decompile-all`
+~0.51 ms, paged `cfg` ~0.37 ms, `callers` on a fixture ~0.40 ms, `demangle`
+~0.23 ms, `refs /usr/bin/perf` ~65-66 ms, and warmed
+`analyze build/rex`/`funcs --discover` ~0.3-0.5 ms (cold single-core
+~144-150 ms, still under the 150 ms gate).
 Whole-binary operations are bounded and substantially faster after the
 discovery/CFG cleanup: cold `analyze ./build/rex` ~147 ms and
 `funcs --discover ./build/rex` ~147 ms (complete recovery of ~2.6k functions
@@ -541,6 +542,24 @@ indirect-call targets. CFG/dataflow lifting runs a deterministic worklist
 merge over CFG edges; constant/stack propagation resolves simple indirect calls
 and pointer parameters, and join blocks conservatively widen conflicting
 constants/origins.
+
+Indirect-call resolution and switch hardening: `callgraph`, `index`/`graph`
+and `refs` resolve indirect calls with explicit confidence levels
+(`exact`, `vtable`, `heuristic`, `unknown`). Constant function pointers and
+indexed function-pointer tables (including PIE RELATIVE-relocation tables)
+produce resolved call edges; `heuristic` marks multi-target table calls.
+Virtual dispatch through a receiver-pointer argument recognized by the IR
+vptr chain is resolved from DWARF receiver class type to its `_ZTV` vtable and
+slot (`virtual_call`, `vtable`, `vtable_slot`), and `refs` on a vtable method
+returns the resolved call site with its vtable/slot provenance. Unresolved
+indirect calls remain explicit with `confidence:"unknown"`, `unresolved:true`
+and `reason:"unresolved_indirect"`. `graph` adds `virtual_call` and
+`vtable_reference` edges (cache format version 3). Jump-table recovery now
+accepts 1/2/4/8-byte entries with signed/unsigned extension for relative-base
+byte/word tables and PIC base+index add variants (bounded 256 cases, 8 rounds);
+unresolved indirect jumps carry evidence entries in `unresolved_jump_sites`
+(`site`, `block`, `mnemonic`, `operands`, `reason`) and decompile marks
+`/* unresolved_jump */`.
 
 Exception/unwind edges: CFG parsing loads the function's FDE and parses its
 `.eh_frame` LSDA callsite table (LPStart/TType/callsite encodings, cleanup and
