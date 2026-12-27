@@ -399,7 +399,8 @@ one-time recursive discovery cost so boundaries match the post-`analyze` state.
 
 The new indexing path is bounded and memory-conscious: on `build/rex`,
 `index` builds a ~2.6k-function / ~17k-edge cache in ~0.55 s with ~24 MiB peak
-RSS, subsequent `graph` queries run in ~3-4 ms / ~3.6 MiB RSS using the
+RSS (on `/usr/bin/perf`: 7,775 functions / 225,907 edges / 15 MiB file in
+~1.5 s, ~48 MiB peak RSS, untruncated), subsequent `graph` queries run in ~3-4 ms / ~3.6 MiB RSS using the
 mmap-backed cache, and CFG-aware `refs` runs in ~60 ms on `/usr/bin/perf`
 (~11 MiB RSS) using raw target-byte prefilters plus CFG validation for only
 candidate/indirect-jump functions; small fixtures stay around 1-2 ms. Warmed
@@ -552,8 +553,8 @@ CFG instructions, switch tables, relocations, data pointers and vtable methods)
 under `$REX_CACHE_DIR`, `$XDG_CACHE_HOME/rex` or `~/.cache/rex`, validated
 against file identity (dev/inode/size/mtime/ctime) and mmap-loaded for
 low-memory queries. `graph`/`reference_graph` returns incident incoming/outgoing
-edges or paginated node listings by kind. The cache is bounded to 65,536 nodes,
-131,072 edges and 2 MiB of names per image and reports `truncated` when capped.
+edges or paginated node listings by kind. The cache is bounded to 262,144 nodes,
+1,048,576 edges and 8 MiB of names per image and reports `truncated` when capped.
 `similar` ranks functions by a compact 24-lane MinHash sketch over normalized
 instruction/bigram tokens plus CFG shape statistics within a bounded scan
 budget; signatures serialize up to a 256-byte pattern with automatic masking

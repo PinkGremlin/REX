@@ -1,11 +1,11 @@
 /* Persistent whole-program reference graph and cache                      */
 
-#define GRAPH_MAX_NODES 65536u
-#define GRAPH_MAX_EDGES 131072u
-#define GRAPH_MAX_NAME_BYTES (2u * 1024 * 1024)
+#define GRAPH_MAX_NODES 262144u
+#define GRAPH_MAX_EDGES 1048576u
+#define GRAPH_MAX_NAME_BYTES (8u * 1024 * 1024)
 #define GRAPH_MAX_SYMS 131072u
 #define GRAPH_CFG_CFG_BUDGET (64ull * 1024 * 1024)
-#define GRAPH_CACHE_MAX (128ull * 1024 * 1024)
+#define GRAPH_CACHE_MAX (256ull * 1024 * 1024)
 
 enum {
     GR_NONE = 0,
