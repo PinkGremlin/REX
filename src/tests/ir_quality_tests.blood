@@ -1,0 +1,123 @@
+namespace rex
+
+priv const IRQ_TIMEOUT: u64 = 10_000_000_000
+
+priv fn irq_run(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = IRQ_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "semantic IR passes expose lifting coverage types values and per-node provenance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-irquality")?
+        defer dir.close_quiet()
+        let asm = dir.join("quality.s")?
+        let obj = dir.join("quality.o")?
+        let source = r#".text
+.globl quality_mix
+.type quality_mix,@function
+quality_mix:
+    cmp $3, %edi
+    ja .Lbig
+    mov $5, %eax
+    add $3, %eax
+    lea -16(%rbp), %rcx
+    mov %eax, -8(%rbp)
+    mov -8(%rbp), %eax
+    ret
+.Lbig:
+    mov $9, %eax
+    ret
+.size quality_mix,.-quality_mix
+.globl quality_bad
+.type quality_bad,@function
+quality_bad:
+    wrmsr
+    ret
+.size quality_bad,.-quality_bad
+"#
+        std.sys.write_text(asm, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-c", asm.clone(), "-o", obj.clone()]
+        cc.timeout_ns = IRQ_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let fq = irq_run(["funcs", obj.clone(), "--name", "quality_mix"])?
+        let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let ir1 = irq_run(["ir", obj.clone(), "--va", va.clone(), "--limit", "128"])?
+        assert ir1.status == .Code(0) && ir1.stderr.is_empty()
+        let ir2 = irq_run(["ir", obj.clone(), "--va", va.clone(), "--limit", "128"])?
+        assert ir2.stdout == ir1.stdout
+        let ij = std.json.Cursor.new(ir1.stdout)
+        let lc = ij.field("lift_coverage")?
+        assert lc.field("instructions_total")?.as_u64()? >= 8
+        assert lc.field("instructions_lifted")?.as_u64()? > 0
+        assert lc.field("complete")?.as_bool()? == true
+        assert lc.field("unsupported_instructions")?.raw()?.len() >= 2
+        let ap = ij.field("analysis_passes")?
+        assert ap.field("blocks_reachable")?.as_u64()? >= 2
+        let vn_total = ap.field("value_numbers_total")?.as_u64()?
+        let vn_unique = ap.field("value_numbers_unique")?.as_u64()?
+        assert vn_total >= 8 && vn_unique > 0 && vn_unique <= vn_total
+        assert ap.field("typed_rows")?.as_u64()? >= 8
+        assert ap.field("dead_defs")?.as_u64()? >= 1
+        assert ij.field("verification")?.field("checks_run")?.as_u64()? >= 7
+        assert ij.field("verification")?.field("failed")?.as_bool()? == false
+        let items = ij.field("items")?
+        let saw_semantic = false
+        let saw_mem = false
+        let saw_vn = false
+        let saw_type = false
+        while items.next_elem()? is .Some(it) {
+            let sem = it.field("semantic")?.as_str()?
+            if sem == "branch" || sem == "alu" || sem == "move" { saw_semantic = true }
+            if it.field("confidence")?.as_u64()? > 0 { }
+            if it.field("type")?.as_str()? != "unknown" { saw_type = true }
+            if it.field("value_number")?.as_u64()? > 0 { saw_vn = true }
+            if it.opt_field("mem_access")? is .Some(_) {
+                saw_mem = true
+                assert it.field("mem_class")?.as_str()? != ""
+                assert it.field("mem_in")?.as_u64()? > 0
+            }
+        }
+        assert saw_semantic && saw_mem && saw_vn && saw_type
+
+        let dec = irq_run(["decompile", obj.clone(), "--va", va])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        let dj = std.json.Cursor.new(dec.stdout)
+        assert dj.field("naming_policy")?.as_str()? == "symbol>demangled>prototype>type>vN"
+        assert dj.field("lift_coverage")?.field("complete")?.as_bool()? == true
+        assert dj.field("analysis_passes")?.field("blocks_reachable")?.as_u64()? >= 2
+        assert dj.field("verification")?.field("failed")?.as_bool()? == false
+        let lines = dj.field("lines")?
+        let saw_line_prov = false
+        while lines.next_elem()? is .Some(line) {
+            let p = line.field("provenance")?.as_str()?
+            if p == "lifted" || p == "heuristic" || p == "synthetic" {
+                saw_line_prov = true
+                assert line.field("confidence")?.raw()?.len() > 0
+            }
+        }
+        assert saw_line_prov
+
+        let bq = irq_run(["funcs", obj.clone(), "--name", "quality_bad"])?
+        let bva = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let bir = irq_run(["ir", obj.clone(), "--va", bva.clone()])?
+        let bij = std.json.Cursor.new(bir.stdout)
+        assert bij.field("lift_coverage")?.field("instructions_unsupported")?.as_u64()? >= 1
+        assert bij.field("lift_coverage")?.field("complete")?.as_bool()? == false
+        assert bij.field("verification")?.field("failed")?.as_bool()? == true
+        assert bir.stdout.contains("\"kind\":\"unsupported_instruction\"")
+        let bdec = irq_run(["decompile", obj, "--va", bva])?
+        assert bdec.status == .Code(0) && bdec.stderr.is_empty()
+        let bdj = std.json.Cursor.new(bdec.stdout)
+        assert bdj.field("status")?.as_str()? == "partial"
+        assert bdj.field("partial")?.as_bool()? == true
+        assert bdj.field("lift_coverage")?.field("instructions_unsupported")?.as_u64()? >= 1
+        assert bdj.field("verification")?.field("failed")?.as_bool()? == true
+        assert bdec.stdout.contains("\"provenance\":\"unlifted\"")
+        assert bdec.stdout.contains("\"confidence\":0.20")
+    }
+}

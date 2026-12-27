@@ -28,6 +28,32 @@ typedef struct {
     int16_t sslot[IR_MAX_SLOTS];
 } IRState;
 
+enum {
+    IR_T_UNKNOWN = 0, IR_T_VOID, IR_T_I8, IR_T_I16, IR_T_I32, IR_T_I64,
+    IR_T_U8, IR_T_U16, IR_T_U32, IR_T_U64, IR_T_PTR, IR_T_F32, IR_T_F64,
+    IR_T_BOOL,
+};
+
+enum {
+    IR_SEM_OTHER = 0, IR_SEM_MOVE, IR_SEM_ALU, IR_SEM_COMPARE, IR_SEM_LOAD,
+    IR_SEM_STORE, IR_SEM_CALL, IR_SEM_BRANCH, IR_SEM_RETURN, IR_SEM_STACK,
+    IR_SEM_VECTOR, IR_SEM_STRING, IR_SEM_SYSTEM, IR_SEM_UNSUPPORTED,
+};
+
+enum {
+    IR_LIFT_UNSUPPORTED = 0, IR_LIFT_PARTIAL = 1, IR_LIFT_FULL = 2,
+};
+
+typedef struct {
+    const char *kind;
+    uint64_t va;
+    char detail[96];
+} IRVerificationFailure;
+
+typedef struct IRResult IRResult;
+static void ir_passes_run(const CFG *cfg, uint64_t func_addr, IRResult *res);
+static void irp_emit_metrics(Buf *out, const CFG *cfg, const IRResult *res, int *first);
+
 typedef struct {
     uint32_t insn_idx;
     uint16_t uses;
@@ -55,6 +81,37 @@ typedef struct {
     uint32_t call_origin;
     int32_t call_slot;
     uint64_t call_vtable;
+    /* Semantic lift / analysis pass state. */
+    uint8_t lift_status;
+    uint16_t lift_confidence;
+    const char *lift_reason;
+    const char *assumption;
+    uint8_t semantic;
+    uint8_t mem_access;     /* 0 none, 1 read, 2 write, 3 read/write */
+    uint8_t mem_class;      /* 0 none, 1 local, 2 global, 3 heap, 4 aliased */
+    uint8_t segment_access; /* FS/GS relative */
+    uint8_t type;
+    uint8_t address_taken;
+    uint8_t side_effect;    /* 0 pure, 1 memory write, 2 call/system/trap */
+    uint8_t dead_def;
+    uint8_t unreachable;
+    uint8_t uninit_read;
+    uint8_t const_folded;
+    uint8_t value_number_dup;
+    uint8_t call_target_kind; /* 0 unresolved, 1 direct, 2 import, 3 ptr, 4 vtable */
+    uint8_t call_arity;
+    uint16_t call_arity_confidence;
+    const uint8_t *call_import_name;
+    size_t call_import_name_len;
+    const uint8_t *call_import_library;
+    size_t call_import_library_len;
+    uint16_t node_confidence;  /* permille 0..1000 */
+    uint8_t is_branch;
+    uint32_t value_number;
+    uint32_t expr_key;
+    uint32_t mem_in;
+    uint32_t mem_out;
+    uint64_t branch_target;
 } IRRow;
 
 typedef struct {
@@ -66,9 +123,12 @@ typedef struct {
 typedef struct {
     int32_t disp;
     uint8_t width;
+    uint8_t type;
+    uint8_t address_taken;
+    uint8_t initialized;
 } IRSlotInfo;
 
-typedef struct {
+struct IRResult {
     IRRow *rows;
     size_t nrows;
     uint32_t pointer_args_mask;
@@ -82,7 +142,18 @@ typedef struct {
     uint8_t return_width;
     uint8_t return_ext;
     int def_use_truncated;
-} IRResult;
+    /* Pass/verification metrics. */
+    uint64_t lifted_rows, partial_lift_rows, unsupported_rows;
+    uint64_t blocks_total, blocks_reachable, blocks_unreachable;
+    uint64_t calls_total, calls_resolved, calls_devirtualized, calls_arity_known;
+    uint64_t calls_unresolved, calls_unknown_arity;
+    uint64_t dead_defs, const_folds;
+    uint64_t vn_total, vn_unique, vn_redundant;
+    uint64_t typed_rows, uninit_reads, unreachable_rows;
+    IRVerificationFailure *verify;
+    size_t nverify, capverify;
+    int verify_truncated;
+};
 
 static const char *const ir_reg_names[16] = {
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
@@ -1076,6 +1147,8 @@ int ir_analyze_cfg_ex(const CFG *cfg, uint64_t func_addr, IRResult *res,
     g_ir_sort_cfg = cfg;
     if (res->nrows > 1)
         qsort(res->rows, res->nrows, sizeof *res->rows, ir_row_cmp);
+    if (full)
+        ir_passes_run(cfg, func_addr, res);
     free(ins);
     free(have);
     free(in_queue);
@@ -1092,7 +1165,59 @@ void ir_result_free(IRResult *res)
 {
     free(res->rows);
     free(res->def_use);
+    free(res->verify);
     memset(res, 0, sizeof *res);
+}
+
+static const char *ir_type_name(uint8_t t)
+{
+    switch (t) {
+    case IR_T_VOID: return "void";
+    case IR_T_I8: return "i8";
+    case IR_T_I16: return "i16";
+    case IR_T_I32: return "i32";
+    case IR_T_I64: return "i64";
+    case IR_T_U8: return "u8";
+    case IR_T_U16: return "u16";
+    case IR_T_U32: return "u32";
+    case IR_T_U64: return "u64";
+    case IR_T_PTR: return "ptr";
+    case IR_T_F32: return "f32";
+    case IR_T_F64: return "f64";
+    case IR_T_BOOL: return "bool";
+    default: return "unknown";
+    }
+}
+
+static const char *ir_semantic_name(uint8_t s)
+{
+    switch (s) {
+    case IR_SEM_MOVE: return "move";
+    case IR_SEM_ALU: return "alu";
+    case IR_SEM_COMPARE: return "compare";
+    case IR_SEM_LOAD: return "load";
+    case IR_SEM_STORE: return "store";
+    case IR_SEM_CALL: return "call";
+    case IR_SEM_BRANCH: return "branch";
+    case IR_SEM_RETURN: return "return";
+    case IR_SEM_STACK: return "stack";
+    case IR_SEM_VECTOR: return "vector";
+    case IR_SEM_STRING: return "string";
+    case IR_SEM_SYSTEM: return "system";
+    case IR_SEM_UNSUPPORTED: return "unsupported";
+    default: return "other";
+    }
+}
+
+static const char *ir_mem_class_name(uint8_t c)
+{
+    switch (c) {
+    case 1: return "local";
+    case 2: return "global";
+    case 3: return "heap";
+    case 4: return "aliased";
+    default: return "none";
+    }
 }
 
 static void ir_emit_mask(Buf *out, uint16_t mask)
@@ -1186,9 +1311,18 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
             int sf = 1;
             buf_i64_field(out, "offset", ir.stack_slots[i].disp, &sf);
             buf_dec_field(out, "width", ir.stack_slots[i].width, &sf);
+            buf_key(out, "type", &sf);
+            const char *tn = ir_type_name(ir.stack_slots[i].type);
+            buf_json_cstr(out, tn, strlen(tn));
+            buf_bool_field(out, "address_taken", ir.stack_slots[i].address_taken, &sf);
+            buf_bool_field(out, "initialized", ir.stack_slots[i].initialized, &sf);
             buf_ch(out, '}');
         }
         buf_ch(out, ']');
+    }
+    {
+        int mf = 0;
+        irp_emit_metrics(out, &cfg, &ir, &mf);
     }
     if (ir.nfield_offsets) {
         buf_lit(out, ",\"field_offsets\":[");
@@ -1272,6 +1406,74 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
             buf_bool_field(out, "flags_use", 1, &rf);
         if (row->flags_def)
             buf_bool_field(out, "flags_def", 1, &rf);
+        buf_key(out, "semantic", &rf);
+        buf_json_cstr(out, ir_semantic_name(row->semantic),
+                      strlen(ir_semantic_name(row->semantic)));
+        buf_key(out, "lift", &rf);
+        buf_json_cstr(out, row->lift_status == IR_LIFT_FULL ? "full"
+                      : row->lift_status == IR_LIFT_PARTIAL ? "partial" : "unsupported",
+                      row->lift_status == IR_LIFT_FULL ? 4
+                      : row->lift_status == IR_LIFT_PARTIAL ? 7 : 11);
+        buf_key(out, "type", &rf);
+        const char *rtn = ir_type_name(row->type);
+        buf_json_cstr(out, rtn, strlen(rtn));
+        buf_dec_field(out, "confidence", row->node_confidence, &rf);
+        if (row->lift_reason) {
+            buf_key(out, "lift_reason", &rf);
+            buf_json_cstr(out, row->lift_reason, strlen(row->lift_reason));
+        }
+        if (row->assumption) {
+            buf_key(out, "assumption", &rf);
+            buf_json_cstr(out, row->assumption, strlen(row->assumption));
+        }
+        if (row->mem_access) {
+            buf_dec_field(out, "mem_access", row->mem_access, &rf);
+            buf_key(out, "mem_class", &rf);
+            buf_json_cstr(out, ir_mem_class_name(row->mem_class),
+                          strlen(ir_mem_class_name(row->mem_class)));
+            buf_dec_field(out, "mem_in", row->mem_in, &rf);
+            buf_dec_field(out, "mem_out", row->mem_out, &rf);
+        }
+        if (row->segment_access)
+            buf_bool_field(out, "segment_relative", 1, &rf);
+        if (row->address_taken)
+            buf_bool_field(out, "address_taken", 1, &rf);
+        if (row->value_number)
+            buf_dec_field(out, "value_number", row->value_number, &rf);
+        if (row->value_number_dup)
+            buf_bool_field(out, "value_number_duplicate", 1, &rf);
+        if (row->const_folded)
+            buf_bool_field(out, "const_folded", 1, &rf);
+        if (row->dead_def)
+            buf_bool_field(out, "dead_def", 1, &rf);
+        if (row->unreachable)
+            buf_bool_field(out, "unreachable", 1, &rf);
+        if (row->uninit_read)
+            buf_bool_field(out, "uninit_read", 1, &rf);
+        if (row->semantic == IR_SEM_CALL) {
+            if (row->call_import_name && row->call_import_name_len) {
+                buf_key(out, "import", &rf);
+                buf_json_str(out, row->call_import_name, row->call_import_name_len);
+            }
+            if (row->call_import_library && row->call_import_library_len) {
+                buf_key(out, "import_library", &rf);
+                buf_json_str(out, row->call_import_library, row->call_import_library_len);
+            }
+            if (row->call_arity || row->call_arity_confidence) {
+                buf_dec_field(out, "call_arity", row->call_arity, &rf);
+                buf_dec_field(out, "call_arity_confidence", row->call_arity_confidence, &rf);
+            }
+            if (row->call_target_kind) {
+                static const char *const tk[] = {
+                    "unresolved", "direct", "import", "pointer", "vtable"
+                };
+                const char *tkn = tk[row->call_target_kind <= 4 ? row->call_target_kind : 0];
+                buf_key(out, "target_kind", &rf);
+                buf_json_cstr(out, tkn, strlen(tkn));
+            }
+        }
+        if (row->is_branch && row->branch_target)
+            buf_hex_field(out, "branch_target", row->branch_target, &rf);
         buf_key(out, "live_out", &rf);
         ir_emit_live(out, row->live_out);
         while (du_idx < ir.ndef_use && ir.def_use[du_idx].use_va < ri->va)

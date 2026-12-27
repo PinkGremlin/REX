@@ -962,6 +962,18 @@ typedef struct {
     char detail[120];
 } DecPartial;
 
+#define DEC_MAX_VERIFY 16
+typedef struct {
+    const char *kind;
+    uint64_t at;
+    char detail[96];
+} DecVerifyFail;
+
+typedef struct {
+    DecVerifyFail items[DEC_MAX_VERIFY];
+    size_t n;
+} DecVerify;
+
 typedef struct {
     const CFG *cfg;
     DecNode *nodes;
@@ -9824,6 +9836,165 @@ static void dec_put_json_evidence(Buf *out, const char *kind, uint64_t at,
     buf_ch(out, '}');
 }
 
+static void dec_line_provenance(const SDecLine *sl, const char **prov,
+                                unsigned *permille)
+{
+    const char *t = sl->text ? sl->text : "";
+    if (!strncmp(t, "/* unsupported:", 15)) {
+        *prov = "unlifted";
+        *permille = 200;
+    } else if (sl->is_goto) {
+        *prov = "heuristic";
+        *permille = 550;
+    } else if (sl->synthetic) {
+        *prov = "synthetic";
+        *permille = 750;
+    } else if (strstr(t, "/* inferred")) {
+        *prov = "inferred";
+        *permille = 700;
+    } else {
+        *prov = "lifted";
+        *permille = 1000;
+    }
+}
+
+static void dec_verify_add(DecVerify *v, const char *kind, uint64_t at,
+                           const char *detail)
+{
+    if (!v || v->n >= DEC_MAX_VERIFY)
+        return;
+    DecVerifyFail *f = &v->items[v->n++];
+    f->kind = kind;
+    f->at = at;
+    snprintf(f->detail, sizeof f->detail, "%s", detail ? detail : "");
+}
+
+/* Structural self-verification over emitted lines plus IR pass findings.
+   Failures downgrade decompilation status via partial reasons. */
+static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
+                               DecVerify *v)
+{
+    if (!v) return;
+    size_t nlines = s_nlines;
+    uint64_t *labels = malloc((nlines ? nlines : 1) * sizeof *labels);
+    size_t nlabels = 0;
+    if (labels) {
+        for (size_t i = 0; i < nlines; ++i)
+            if (s_lines[i].is_label) labels[nlabels++] = s_lines[i].target_va;
+        for (size_t i = 0; i < nlines; ++i) {
+            if (!s_lines[i].is_label) continue;
+            for (size_t j = i + 1; j < nlines; ++j)
+                if (s_lines[j].is_label
+                    && s_lines[j].target_va == s_lines[i].target_va) {
+                    dec_verify_add(v, "duplicate_label", s_lines[i].target_va,
+                                   "two emitted labels share one target");
+                    break;
+                }
+        }
+        for (size_t i = 0; i < nlines; ++i) {
+            if (!s_lines[i].is_goto) continue;
+            int found = 0;
+            for (size_t j = 0; j < nlabels; ++j)
+                if (labels[j] == s_lines[i].target_va) { found = 1; break; }
+            if (!found)
+                dec_verify_add(v, "dangling_goto", s_lines[i].va,
+                               "goto target has no emitted label");
+        }
+        free(labels);
+    }
+    uint64_t unsupported = 0, unsupported_at = 0;
+    for (size_t i = 0; i < nlines; ++i) {
+        const char *t = s_lines[i].text ? s_lines[i].text : "";
+        if (!strncmp(t, "/* unsupported:", 15)) {
+            if (!unsupported) unsupported_at = s_lines[i].va;
+            unsupported++;
+        }
+        /* Impossible comparison against a width-truncated constant. */
+        const char *cast = strstr(t, "(u32)");
+        unsigned maxv = 0xffffffffu;
+        if (!cast) { cast = strstr(t, "(u16)"); maxv = 0xffff; }
+        if (!cast) { cast = strstr(t, "(u8)"); maxv = 0xff; }
+        if (cast) {
+            const char *eq = strstr(cast, "== 0x");
+            if (eq) {
+                uint64_t val = strtoull(eq + 5, NULL, 16);
+                if (val > maxv) {
+                    char d[96];
+                    snprintf(d, sizeof d, "constant 0x%llx exceeds cast width",
+                             (unsigned long long)val);
+                    dec_verify_add(v, "impossible_comparison", s_lines[i].va, d);
+                }
+            }
+        }
+    }
+    if (unsupported) {
+        char d[96];
+        snprintf(d, sizeof d, "%llu instruction(s) not lifted",
+                 (unsigned long long)unsupported);
+        dec_verify_add(v, "unsupported_instruction", unsupported_at, d);
+    }
+    /* Every CFG call site should leave at least one emitted line. */
+    if (cfg && cfg->ncalls) {
+        size_t limit = cfg->ncalls < 256 ? cfg->ncalls : 256;
+        for (size_t ci = 0; ci < limit; ++ci) {
+            uint64_t site = cfg->calls[ci].site;
+            int found = 0;
+            for (size_t i = 0; i < nlines; ++i)
+                if (s_lines[i].va == site) { found = 1; break; }
+            if (!found && cfg->calls[ci].name && cfg->calls[ci].name_len) {
+                const char *nm = (const char *)cfg->calls[ci].name;
+                size_t nl = cfg->calls[ci].name_len;
+                for (size_t i = 0; i < nlines && !found; ++i) {
+                    const char *t = s_lines[i].text;
+                    if (!t) continue;
+                    size_t tl = strlen(t);
+                    for (size_t k = 0; k + nl <= tl; ++k)
+                        if (!memcmp(t + k, nm, nl)) { found = 1; break; }
+                }
+            }
+            if (!found && cfg->calls[ci].direct && !cfg->calls[ci].tail) {
+                char d[96];
+                snprintf(d, sizeof d, "call at 0x%llx has no emitted line",
+                         (unsigned long long)site);
+                dec_verify_add(v, "dropped_side_effect", site, d);
+            }
+        }
+    }
+    if (ir) {
+        for (size_t i = 0; i < ir->nverify && v->n < DEC_MAX_VERIFY; ++i)
+            dec_verify_add(v, ir->verify[i].kind, ir->verify[i].va,
+                           ir->verify[i].detail);
+    }
+}
+
+static void dec_verify_merge_ir(const DecVerify *v, IRResult *ir)
+{
+    if (!v || !ir) return;
+    for (size_t i = 0; i < v->n && ir->nverify < 32; ++i) {
+        int dup = 0;
+        for (size_t j = 0; j < ir->nverify; ++j) {
+            if (ir->verify[j].va == v->items[i].at
+                && !strcmp(ir->verify[j].kind, v->items[i].kind)) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (ir->nverify == ir->capverify) {
+            size_t nc = ir->capverify ? ir->capverify * 2 : 8;
+            if (nc > 32) nc = 32;
+            IRVerificationFailure *nf = realloc(ir->verify, nc * sizeof *nf);
+            if (!nf) { ir->verify_truncated = 1; break; }
+            ir->verify = nf;
+            ir->capverify = nc;
+        }
+        IRVerificationFailure *f = &ir->verify[ir->nverify++];
+        f->kind = v->items[i].kind;
+        f->va = v->items[i].at;
+        snprintf(f->detail, sizeof f->detail, "%s", v->items[i].detail);
+    }
+}
+
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
     if (G.arch != REX_ARCH_X86_64)
@@ -9898,15 +10069,16 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             }
         }
     }
-    {
-        IRResult irres;
-        if (ir_analyze_cfg(&cfg, fcopy.addr, &irres) == AN_OK) {
-            for (int ai = 0; ai < dec_arg_count; ++ai)
-                if (irres.pointer_args_mask & (1u << arg_canon[ai]))
-                    arg_pointer[ai] = 1;
-            ir_ret_width = irres.return_width;
-            ir_result_free(&irres);
-        }
+    IRResult dec_ir;
+    memset(&dec_ir, 0, sizeof dec_ir);
+    int have_dec_ir = 0;
+    if (ir_analyze_cfg(&cfg, fcopy.addr, &dec_ir) == AN_OK) {
+        have_dec_ir = 1;
+        ir_passes_run(&cfg, fcopy.addr, &dec_ir);
+        for (int ai = 0; ai < dec_arg_count; ++ai)
+            if (dec_ir.pointer_args_mask & (1u << arg_canon[ai]))
+                arg_pointer[ai] = 1;
+        ir_ret_width = dec_ir.return_width;
     }
     if (dec_nlocals > 1)
         qsort(dec_locals, dec_nlocals, sizeof *dec_locals, dec_local_compare);
@@ -10248,6 +10420,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     if (!dcx) {
         free(sig.data);
         free(param_vars.data);
+        if (have_dec_ir) ir_result_free(&dec_ir);
         cfg_free(&cfg);
         return AN_ERR_OOM;
     }
@@ -10278,6 +10451,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         sline_free_all();
         dec_ctx_free_current();
         free(param_vars.data);
+        if (have_dec_ir) ir_result_free(&dec_ir);
         cfg_free(&cfg);
         return AN_ERR_OOM;
     }
@@ -10285,6 +10459,13 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     dec_fold_call_temps();
     dec_prune_dead_temp_assignments();
     dec_prepend_local_decls(dcx);
+    DecVerify dec_verify;
+    memset(&dec_verify, 0, sizeof dec_verify);
+    dec_verify_collect(&cfg, have_dec_ir ? &dec_ir : NULL, &dec_verify);
+    for (size_t vi = 0; vi < dec_verify.n && vi < 4; ++vi)
+        dec_ctx_add_partial(dcx, dec_verify.items[vi].kind,
+                            dec_verify.items[vi].at,
+                            dec_verify.items[vi].detail);
     {
         uint32_t gotos = 0;
         for (size_t li = 0; li < s_nlines; ++li)
@@ -10387,6 +10568,15 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         buf_json_str(out, text.data, text.len);
         if (s_lines[li].synthetic)
             buf_bool_field(out, "synthetic", 1, &f);
+        const char *lprov = "lifted";
+        unsigned lconf = 1000;
+        dec_line_provenance(&s_lines[li], &lprov, &lconf);
+        buf_key(out, "provenance", &f);
+        buf_json_cstr(out, lprov, strlen(lprov));
+        buf_key(out, "confidence", &f);
+        char lcbuf[16];
+        snprintf(lcbuf, sizeof lcbuf, "%.2f", (double)lconf / 1000.0);
+        buf_lit(out, lcbuf);
         buf_ch(out, '}');
     }
     free(text.data);
@@ -10516,6 +10706,10 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             conf -= 0.01 * (double)(dcx->live_unknown_values < 20 ? dcx->live_unknown_values : 20);
         if (cfg.has_unresolved_jump || cfg.stop)
             conf -= 0.15;
+        if (dec_verify.n)
+            conf -= 0.05 * (double)(dec_verify.n < 4 ? dec_verify.n : 4);
+        if (have_dec_ir && dec_ir.unsupported_rows)
+            conf -= 0.08 * (double)(dec_ir.unsupported_rows < 4 ? dec_ir.unsupported_rows : 4);
         if (conf < 0.0) conf = 0.0;
         if (conf > 1.0) conf = 1.0;
         buf_key(out, "min", &cf);
@@ -10527,8 +10721,37 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         buf_dec_field(out, "live_unknown_values", dcx->live_unknown_values, &cf);
         buf_dec_field(out, "unstructured_edges", dcx->unstructured_edges, &cf);
         buf_ch(out, '}');
+        if (have_dec_ir) {
+            dec_verify_merge_ir(&dec_verify, &dec_ir);
+            int mf = 0;
+            irp_emit_metrics(out, &cfg, &dec_ir, &mf);
+        } else {
+            buf_key(out, "verification", &first);
+            buf_ch(out, '{');
+            int vf = 1;
+            buf_dec_field(out, "checks_run", 5, &vf);
+            buf_bool_field(out, "failed", dec_verify.n > 0, &vf);
+            buf_lit(out, ",\"failures\":[");
+            for (size_t vi = 0; vi < dec_verify.n; ++vi) {
+                if (vi) buf_ch(out, ',');
+                buf_ch(out, '{');
+                int ff = 1;
+                buf_key(out, "kind", &ff);
+                buf_json_cstr(out, dec_verify.items[vi].kind,
+                              strlen(dec_verify.items[vi].kind));
+                buf_hex_field(out, "at", dec_verify.items[vi].at, &ff);
+                buf_key(out, "detail", &ff);
+                buf_json_cstr(out, dec_verify.items[vi].detail,
+                              strlen(dec_verify.items[vi].detail));
+                buf_ch(out, '}');
+            }
+            buf_lit(out, "]}");
+        }
+        buf_key(out, "naming_policy", &first);
+        buf_lit(out, "\"symbol>demangled>prototype>type>vN\"");
     }
     buf_ch(out, '}');
+    if (have_dec_ir) ir_result_free(&dec_ir);
     free(line.data);
     free(tmp1.data);
     free(tmp2.data);

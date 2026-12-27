@@ -9,6 +9,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Semantic IR and lifting quality layer: x86-64 instruction lift
+  classification with per-row full/partial/unsupported status, confidence,
+  assumptions and aggregate `lift_coverage` (including unsupported mnemonic
+  list), semantic effect classes with explicit segment-relative and
+  local/global/heap/aliased memory classifications, block-local memory-SSA
+  versions, value types/propagation, value numbering with duplicate keys,
+  constant-fold markers, dead-definition flags, call target resolution through
+  IAT/GOT/branch/import slots with import/library names and prototype arity
+  propagation, reachability/unreachable-block accounting, uninitialized
+  stack-read detection and a self-verification failure list. Decompile JSON now
+  includes `lift_coverage`, `analysis_passes`, `verification`, `naming_policy`
+  and per-line `provenance`/`confidence`; verifier failures automatically add
+  partial reasons and lower confidence. CFG block indexes are rebuilt after
+  sorting in `cfg`/decompile/arch paths so IR reachability/dataflow see valid
+  block maps.
 - Format-uniform PE and Mach-O queries: `summary`, `segments`, `relocs`,
   `dynamic`, `notes`, `line`, `inline`, `debuginfo`, `resolve`, `deps`, `go`,
   `dwarf`, `btf`, `ctf` and `core` now return format-native structured results
