@@ -113,14 +113,14 @@ REX's Type/Byte recovery is still early-stage.
 
 ### v0.2.0 development rerun
 
-The tables and chart above are the original baseline. The clean development
-rerun used the same 158 x86-64 ELF targets. It returned 25/158 perfect Union
-(15.82%), 23/157 perfect GED (14.65%), 2/151 perfect Type, and 3/158 perfect
-Byte. An earlier development snapshot had 26/158 perfect Union and 24/157
-perfect GED. The remaining one-function gap is an accuracy regression, not a
-coverage change; neither PE32+ nor Mach-O support changes this ELF comparison.
-The same-scope GED/Type/Byte trend is improving, but REX does not yet beat
-Ghidra on Union or ZWord on accuracy.
+The tables and chart above are the original baseline. The latest clean
+development rerun used the same 158 x86-64 ELF targets. It returned 30/158
+perfect Union (18.99%), 28/157 perfect GED (17.83%), 2/151 perfect Type, and
+3/158 perfect Byte. The earlier development snapshot was 25/158 Union
+(15.82%). Direct epilogue return emission and branch-join recovery moved REX
+ahead of the published Ghidra 12.1 subset on Union (29/158, 18.35%) and GED
+(20/157, 12.74%); ZWord remains ahead on all accuracy metrics. Type/Byte
+recovery is still early, and REX does not yet beat Ghidra on Type or Byte.
 
 ## 4. ZWord in the competition
 

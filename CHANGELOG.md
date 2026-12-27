@@ -125,9 +125,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   quotient/remainder recovery, `btc`/`btr`/`bts` bit updates, and recovered
   switch index expressions from two-step jump-table loads.
 - Object-file ET_REL code addresses now resolve `.rela.text`/`.rel.text`
-  PC-relative targets and `.rela.rodata` jump-table entries through the
-  synthetic section layout. Fixed `xor reg,reg` zeroing from being counted as
-  an argument read in decompiler signature inference.
+  PC-relative targets (direct calls, branches, RIP references) and
+  `.rela.rodata` jump-table entries through the synthetic section layout.
+  Fixed `xor reg,reg` zeroing from being counted as an argument read in
+  decompiler signature inference.
+- Decompiler return-path and value-join recovery: predecessors of epilogue
+  return blocks emit direct returns (no shared label/goto), two-path joins
+  include call results and pure arithmetic, and branch-direct joins emit an
+  explicit `else` assignment. `decompile` JSON also exposes structured
+  `variables` (`name`, `type`, `kind`, `arg_index`, `stack_offset`, `size`)
+  for parameters and materialized stack locals.
 
 - Kept the 150 ms benchmark gate after P2 indexing/signature/dependency work (final `bench/features.py --runs 15 --slow-runs 3`: callgraph perf 0.41 ms, refs perf 62.07 ms, fixture fast paths 0.22-0.53 ms, warmed analyze build/rex 0.34 ms; `/usr/bin/perf` index 102,883 nodes / 226,527 edges / 7,775 fingerprints / 9 pages / 17 MiB cache / ~54 MiB RSS / 1.82 s, untruncated).
 - Kept the 150 ms benchmark gate after indirect/vtable resolution and switch hardening: final `bench/features.py --runs 15 --slow-runs 3` callgraph perf ~0.40-0.48 ms, refs perf ~65-66 ms, fixture fast paths ~0.23-0.51 ms, warmed analyze build/rex ~0.3-0.5 ms; cold single-core ~144-150 ms. `/usr/bin/perf` graph index remains untruncated (102,883 nodes / 225,907 edges, ~53 MiB RSS, ~1.8 s) and uses bounded table/vtable resolution.
