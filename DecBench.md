@@ -114,14 +114,15 @@ REX's Type/Byte recovery is still early-stage.
 ### v0.2.0 development rerun
 
 The tables and chart above are the original baseline. The latest clean
-development rerun used the same 158 x86-64 ELF targets. It returned 30/158
-perfect Union (18.99%), 28/157 perfect GED (17.83%), 3/151 perfect Type, and
-3/158 perfect Byte. The earlier development snapshot was 25/158 Union
-(15.82%). Direct epilogue return emission and branch-join recovery moved REX
-ahead of the published Ghidra 12.1 subset on Union (29/158, 18.35%) and GED
-(20/157, 12.74%); ZWord remains ahead on all accuracy metrics. Type/Byte
-recovery is still early, and REX does not yet beat Ghidra on Type or Byte.
-The latest Type run feeds REX's structured `variables` JSON through
+development rerun used the same 158 x86-64 ELF targets. It returned 33/158
+perfect Union (20.89%), 31/157 perfect GED (19.75%), 3/151 perfect Type, and
+3/158 perfect Byte. Earlier development snapshots were 25/158 and 30/158
+Union. Direct epilogue returns, branch-join recovery, canary guard
+normalization, and variadic prologue omission moved REX ahead of the
+published Ghidra 12.1 subset on Union (29/158, 18.35%) and GED (20/157,
+12.74%); ZWord remains ahead on all accuracy metrics. Type/Byte recovery is
+still early, and REX does not yet beat Ghidra on Type or Byte. The latest Type
+run feeds REX's structured `variables` JSON through
 `bench/rex_decbench_wrapper.convert_variables` into native backend metadata
 (argument index and stack offset); the earlier Type values came from parsing
 C declarations only.
