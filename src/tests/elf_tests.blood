@@ -2697,6 +2697,131 @@ test "MCP raw search before ELF queries keeps server state valid" {
 }
 
 @tag("integration")
+test "bytecode analysis lists and lifts JVM, DEX and WASM methods" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-bytecode")?
+        defer dir.close_quiet()
+        let script = r#"import sys,struct,pathlib
+p=pathlib.Path(sys.argv[1])
+cp=b'\x01\x00\x01A\x07\x00\x01\x01\x00\x03add\x01\x00\x05(II)I\x01\x00\x04Code'
+code=bytes([0x1a,0x1b,0x60,0xac])
+ca=struct.pack('>HHI',2,2,len(code))+code+struct.pack('>HH',0,0)
+meth=struct.pack('>HHHH',9,3,4,1)+struct.pack('>HI',5,len(ca))+ca
+cls=b'\xca\xfe\xba\xbe'+struct.pack('>HHH',0,52,6)+cp+struct.pack('>HHHHHH',0x21,2,0,0,0,1)+meth
+(p/'A.class').write_bytes(cls)
+(p/'bad.class').write_bytes(cls[:12])
+def a4(x): return (x+3)&~3
+def uleb(n):
+ out=b''
+ while True:
+  b=n&0x7f; n>>=7
+  if n: out+=bytes([b|0x80])
+  else: return out+bytes([b])
+ds=['I','Lcom/t/A;','Ljava/lang/Object;','A.java','add']
+sid=0x70; tid=sid+4*len(ds); pid=tid+12; mid=pid+12; cid=mid+8; after=cid+32
+sdb=b''; so=[]; cur=after
+for s in ds:
+ so.append(cur); enc=s.encode(); sdb+=uleb(len(s))+enc+b'\0'; cur+=len(uleb(len(s)))+len(enc)+1
+code_off=a4(cur)
+units=struct.pack('<HHH',0x0090,0x0100,0x000f)
+ci=struct.pack('<HHHHII',2,2,0,0,0,3)+units
+cdo=a4(code_off+len(ci))
+cdata=uleb(0)+uleb(0)+uleb(1)+uleb(0)+uleb(0)+uleb(9)+uleb(code_off)
+total=cdo+len(cdata)
+db=bytearray(total); db[:8]=b'dex\n035\0'
+def w32(o,v): db[o:o+4]=struct.pack('<I',v)
+w32(32,total); w32(36,0x70); w32(40,0x12345678)
+w32(56,len(ds)); w32(60,sid); w32(64,3); w32(68,tid); w32(72,1); w32(76,pid)
+w32(80,0); w32(84,0); w32(88,1); w32(92,mid); w32(96,1); w32(100,cid)
+w32(104,total-after); w32(108,after)
+for i,o in enumerate(so): w32(sid+4*i,o)
+w32(tid,0); w32(tid+4,1); w32(tid+8,2); w32(pid,0); w32(pid+4,0); w32(pid+8,0)
+db[mid:mid+8]=struct.pack('<HHI',1,0,4)
+w32(cid,1); w32(cid+4,1); w32(cid+8,2); w32(cid+12,0); w32(cid+16,3); w32(cid+20,0); w32(cid+24,cdo); w32(cid+28,0)
+db[after:after+len(sdb)]=sdb; db[code_off:code_off+len(ci)]=ci; db[cdo:cdo+len(cdata)]=cdata
+(p/'classes.dex').write_bytes(db)
+def sec(i,pay): return bytes([i])+uleb(len(pay))+pay
+ts=uleb(1)+b'\x60'+uleb(2)+b'\x7f\x7f'+uleb(1)+b'\x7f'
+fs=uleb(1)+uleb(0)
+es=uleb(1)+uleb(3)+b'add'+b'\x00'+uleb(0)
+body=b'\x00'+bytes([0x20,0x00,0x20,0x01,0x6a,0x0b])
+cs=uleb(1)+uleb(len(body))+body
+wasm=b'\x00asm\x01\x00\x00\x00'+sec(1,ts)+sec(3,fs)+sec(7,es)+sec(10,cs)
+(p/'add.wasm').write_bytes(wasm)
+"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+        let jpath = dir.join("A.class")?
+        let jl = run_rex(["bytecode", jpath.clone()])?
+        assert jl.status == .Code(0) && jl.stderr.is_empty()
+        assert jl.stdout.contains("\"format\":\"JavaClass\"")
+        assert jl.stdout.contains("\"name\":\"add\"") && jl.stdout.contains("\"methods_total\":1")
+        let jd = run_rex(["bytecode", jpath.clone(), "--method", "add"])?
+        assert jd.status == .Code(0) && jd.stderr.is_empty()
+        assert jd.stdout.contains("\"mnemonic\":\"iload_0\"")
+        assert jd.stdout.contains("\"mnemonic\":\"iadd\"") && jd.stdout.contains("\"mnemonic\":\"ireturn\"")
+        assert jd.stdout.contains("return (arg0 + arg1);") && jd.stdout.contains("\"blocks_total\":1")
+        let ji = run_rex(["bytecode", jpath.clone(), "--index", "0"])?
+        assert ji.status == .Code(0) && ji.stdout.contains("\"mnemonic\":\"ireturn\"")
+        let jp = run_rex(["bytecode", jpath.clone(), "--limit", "1", "--cursor", "1"])?
+        assert jp.status == .Code(0) && jp.stdout.contains("\"methods_offset\":1")
+        let bad = run_rex(["bytecode", dir.join("bad.class")?])?
+        assert bad.status == .Code(1) && bad.stderr.contains("\"code\":\"invalid_format\"")
+
+        let wpath = dir.join("add.wasm")?
+        let wl = run_rex(["bytecode", wpath.clone()])?
+        assert wl.status == .Code(0) && wl.stderr.is_empty()
+        assert wl.stdout.contains("\"format\":\"WebAssembly\"")
+        assert wl.stdout.contains("\"name\":\"add\"") && wl.stdout.contains("\"functions_total\":1")
+        let wd = run_rex(["bytecode", wpath, "--method", "add"])?
+        assert wd.status == .Code(0) && wd.stderr.is_empty()
+        assert wd.stdout.contains("\"mnemonic\":\"i32.add\"")
+        assert wd.stdout.contains("return (local0 + local1);") && wd.stdout.contains("\"blocks_total\":1")
+
+        let dpath = dir.join("classes.dex")?
+        let dl = run_rex(["bytecode", dpath.clone()])?
+        assert dl.status == .Code(0) && dl.stderr.is_empty()
+        assert dl.stdout.contains("\"format\":\"DEX\"") && dl.stdout.contains("\"name\":\"add\"")
+        let dd = run_rex(["bytecode", dpath, "--method", "add"])?
+        assert dd.status == .Code(0) && dd.stderr.is_empty()
+        assert dd.stdout.contains("\"mnemonic\":\"add-int\"")
+        assert dd.stdout.contains("v0 = (v0 + v1);") && dd.stdout.contains("return v0;")
+
+        let encj = std.json.encode(jpath)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/list", "", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"bytecode\",\"arguments\":{\"path\":$encj,\"method\":\"add\"}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let got_list = false
+        let got_detail = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id == 2 {
+                let tools = reply.field("result")?.field("tools")?
+                let names = std.bytes.Bytes.new()
+                while tools.next_elem()? is .Some(tool) {
+                    names.push_str(tool.field("name")?.as_str()?)
+                    names.push_byte(' ')
+                }
+                let list = names.into_str() ?? ""
+                assert list.contains("bytecode")
+                got_list = true
+            } else if id == 3 {
+                let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+                assert payload == jd.stdout.trim()
+                got_detail = true
+            }
+        }
+        assert got_list && got_detail
+    }
+}
+
+@tag("integration")
 test "MCP static analysis tools return structured results" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-static-mcp")?

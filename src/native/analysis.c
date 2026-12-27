@@ -31,4 +31,8 @@
 #include "analysis/21_runtime.inc"
 #include "analysis/22_formats.inc"
 #include "analysis/22b_packages.inc"
+#include "analysis/24_bytecode.inc"
+#include "analysis/24a_jvm.inc"
+#include "analysis/24b_dex.inc"
+#include "analysis/24c_wasm.inc"
 #include "analysis/13_dispatcher.inc"

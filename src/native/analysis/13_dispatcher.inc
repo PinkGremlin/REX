@@ -191,6 +191,10 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
             fmt_rc = emit_apk_query(&g_out, path, path_len, a, b);
         else if (op_len == 3 && memcmp(op, "dex", 3) == 0)
             fmt_rc = emit_dex_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 8 && memcmp(op, "bytecode", 8) == 0)
+            fmt_rc = emit_bytecode_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 14 && memcmp(op, "bytecodemethod", 14) == 0)
+            fmt_rc = emit_bytecodemethod_query(&g_out, path, path_len, a, b, c, name, name_len);
         else
             handled = 0;
         if (handled) {

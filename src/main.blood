@@ -1,7 +1,7 @@
 namespace rex
 
 priv const VERSION: str = "0.1.0"
-pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex detect FILE | rex pe FILE [--limit N] | rex {macho|wasm|zip|apk} FILE [--cursor N] [--limit N] | rex {class|dex} FILE [--name SUBSTR] [--cursor N] [--limit N] | rex mcp | rex --version"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex detect FILE | rex pe FILE [--limit N] | rex {macho|wasm|zip|apk} FILE [--cursor N] [--limit N] | rex {class|dex} FILE [--name SUBSTR] [--cursor N] [--limit N] | rex bytecode FILE [--name SUBSTR] [--cursor N] [--limit N] [--method NAME|--index N] [--line-limit N] | rex mcp | rex --version"
 pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
 
 pub fn parse_view(word: str) -> Option<View> {
@@ -148,6 +148,47 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             return print_analysis(first, arg_at(1), limit, 0, 0, filter)?
         }
         return print_analysis(first, arg_at(1), cursor, limit, 0, filter)?
+    }
+    if end >= 2 && first == "bytecode" {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let line_limit: u64 = 512
+        let filter = ""
+        let selector = ""
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--name" => { filter = value },
+                "--method" => { selector = value },
+                "--index" => {
+                    let b = std.bytes.Bytes.with_capacity(value.len() + 1)
+                    b.push_byte('#')
+                    b.push_str(value)
+                    selector = std.bytes.Bytes.into_str(move b) ?? ""
+                },
+                "--cursor" => {
+                    let .Some(n) = parse_number(value) else { std.sys.Stdio.eprintln("invalid cursor"); return 2 }
+                    cursor = n
+                },
+                "--limit" => {
+                    let .Some(n) = parse_number(value) else { std.sys.Stdio.eprintln("invalid limit"); return 2 }
+                    limit = n
+                },
+                "--line-limit" => {
+                    let .Some(n) = parse_number(value) else { std.sys.Stdio.eprintln("invalid line limit"); return 2 }
+                    line_limit = n
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if selector.is_empty() {
+            return print_analysis("bytecode", arg_at(1), cursor, limit, 0, filter)?
+        }
+        return print_analysis("bytecodemethod", arg_at(1), cursor, limit, line_limit, selector)?
     }
     if end >= 2 && (first == "btf" || first == "go") {
         let cursor: u64 = 0
@@ -697,7 +738,7 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             }
             i += 2
         }
-        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "refs" || op == "bytes" || op == "search" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all" || op == "detect" || op == "pe" || op == "macho" || op == "class" || op == "wasm" || op == "zip" || op == "apk" || op == "dex"
+        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "refs" || op == "bytes" || op == "search" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all" || op == "detect" || op == "pe" || op == "macho" || op == "class" || op == "wasm" || op == "zip" || op == "apk" || op == "dex" || op == "bytecode" || op == "bytecodemethod"
         if !allowed { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_query", message: "operation is not in the read-only query capability set" })); return 2 }
         return print_analysis(op, path, a, b, c, qname)?
     }
