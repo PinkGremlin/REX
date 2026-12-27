@@ -1517,6 +1517,33 @@ static void session_emit_job_response(Buf *out, const SessionJob *job,
     buf_dec_field(out, "total_pages", job->pages_ready, &f);
     buf_dec_field(out, "total_functions", job->functions_total, &f);
     session_job_progress_json(out, job, &f);
+    buf_key(out, "partial_reasons", &f);
+    buf_ch(out, '[');
+    int prf = 1;
+    if (job->status == JOB_RUNNING || job->status == JOB_QUEUED) {
+        buf_lit(out, "{\"reason\":\"sweep job is still running\",\"at\":\"job\",\"detail\":\"pending\"}");
+        prf = 0;
+    } else if (job->status == JOB_CANCELED) {
+        buf_lit(out, "{\"reason\":\"sweep job was canceled\",\"at\":\"job\",\"detail\":\"canceled\"}");
+        prf = 0;
+    }
+    if (job->unexplored_bytes > 0) {
+        if (!prf) buf_ch(out, ',');
+        prf = 0;
+        buf_lit(out, "{\"reason\":\"unexplored executable ranges\",\"at\":\"exec_sections\",\"bytes\":");
+        buf_hex_str(out, job->unexplored_bytes);
+        buf_lit(out, ",\"ranges\":");
+        buf_dec(out, job->unexplored_count);
+        buf_lit(out, ",\"detail\":\"unexplored_ranges\"}");
+    }
+    if (job->status == JOB_FAILED && job->message[0]) {
+        if (!prf) buf_ch(out, ',');
+        prf = 0;
+        buf_lit(out, "{\"reason\":\"sweep job failed\",\"at\":\"job\",\"detail\":");
+        buf_json_cstr(out, job->message, strlen(job->message));
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
     if (include_next_status && job->status != JOB_COMPLETE && job->status != JOB_FAILED
         && job->status != JOB_CANCELED) {
         buf_key(out, "next_call", &f);
