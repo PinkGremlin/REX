@@ -1273,6 +1273,57 @@ static int cfg_parse_light(uint64_t start, uint64_t end, CFG *cfg)
 {
     return cfg_parse_mode(start, end, cfg, 1);
 }
+static void cfg_attach_eh(CFG *cfg, uint64_t start)
+{
+    if (!cfg || cfg->eh_parsed)
+        return;
+    cfg->eh_parsed = 1;
+    RexFde fde;
+    if (!eh_fde_start_lookup(start, &fde) || !fde.has_lsda || !fde.lsda)
+        return;
+    LsdaInfo li;
+    if (!lsda_parse_for_fde(&fde, &li)) {
+        lsda_info_free(&li);
+        return;
+    }
+    for (size_t i = 0; i < li.nedges; ++i) {
+        const LsdaEdge *le = &li.edges[i];
+        if (!le->landing_pad || !is_exec_va(le->landing_pad))
+            continue;
+        uint64_t call_va = 0;
+        for (size_t ci = 0; ci < cfg->ncalls; ++ci) {
+            uint64_t site = cfg->calls[ci].site;
+            if (site >= le->range_start && site < le->range_end) {
+                call_va = site;
+                break;
+            }
+        }
+        if (!call_va && le->range_start >= start && is_exec_va(le->range_start))
+            call_va = le->range_start;
+        if (!call_va)
+            continue;
+        if (cfg->neh_edges == cfg->capeh_edges) {
+            size_t nc = cfg->capeh_edges ? cfg->capeh_edges * 2 : 4;
+            REhEdge *ne = realloc(cfg->eh_edges, nc * sizeof *ne);
+            if (!ne) { cfg->eh_truncated = 1; break; }
+            cfg->eh_edges = ne;
+            cfg->capeh_edges = nc;
+        }
+        cfg->eh_edges[cfg->neh_edges++] = (REhEdge){
+            .range_start = le->range_start,
+            .range_end = le->range_end,
+            .call_site = call_va,
+            .landing_pad = le->landing_pad,
+            .action = le->action,
+            .type_index = le->type_index,
+            .cleanup = le->cleanup,
+        };
+    }
+    if (li.truncated)
+        cfg->eh_truncated = 1;
+    lsda_info_free(&li);
+}
+
 static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
 {
     memset(cfg, 0, sizeof *cfg);
@@ -1563,6 +1614,8 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
         else if (!end)
             cfg->func_end = cfg->computed_end;
     }
+    if (!light && cfg->nblocks > 0)
+        cfg_attach_eh(cfg, start);
     return cfg->nblocks > 0;
 }
 

@@ -520,7 +520,7 @@ typedef struct {
     uint64_t va;
     uint16_t indent;
     uint8_t is_label;
-    uint8_t reserved;
+    uint8_t synthetic;
     uint64_t target_va;
     char *text;
 } SDecLine;
@@ -529,8 +529,8 @@ static size_t s_nlines, s_caplines;
 static int s_indent;
 static int s_oom;
 
-static void sline_push(uint64_t va, const char *text, size_t len, int is_label,
-                       uint64_t target_va)
+static void sline_push_ex(uint64_t va, const char *text, size_t len, int is_label,
+                         uint64_t target_va, int synthetic)
 {
     if (s_oom)
         return;
@@ -550,9 +550,16 @@ static void sline_push(uint64_t va, const char *text, size_t len, int is_label,
         .va = va,
         .indent = (uint16_t)(s_indent < 0 ? 0 : s_indent),
         .is_label = (uint8_t)(is_label != 0),
+        .synthetic = (uint8_t)(synthetic != 0),
         .target_va = target_va,
         .text = copy,
     };
+}
+
+static void sline_push(uint64_t va, const char *text, size_t len, int is_label,
+                       uint64_t target_va)
+{
+    sline_push_ex(va, text, len, is_label, target_va, 0);
 }
 
 static void sline_free_all(void)
@@ -2110,6 +2117,43 @@ static void dec_prune_lines(void)
     free(dead);
 }
 
+static void dec_emit_eh_annotations(const CFG *cfg)
+{
+    if (!cfg || !cfg->neh_edges)
+        return;
+    size_t n = cfg->neh_edges < 64 ? cfg->neh_edges : 64;
+    for (size_t i = 0; i < n; ++i) {
+        const REhEdge *ee = &cfg->eh_edges[i];
+        Buf b = {0};
+        buf_lit(&b, "/* eh_call_site ");
+        buf_hex(&b, ee->call_site);
+        buf_lit(&b, " -> ");
+        buf_hex(&b, ee->landing_pad);
+        buf_lit(&b, ": ");
+        const char *role = ee->cleanup ? "eh_cleanup" : "eh_landing_pad";
+        buf_lit(&b, role);
+        if (ee->action) {
+            buf_lit(&b, " action=");
+            buf_dec(&b, ee->action);
+        }
+        if (ee->type_index) {
+            buf_lit(&b, " type=");
+            buf_i64(&b, ee->type_index);
+        }
+        buf_lit(&b, " */");
+        sline_push_ex(ee->call_site, (const char *)b.data, b.len, 0, 0, 1);
+        free(b.data);
+    }
+    if (cfg->neh_edges > n) {
+        Buf b = {0};
+        buf_lit(&b, "/* eh_call_site truncated: ");
+        buf_dec(&b, (uint64_t)cfg->neh_edges - n);
+        buf_lit(&b, " additional edges */");
+        sline_push_ex(0, (const char *)b.data, b.len, 0, 0, 1);
+        free(b.data);
+    }
+}
+
 static int dec_structure_function(const CFG *cfg, uint64_t func_start)
 {
     (void)func_start;
@@ -2161,6 +2205,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         return AN_ERR_OOM;
     }
     uint8_t arg_pointer[6] = {0, 0, 0, 0, 0, 0};
+    uint8_t ir_ret_width = 0;
     static const int arg_canon[6] = { 5, 4, 3, 2, 8, 9 };
     for (size_t ii = 0; ii < cfg.ninsns; ++ii) {
         const RInsn *ri = &cfg.insns[ii];
@@ -2196,6 +2241,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             for (int ai = 0; ai < 6; ++ai)
                 if (irres.pointer_args_mask & (1u << arg_canon[ai]))
                     arg_pointer[ai] = 1;
+            ir_ret_width = irres.return_width;
             ir_result_free(&irres);
         }
     }
@@ -2269,7 +2315,14 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             buf_lit(&sig, "void");
         buf_ch(&sig, ')');
     } else {
-        buf_lit(&sig, "u64 ");
+        const char *rt = ir_ret_width == 8 ? "u8" :
+                         ir_ret_width == 16 ? "u16" :
+                         ir_ret_width == 32 ? "u32" : "u64";
+        if (ir_ret_width) {
+            snprintf(dec_ret_type, sizeof dec_ret_type, "%s", rt);
+        }
+        buf_lit(&sig, rt);
+        buf_ch(&sig, ' ');
         if (fcopy.name && fcopy.name_len)
             buf_put(&sig, fcopy.name, fcopy.name_len);
         else
@@ -2323,6 +2376,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         dec_emit_stmt(NULL, fcopy.addr, &line, &first_line, &nlines, max_lines);
     }
     dec_structure_function(&cfg, fcopy.addr);
+    dec_emit_eh_annotations(&cfg);
     size_t total_lines = s_nlines;
     size_t page_start = line_start < total_lines ? (size_t)line_start : total_lines;
     size_t page_end = page_start + (size_t)line_limit;
@@ -2342,6 +2396,8 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             buf_ch(&text, ' ');
         buf_lit(&text, s_lines[li].text);
         buf_json_str(out, text.data, text.len);
+        if (s_lines[li].synthetic)
+            buf_bool_field(out, "synthetic", 1, &f);
         buf_ch(out, '}');
     }
     free(text.data);

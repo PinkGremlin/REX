@@ -1,36 +1,73 @@
-/* Compact x86-64 IR, register/stack dataflow and pointer-argument recovery   */
+/* Compact x86-64 IR, SSA-ish dataflow, types and pointer-argument recovery */
 
 #define IR_MAX_SLOTS 32
 #define IR_ARG_MASK ((1u << 5) | (1u << 4) | (1u << 3) | (1u << 2) | (1u << 8) | (1u << 9))
+#define IR_MAX_DEF_USE 16384u
 
 typedef struct {
     uint8_t is_const[16];
     uint64_t cval[16];
     uint32_t origins[16];
+    uint8_t width[16];   /* bits: 8/16/32/64, 0 unknown */
+    uint8_t ext[16];     /* 0 none, 1 sign-extended, 2 zero-extended */
+    uint32_t ssa[16];    /* reaching definition id, 0 unknown/joined */
     uint8_t nslots;
     int32_t sdisp[IR_MAX_SLOTS];
     uint8_t sis_const[IR_MAX_SLOTS];
     uint64_t scval[IR_MAX_SLOTS];
     uint32_t sorigins[IR_MAX_SLOTS];
+    uint8_t sswidth[IR_MAX_SLOTS];
 } IRState;
 
 typedef struct {
     uint32_t insn_idx;
     uint16_t uses;
     uint16_t defs;
+    uint8_t flags_use;
+    uint8_t flags_def;
     uint8_t has_const;
     uint64_t cval;
     uint32_t origins;
     uint8_t has_call_target;
     uint8_t indirect_call_target;
     uint64_t call_target;
+    uint8_t ssa_def_reg;
+    uint32_t ssa_def;
+    uint8_t width;
+    uint8_t ext;
+    uint8_t alias_kind;  /* 0 none, 1 stack, 2 global, 3 escaped unknown */
+    int64_t alias_val;
+    uint32_t live_out;
+    uint8_t is_ret;
+    uint8_t ret_width;
+    uint8_t ret_ext;
 } IRRow;
+
+typedef struct {
+    uint64_t use_va;
+    uint64_t def_va;
+    uint8_t reg;
+} IRDefUse;
+
+typedef struct {
+    int32_t disp;
+    uint8_t width;
+} IRSlotInfo;
 
 typedef struct {
     IRRow *rows;
     size_t nrows;
     uint32_t pointer_args_mask;
     uint32_t iterations;
+    IRDefUse *def_use;
+    size_t ndef_use, capdef_use;
+    IRSlotInfo stack_slots[IR_MAX_SLOTS];
+    uint8_t nstack_slots;
+    int32_t field_offsets[16];
+    uint8_t nfield_offsets;
+    uint8_t return_width;
+    uint8_t return_ext;
+    int def_use_truncated;
 } IRResult;
 
 static const char *const ir_reg_names[16] = {
@@ -44,6 +81,33 @@ static inline uint32_t ir_origin_bit(unsigned reg)
     return c >= 0 ? (1u << c) : 0u;
 }
 
+static inline uint32_t ir_ssa_id(uint32_t insn_idx, int reg)
+{
+    return (insn_idx + 1u) * 16u + (uint32_t)reg + 1u;
+}
+
+static int ir_ssa_decode(uint32_t id, uint32_t *insn_idx, int *reg)
+{
+    if (id == 0)
+        return 0;
+    uint32_t v = id - 1u;
+    uint32_t base = v / 16u;
+    if (base == 0)
+        return 0;
+    if (insn_idx) *insn_idx = base - 1u;
+    if (reg) *reg = (int)(v % 16u);
+    return 1;
+}
+
+static uint8_t ir_width_bits(uint8_t size)
+{
+    if (size == 1) return 8;
+    if (size == 2) return 16;
+    if (size == 4) return 32;
+    if (size == 8) return 64;
+    return 0;
+}
+
 static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
 {
     for (int i = 0; i < 16; ++i) {
@@ -51,11 +115,18 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
             && dst->cval[i] == src->cval[i];
         uint64_t dv = dc ? dst->cval[i] : 0;
         uint32_t dorig = dst->origins[i] | src->origins[i];
+        uint8_t dw = dst->width[i] == src->width[i] ? dst->width[i] : 0;
+        uint8_t de = dst->ext[i] == src->ext[i] ? dst->ext[i] : 0;
+        uint32_t dssa = dst->ssa[i] == src->ssa[i] ? dst->ssa[i] : 0;
         if (dst->is_const[i] != dc || dst->cval[i] != dv
-            || dst->origins[i] != dorig) {
+            || dst->origins[i] != dorig || dst->width[i] != dw
+            || dst->ext[i] != de || dst->ssa[i] != dssa) {
             dst->is_const[i] = dc;
             dst->cval[i] = dv;
             dst->origins[i] = dorig;
+            dst->width[i] = dw;
+            dst->ext[i] = de;
+            dst->ssa[i] = dssa;
             *changed = 1;
         }
     }
@@ -65,9 +136,10 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
         for (int j = 0; j < src->nslots; ++j)
             if (src->sdisp[j] == dst->sdisp[i]) { found = j; break; }
         if (found < 0) {
-            if (dst->sis_const[i]) {
+            if (dst->sis_const[i] || dst->sswidth[i]) {
                 dst->sis_const[i] = 0;
                 dst->scval[i] = 0;
+                dst->sswidth[i] = 0;
                 *changed = 1;
             }
             continue;
@@ -76,11 +148,14 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
             && dst->scval[i] == src->scval[found];
         uint64_t dv = dc ? dst->scval[i] : 0;
         uint32_t dorig = dst->sorigins[i] | src->sorigins[found];
+        uint8_t dw = dst->sswidth[i] == src->sswidth[found]
+            ? dst->sswidth[i] : 0;
         if (dst->sis_const[i] != dc || dst->scval[i] != dv
-            || dst->sorigins[i] != dorig) {
+            || dst->sorigins[i] != dorig || dst->sswidth[i] != dw) {
             dst->sis_const[i] = dc;
             dst->scval[i] = dv;
             dst->sorigins[i] = dorig;
+            dst->sswidth[i] = dw;
             *changed = 1;
         }
     }
@@ -96,6 +171,7 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
             dst->sis_const[i] = 0;
             dst->scval[i] = 0;
             dst->sorigins[i] = src->sorigins[j];
+            dst->sswidth[i] = 0;
             *changed = 1;
         }
     }
@@ -129,6 +205,47 @@ static uint32_t ir_mem_origins(const IRState *s, const cs_x86_op *op, int canon)
     }
     (void)canon;
     return o;
+}
+
+static void ir_flags_info(const cs_insn *ci, uint8_t *uses, uint8_t *defs)
+{
+    uint8_t fu = 0, fd = 0;
+    if (ci && ci->detail) {
+        for (uint8_t i = 0; i < ci->detail->regs_read_count; ++i)
+            if (ci->detail->regs_read[i] == X86_REG_EFLAGS)
+                fu = 1;
+        for (uint8_t i = 0; i < ci->detail->regs_write_count; ++i)
+            if (ci->detail->regs_write[i] == X86_REG_EFLAGS)
+                fd = 1;
+        if (!fu) {
+            const char *mn = ci->mnemonic;
+            if ((mn[0] == 'j' && strcmp(mn, "jmp") != 0)
+                || !strncmp(mn, "cmov", 4) || !strncmp(mn, "set", 3)
+                || !strcmp(mn, "adc") || !strcmp(mn, "sbb")
+                || !strcmp(mn, "rcl") || !strcmp(mn, "rcr"))
+                fu = 1;
+        }
+        if (!fd && ci->detail->x86.op_count > 0) {
+            const char *mn = ci->mnemonic;
+            if (!strcmp(mn, "cmp") || !strcmp(mn, "test")
+                || !strcmp(mn, "add") || !strcmp(mn, "sub")
+                || !strcmp(mn, "and") || !strcmp(mn, "or")
+                || !strcmp(mn, "xor") || !strcmp(mn, "adc")
+                || !strcmp(mn, "sbb") || !strcmp(mn, "inc")
+                || !strcmp(mn, "dec") || !strcmp(mn, "neg")
+                || !strcmp(mn, "shl") || !strcmp(mn, "shr")
+                || !strcmp(mn, "sar") || !strcmp(mn, "rol")
+                || !strcmp(mn, "ror") || !strcmp(mn, "imul")
+                || !strcmp(mn, "mul") || !strcmp(mn, "div")
+                || !strcmp(mn, "idiv") || !strcmp(mn, "bt")
+                || !strcmp(mn, "bts") || !strcmp(mn, "btr")
+                || !strcmp(mn, "btc") || !strcmp(mn, "comiss")
+                || !strcmp(mn, "ucomiss"))
+                fd = 1;
+        }
+    }
+    if (uses) *uses = fu;
+    if (defs) *defs = fd;
 }
 
 static uint16_t ir_operand_reg_mask(const cs_insn *ci, uint16_t *uses_out,
@@ -186,6 +303,9 @@ static void ir_clear_reg(IRState *s, int c)
     s->is_const[c] = 0;
     s->cval[c] = 0;
     s->origins[c] = 0;
+    s->width[c] = 0;
+    s->ext[c] = 0;
+    s->ssa[c] = 0;
 }
 
 static void ir_clear_defs(IRState *s, uint16_t defs)
@@ -193,6 +313,23 @@ static void ir_clear_defs(IRState *s, uint16_t defs)
     for (int c = 0; c < 16; ++c)
         if (defs & (1u << c))
             ir_clear_reg(s, c);
+}
+
+static void ir_row_set_def(IRState *s, IRRow *row, int c, uint8_t width,
+                           uint8_t ext, uint8_t flags)
+{
+    if (c < 0 || c >= 16)
+        return;
+    uint32_t id = ir_ssa_id(row->insn_idx, c);
+    s->ssa[c] = id;
+    s->width[c] = width;
+    s->ext[c] = ext;
+    row->defs = (uint16_t)(row->defs | (1u << c));
+    row->ssa_def = id;
+    row->ssa_def_reg = (uint8_t)c;
+    row->width = width;
+    row->ext = ext;
+    (void)flags;
 }
 
 static int ir_read_const_mem(uint64_t va, uint8_t size, uint64_t *out)
@@ -207,20 +344,72 @@ static int ir_read_const_mem(uint64_t va, uint8_t size, uint64_t *out)
     return 0;
 }
 
+static void ir_classify_mem(const CFG *cfg, const RInsn *ri,
+                            const cs_insn *ci, const IRState *s,
+                            IRRow *row)
+{
+    if (!ci->detail || row->alias_kind)
+        return;
+    const cs_x86 *x = &ci->detail->x86;
+    for (uint8_t i = 0; i < x->op_count; ++i) {
+        const cs_x86_op *op = &x->operands[i];
+        if (op->type != X86_OP_MEM)
+            continue;
+        if (op->mem.base == X86_REG_RBP || op->mem.base == X86_REG_RSP) {
+            if (op->mem.index == X86_REG_INVALID) {
+                row->alias_kind = 1;
+                row->alias_val = op->mem.disp;
+                return;
+            }
+        } else if (op->mem.base == X86_REG_RIP) {
+            row->alias_kind = 2;
+            row->alias_val = (uint64_t)(ci->address + ci->size
+                                        + (uint64_t)op->mem.disp);
+            return;
+        } else if (op->mem.base == X86_REG_INVALID
+                   && op->mem.index == X86_REG_INVALID) {
+            row->alias_kind = 2;
+            row->alias_val = op->mem.disp;
+            return;
+        } else {
+            int bi = reg_canon_idx(op->mem.base);
+            if (bi >= 0 && s->is_const[bi]) {
+                row->alias_kind = 2;
+                row->alias_val = (int64_t)(s->cval[bi]
+                                           + (uint64_t)op->mem.disp);
+                return;
+            }
+        }
+        row->alias_kind = 3;
+        row->alias_val = 0;
+        return;
+    }
+    (void)cfg; (void)ri;
+}
+
 static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                         IRState *s, IRRow *row, uint32_t *ptr_args)
 {
-    row->insn_idx = (uint32_t)(ri - cfg->insns);
+    uint32_t idx = (uint32_t)(ri - cfg->insns);
     uint16_t uses = 0, defs = 0;
+    uint8_t fu = 0, fd = 0;
+    memset(row, 0, sizeof *row);
+    row->insn_idx = idx;
     ir_operand_reg_mask(ci, &uses, &defs);
+    ir_flags_info(ci, &fu, &fd);
     row->uses = uses;
     row->defs = defs;
+    row->flags_use = fu;
+    row->flags_def = fd;
     if (!ci->detail)
         return;
     const cs_x86 *x = &ci->detail->x86;
     int is_lea = ci->id == X86_INS_LEA;
     int is_call = ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL);
     int is_jmp = insn_has_group(ci, CS_GRP_JUMP);
+    int is_ret = ci->id == X86_INS_RET || ci->id == X86_INS_RETF
+        || insn_has_group(ci, CS_GRP_RET);
+    ir_classify_mem(cfg, ri, ci, s, row);
     /* Dereferencing memory based on an argument-origin value identifies a
        pointer parameter (may-analysis through copies/stack spills). */
     if (!is_lea) {
@@ -234,6 +423,14 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
     int op0_reg = x->op_count >= 1 && x->operands[0].type == X86_OP_REG
         ? reg_canon_idx(x->operands[0].reg) : -1;
     int op1_type = x->op_count >= 2 ? x->operands[1].type : X86_OP_INVALID;
+    uint8_t op0_width = x->op_count >= 1
+        ? ir_width_bits((uint8_t)x->operands[0].size) : 0;
+    if (is_ret) {
+        row->is_ret = 1;
+        row->ret_width = s->width[0];
+        row->ret_ext = s->ext[0];
+        return;
+    }
     if (is_lea && op0_reg >= 0 && op1_type == X86_OP_MEM) {
         const cs_x86_op *m = &x->operands[1];
         uint32_t o = ir_mem_origins(s, m, 1);
@@ -253,9 +450,11 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                 cval = s->cval[bi] + (uint64_t)m->mem.disp;
             }
         }
+        uint8_t ext = op0_width == 32 ? 2 : 0;
         s->is_const[op0_reg] = cconst;
         s->cval[op0_reg] = cval;
         s->origins[op0_reg] = o;
+        ir_row_set_def(s, row, op0_reg, op0_width, ext, 1);
         return;
     }
     if (is_call) {
@@ -267,9 +466,14 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
             row->has_call_target = 1;
             row->call_target = (uint64_t)x->operands[0].imm;
         }
-        for (int c = 0; c < 16; ++c)
-            if (!(c == 1 || c == 6 || c == 7 || c >= 12))
-                ir_clear_reg(s, c);
+        /* SysV caller-saved registers are clobbered; callee-saved survive. */
+        for (int c = 0; c < 16; ++c) {
+            if (c == 1 || c == 6 || c == 7 || c >= 12)
+                continue;
+            ir_clear_reg(s, c);
+            row->defs = (uint16_t)(row->defs | (1u << c));
+        }
+        row->flags_def = 1;
         return;
     }
     if (is_jmp) {
@@ -284,6 +488,9 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         || ci->id == X86_INS_MOVZX || ci->id == X86_INS_MOVSX
         || ci->id == X86_INS_MOVSXD;
     if (is_mov && op0_reg >= 0) {
+        uint8_t ext = ci->id == X86_INS_MOVSX || ci->id == X86_INS_MOVSXD ? 1
+                    : ci->id == X86_INS_MOVZX ? 2
+                    : op0_width == 32 ? 2 : 0;
         if (op1_type == X86_OP_IMM) {
             s->is_const[op0_reg] = 1;
             s->cval[op0_reg] = (uint64_t)x->operands[1].imm;
@@ -294,6 +501,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                 s->is_const[op0_reg] = s->is_const[si];
                 s->cval[op0_reg] = s->cval[si];
                 s->origins[op0_reg] = s->origins[si];
+                if (!ext && s->width[si] == op0_width)
+                    ext = s->ext[si];
             } else {
                 ir_clear_reg(s, op0_reg);
             }
@@ -341,12 +550,14 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
             s->cval[op0_reg] = cval;
             s->origins[op0_reg] = o;
         }
+        ir_row_set_def(s, row, op0_reg, op0_width, ext, 1);
         return;
     }
     if (is_mov && x->op_count >= 1 && x->operands[0].type == X86_OP_MEM) {
         const cs_x86_op *m = &x->operands[0];
         uint32_t o = ir_mem_origins(s, m, 0);
         *ptr_args |= (o & IR_ARG_MASK);
+        uint8_t mw = ir_width_bits((uint8_t)m->size);
         if (m->mem.base == X86_REG_RBP && m->mem.index == X86_REG_INVALID
             && op1_type == X86_OP_REG) {
             int si = reg_canon_idx(x->operands[1].reg);
@@ -358,6 +569,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                     s->sis_const[sl] = s->is_const[si];
                     s->scval[sl] = s->cval[si];
                     s->sorigins[sl] = s->origins[si];
+                    s->sswidth[sl] = mw;
                 }
             }
         } else if (m->mem.base == X86_REG_RBP && m->mem.index == X86_REG_INVALID
@@ -369,6 +581,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                 s->sis_const[sl] = 1;
                 s->scval[sl] = (uint64_t)x->operands[1].imm;
                 s->sorigins[sl] = 0;
+                s->sswidth[sl] = mw;
             }
         }
         return;
@@ -378,6 +591,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         s->is_const[op0_reg] = 1;
         s->cval[op0_reg] = 0;
         s->origins[op0_reg] = 0;
+        ir_row_set_def(s, row, op0_reg, op0_width,
+                       op0_width == 32 ? 2 : 0, 1);
         return;
     }
     if ((ci->id == X86_INS_ADD || ci->id == X86_INS_SUB
@@ -412,9 +627,18 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         s->is_const[op0_reg] = cconst;
         s->cval[op0_reg] = cval;
         s->origins[op0_reg] = o;
+        ir_row_set_def(s, row, op0_reg, op0_width,
+                       op0_width == 32 ? 2 : 0, 1);
         return;
     }
     ir_clear_defs(s, defs);
+    for (int c = 0; c < 16; ++c) {
+        if (!(defs & (1u << c)))
+            continue;
+        uint8_t w = c == op0_reg ? op0_width : 0;
+        uint8_t ext = w == 32 ? 2 : 0;
+        ir_row_set_def(s, row, c, w, ext, 1);
+    }
 }
 
 static const CFG *g_ir_sort_cfg;
@@ -427,7 +651,178 @@ static int ir_row_cmp(const void *a, const void *b)
     return va < vb ? -1 : va > vb ? 1 : 0;
 }
 
-int ir_analyze_cfg(const CFG *cfg, uint64_t func_addr, IRResult *res)
+static int ir_defuse_cmp(const void *a, const void *b)
+{
+    const IRDefUse *da = a, *db = b;
+    if (da->use_va < db->use_va) return -1;
+    if (da->use_va > db->use_va) return 1;
+    if (da->reg < db->reg) return -1;
+    if (da->reg > db->reg) return 1;
+    if (da->def_va < db->def_va) return -1;
+    if (da->def_va > db->def_va) return 1;
+    return 0;
+}
+
+static void ir_defuse_add(IRResult *res, uint64_t use_va, uint64_t def_va,
+                          uint8_t reg)
+{
+    if (res->ndef_use >= IR_MAX_DEF_USE) {
+        res->def_use_truncated = 1;
+        return;
+    }
+    if (res->ndef_use == res->capdef_use) {
+        size_t nc = res->capdef_use ? res->capdef_use * 2 : 64;
+        if (nc > IR_MAX_DEF_USE) nc = IR_MAX_DEF_USE;
+        IRDefUse *next = realloc(res->def_use, nc * sizeof *next);
+        if (!next) { res->def_use_truncated = 1; return; }
+        res->def_use = next;
+        res->capdef_use = nc;
+    }
+    res->def_use[res->ndef_use++] = (IRDefUse){ use_va, def_va, reg };
+}
+
+static void ir_collect_slot(IRResult *res, int32_t disp, uint8_t width)
+{
+    for (int i = 0; i < res->nstack_slots; ++i) {
+        if (res->stack_slots[i].disp == disp) {
+            if (width > res->stack_slots[i].width)
+                res->stack_slots[i].width = width;
+            return;
+        }
+    }
+    if (res->nstack_slots >= IR_MAX_SLOTS)
+        return;
+    res->stack_slots[res->nstack_slots++] = (IRSlotInfo){ disp, width };
+}
+
+static void ir_collect_field(IRResult *res, int32_t disp)
+{
+    if (!disp)
+        return;
+    for (int i = 0; i < res->nfield_offsets; ++i)
+        if (res->field_offsets[i] == disp)
+            return;
+    if (res->nfield_offsets >= 16)
+        return;
+    res->field_offsets[res->nfield_offsets++] = disp;
+}
+
+static void ir_full_pass(const CFG *cfg, IRState *ins, IRRow *rows,
+                         IRResult *res, uint32_t *ptr_args_unused)
+{
+    uint32_t ptr_dummy = 0;
+    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+        IRState st = ins[bi];
+        const RBlock *blk = &cfg->blocks[bi];
+        for (uint32_t k = 0; k < blk->insn_count; ++k) {
+            size_t ii = blk->first_insn + k;
+            const RInsn *ri = &cfg->insns[ii];
+            const uint8_t *cp = ri->bytes;
+            size_t clen = ri->size;
+            uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            IRRow *row = &rows[ii];
+            for (int r = 0; r < 16; ++r) {
+                if (!(row->uses & (1u << r)))
+                    continue;
+                uint32_t didx = 0;
+                int dreg = 0;
+                if (!ir_ssa_decode(st.ssa[r], &didx, &dreg))
+                    continue;
+                if (didx < cfg->ninsns)
+                    ir_defuse_add(res, ri->va, cfg->insns[didx].va, (uint8_t)r);
+            }
+            if (ci->detail) {
+                const cs_x86 *x = &ci->detail->x86;
+                for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+                    const cs_x86_op *op = &x->operands[oi];
+                    if (op->type != X86_OP_MEM)
+                        continue;
+                    if (op->mem.index == X86_REG_INVALID
+                        && (op->mem.base == X86_REG_RBP
+                            || op->mem.base == X86_REG_RSP))
+                        ir_collect_slot(res, (int32_t)op->mem.disp,
+                                        ir_width_bits((uint8_t)op->size));
+                    else if (op->mem.index == X86_REG_INVALID) {
+                        int bi2 = reg_canon_idx(op->mem.base);
+                        if (bi2 >= 0 && (st.origins[bi2] & IR_ARG_MASK)
+                            && op->mem.disp != 0)
+                            ir_collect_field(res, (int32_t)op->mem.disp);
+                    }
+                }
+            }
+            ir_transfer(cfg, ri, ci, &st, row, &ptr_dummy);
+        }
+    }
+    (void)ptr_args_unused;
+    /* Backward register/flags liveness over the recovered CFG. */
+    size_t nb = cfg->nblocks;
+    if (nb == 0)
+        return;
+    uint32_t *use = calloc(nb, sizeof *use);
+    uint32_t *def = calloc(nb, sizeof *def);
+    uint32_t *lin = calloc(nb, sizeof *lin);
+    uint32_t *lout = calloc(nb, sizeof *lout);
+    if (!use || !def || !lin || !lout) {
+        free(use); free(def); free(lin); free(lout);
+        return;
+    }
+    for (size_t bi = 0; bi < nb; ++bi) {
+        const RBlock *blk = &cfg->blocks[bi];
+        uint32_t u = 0, d = 0;
+        for (uint32_t k = 0; k < blk->insn_count; ++k) {
+            const IRRow *row = &rows[blk->first_insn + k];
+            uint32_t im = row->uses | (row->flags_use ? (1u << 16) : 0);
+            uint32_t dm = row->defs | (row->flags_def ? (1u << 16) : 0);
+            u |= im & ~d;
+            d |= dm;
+        }
+        use[bi] = u;
+        def[bi] = d;
+    }
+    for (int round = 0; round < 256; ++round) {
+        int changed = 0;
+        for (size_t bi = nb; bi-- > 0;) {
+            const RBlock *blk = &cfg->blocks[bi];
+            uint32_t out = 0;
+            for (uint8_t e = 0; e < blk->succ_count; ++e) {
+                uint64_t sv = blk->succ_va[e];
+                if (!sv) continue;
+                int si = cfg_block_index(cfg, sv);
+                if (si >= 0)
+                    out |= lin[si];
+            }
+            uint32_t in = use[bi] | (out & ~def[bi]);
+            if (out != lout[bi] || in != lin[bi]) {
+                lout[bi] = out;
+                lin[bi] = in;
+                changed = 1;
+            }
+        }
+        if (!changed)
+            break;
+    }
+    for (size_t bi = 0; bi < nb; ++bi) {
+        const RBlock *blk = &cfg->blocks[bi];
+        uint32_t live = lout[bi];
+        for (uint32_t k = blk->insn_count; k-- > 0;) {
+            IRRow *row = &rows[blk->first_insn + k];
+            row->live_out = live;
+            uint32_t im = row->uses | (row->flags_use ? (1u << 16) : 0);
+            uint32_t dm = row->defs | (row->flags_def ? (1u << 16) : 0);
+            live = (live & ~dm) | im;
+        }
+    }
+    free(use);
+    free(def);
+    free(lin);
+    free(lout);
+}
+
+int ir_analyze_cfg_ex(const CFG *cfg, uint64_t func_addr, IRResult *res,
+                      int full)
 {
     memset(res, 0, sizeof *res);
     if (!cfg || cfg->nblocks == 0 || !cfg->ninsns)
@@ -453,9 +848,11 @@ int ir_analyze_cfg(const CFG *cfg, uint64_t func_addr, IRResult *res)
     queue[qt++] = bi0;
     in_queue[bi0] = 1;
     uint32_t ptr_args = 0;
+    uint32_t iterations = 0;
     while (qh < qt) {
         int bi = queue[qh++];
         in_queue[bi] = 0;
+        iterations++;
         IRState st = ins[bi];
         const RBlock *blk = &cfg->blocks[bi];
         for (uint32_t k = 0; k < blk->insn_count; ++k) {
@@ -468,17 +865,6 @@ int ir_analyze_cfg(const CFG *cfg, uint64_t func_addr, IRResult *res)
                 continue;
             const cs_insn *ci = G.cfg_insn;
             ir_transfer(cfg, ri, ci, &st, &rows[ii], &ptr_args);
-            if (ci->detail && ci->detail->x86.op_count >= 1
-                && ci->detail->x86.operands[0].type == X86_OP_REG) {
-                int rr = reg_canon_idx(ci->detail->x86.operands[0].reg);
-                if (rr >= 0) {
-                    if (st.is_const[rr]) {
-                        rows[ii].has_const = 1;
-                        rows[ii].cval = st.cval[rr];
-                    }
-                    rows[ii].origins = st.origins[rr];
-                }
-            }
         }
         for (uint8_t e = 0; e < blk->succ_count; ++e) {
             uint64_t sv = blk->succ_va[e];
@@ -499,16 +885,39 @@ int ir_analyze_cfg(const CFG *cfg, uint64_t func_addr, IRResult *res)
             }
         }
         if (qh > 0 && qh == qt && qt + nb > qcap) {
-            /* Rotate queue if it grew to its cap. */
             qh = 0; qt = 0;
             for (size_t i = 0; i < nb; ++i)
                 if (in_queue[i]) queue[qt++] = (int)i;
             qh = 0;
         }
     }
+    /* Aggregate return-width evidence from ret instructions. */
+    int have_ret = 0;
+    uint8_t rw = 0, re = 0;
+    for (size_t i = 0; i < cfg->ninsns; ++i) {
+        const IRRow *row = &rows[i];
+        if (!row->is_ret || row->ret_width == 0)
+            continue;
+        if (!have_ret) {
+            rw = row->ret_width;
+            re = row->ret_ext;
+            have_ret = 1;
+        } else if (rw != row->ret_width) {
+            rw = 0;
+        }
+        if (re != row->ret_ext)
+            re = 0;
+    }
+    res->return_width = rw;
+    res->return_ext = re;
+    if (full)
+        ir_full_pass(cfg, ins, rows, res, &ptr_args);
     res->rows = rows;
     res->nrows = cfg->ninsns;
     res->pointer_args_mask = ptr_args;
+    res->iterations = iterations;
+    if (res->ndef_use > 1)
+        qsort(res->def_use, res->ndef_use, sizeof *res->def_use, ir_defuse_cmp);
     g_ir_sort_cfg = cfg;
     if (res->nrows > 1)
         qsort(res->rows, res->nrows, sizeof *res->rows, ir_row_cmp);
@@ -519,9 +928,15 @@ int ir_analyze_cfg(const CFG *cfg, uint64_t func_addr, IRResult *res)
     return AN_OK;
 }
 
+int ir_analyze_cfg(const CFG *cfg, uint64_t func_addr, IRResult *res)
+{
+    return ir_analyze_cfg_ex(cfg, func_addr, res, 0);
+}
+
 void ir_result_free(IRResult *res)
 {
     free(res->rows);
+    free(res->def_use);
     memset(res, 0, sizeof *res);
 }
 
@@ -540,6 +955,23 @@ static void ir_emit_mask(Buf *out, uint16_t mask)
     buf_ch(out, ']');
 }
 
+static void ir_emit_live(Buf *out, uint32_t mask)
+{
+    buf_ch(out, '[');
+    int f = 1;
+    for (int r = 0; r < 16; ++r) {
+        if (!(mask & (1u << r))) continue;
+        if (!f) buf_ch(out, ',');
+        f = 0;
+        buf_json_cstr(out, ir_reg_names[r], strlen(ir_reg_names[r]));
+    }
+    if (mask & (1u << 16)) {
+        if (!f) buf_ch(out, ',');
+        buf_json_cstr(out, "flags", 5);
+    }
+    buf_ch(out, ']');
+}
+
 static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
 {
     if (limit == 0 || limit > 4096)
@@ -551,7 +983,7 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
     if (!cfg_parse(f.addr, f.end, &cfg))
         return AN_ERR_NOT_FOUND;
     IRResult ir;
-    int rc = ir_analyze_cfg(&cfg, f.addr, &ir);
+    int rc = ir_analyze_cfg_ex(&cfg, f.addr, &ir, 1);
     if (rc != AN_OK) {
         cfg_free(&cfg);
         return rc;
@@ -566,6 +998,15 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
     buf_dec(out, cfg.nblocks);
     buf_lit(out, ",\"instructions\":");
     buf_dec(out, cfg.ninsns);
+    if (ir.return_width) {
+        buf_lit(out, ",\"return_width\":");
+        buf_dec(out, ir.return_width);
+        if (ir.return_ext) {
+            buf_lit(out, ",\"return_extend\":\"");
+            buf_lit(out, ir.return_ext == 1 ? "sign" : "zero");
+            buf_ch(out, '"');
+        }
+    }
     buf_lit(out, ",\"pointer_args\":[");
     static const int argv[6] = { 5, 4, 3, 2, 8, 9 };
     int af = 1;
@@ -576,8 +1017,30 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
         af = 0;
         buf_json_cstr(out, ir_reg_names[r], strlen(ir_reg_names[r]));
     }
-    buf_lit(out, "],\"items\":[");
+    buf_ch(out, ']');
+    if (ir.nstack_slots) {
+        buf_lit(out, ",\"stack_slots\":[");
+        for (int i = 0; i < ir.nstack_slots; ++i) {
+            if (i) buf_ch(out, ',');
+            buf_ch(out, '{');
+            int sf = 1;
+            buf_i64_field(out, "offset", ir.stack_slots[i].disp, &sf);
+            buf_dec_field(out, "width", ir.stack_slots[i].width, &sf);
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+    }
+    if (ir.nfield_offsets) {
+        buf_lit(out, ",\"field_offsets\":[");
+        for (int i = 0; i < ir.nfield_offsets; ++i) {
+            if (i) buf_ch(out, ',');
+            buf_i64(out, ir.field_offsets[i]);
+        }
+        buf_ch(out, ']');
+    }
+    buf_lit(out, ",\"items\":[");
     size_t emitted = 0;
+    size_t du_idx = 0;
     for (size_t i = 0; i < ir.nrows && emitted < limit; ++i) {
         const IRRow *row = &ir.rows[i];
         const RInsn *ri = &cfg.insns[row->insn_idx];
@@ -601,6 +1064,62 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
         }
         if (row->has_call_target)
             buf_hex_field(out, "call_target", row->call_target, &rf);
+        if (row->ssa_def) {
+            buf_key(out, "ssa_def", &rf);
+            buf_ch(out, '{');
+            int sf = 1;
+            buf_str_field(out, "reg", (const uint8_t *)ir_reg_names[row->ssa_def_reg],
+                          strlen(ir_reg_names[row->ssa_def_reg]), &sf);
+            buf_dec_field(out, "id", row->ssa_def, &sf);
+            buf_ch(out, '}');
+        }
+        if (row->width)
+            buf_dec_field(out, "width", row->width, &rf);
+        if (row->ext) {
+            buf_key(out, "extend", &rf);
+            const char *es = row->ext == 1 ? "sign" : "zero";
+            buf_json_cstr(out, es, strlen(es));
+        }
+        if (row->alias_kind) {
+            char ab[64];
+            int n = 0;
+            if (row->alias_kind == 1)
+                n = snprintf(ab, sizeof ab, "stack:%lld", (long long)row->alias_val);
+            else if (row->alias_kind == 2)
+                n = snprintf(ab, sizeof ab, "global:0x%llx",
+                             (unsigned long long)row->alias_val);
+            else
+                n = snprintf(ab, sizeof ab, "escaped");
+            if (n < 0) n = 0;
+            if (n >= (int)sizeof ab) n = (int)sizeof ab - 1;
+            buf_str_field(out, "alias", (const uint8_t *)ab, (size_t)n, &rf);
+        }
+        if (row->flags_use)
+            buf_bool_field(out, "flags_use", 1, &rf);
+        if (row->flags_def)
+            buf_bool_field(out, "flags_def", 1, &rf);
+        buf_key(out, "live_out", &rf);
+        ir_emit_live(out, row->live_out);
+        while (du_idx < ir.ndef_use && ir.def_use[du_idx].use_va < ri->va)
+            du_idx++;
+        size_t dj = du_idx;
+        if (dj < ir.ndef_use && ir.def_use[dj].use_va == ri->va) {
+            buf_key(out, "reaching_defs", &rf);
+            buf_ch(out, '[');
+            int first_def = 1;
+            while (dj < ir.ndef_use && ir.def_use[dj].use_va == ri->va) {
+                if (!first_def) buf_ch(out, ',');
+                first_def = 0;
+                buf_ch(out, '{');
+                int df = 1;
+                buf_str_field(out, "reg", (const uint8_t *)ir_reg_names[ir.def_use[dj].reg],
+                              strlen(ir_reg_names[ir.def_use[dj].reg]), &df);
+                buf_hex_field(out, "def", ir.def_use[dj].def_va, &df);
+                buf_ch(out, '}');
+                dj++;
+            }
+            buf_ch(out, ']');
+        }
         buf_ch(out, '}');
         emitted++;
     }

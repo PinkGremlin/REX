@@ -243,7 +243,8 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
-    if (op_len == 2 && memcmp(op, "ir", 2) == 0) {
+    if ((op_len == 2 && memcmp(op, "ir", 2) == 0)
+        || (op_len == 8 && memcmp(op, "dataflow", 8) == 0)) {
         rc = emit_ir_query(&g_out, a, b ? b : 512);
         if (rc != AN_OK)
             return rc;

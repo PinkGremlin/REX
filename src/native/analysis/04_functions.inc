@@ -613,6 +613,16 @@ typedef struct {
 } RJtOp;
 
 typedef struct {
+    uint64_t range_start;
+    uint64_t range_end;
+    uint64_t call_site;
+    uint64_t landing_pad;
+    uint64_t action;
+    int64_t type_index;
+    uint8_t cleanup;
+} REhEdge;
+
+typedef struct {
     RBlock *blocks;
     size_t nblocks, capblocks;
     RInsn *insns;
@@ -633,6 +643,10 @@ typedef struct {
     size_t ncalls, capcalls;
     RJumpTable *jtables;
     size_t njtables, capjtables;
+    REhEdge *eh_edges;
+    size_t neh_edges, capeh_edges;
+    int eh_parsed;
+    int eh_truncated;
     uint64_t func_start;
     uint64_t func_end;
     uint64_t computed_end;
@@ -651,6 +665,7 @@ static void cfg_free(CFG *cfg)
         free(cfg->jtables[i].case_targets);
     }
     free(cfg->jtables);
+    free(cfg->eh_edges);
     free(cfg->blocks);
     free(cfg->block_hash_keys);
     free(cfg->block_hash_vals);

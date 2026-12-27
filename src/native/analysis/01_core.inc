@@ -230,6 +230,12 @@ static void buf_dec_field(Buf *b, const char *key, uint64_t v, int *first)
     buf_dec(b, v);
 }
 
+static void buf_i64_field(Buf *b, const char *key, int64_t v, int *first)
+{
+    buf_key(b, key, first);
+    buf_i64(b, v);
+}
+
 static void buf_bool_field(Buf *b, const char *key, int v, int *first)
 {
     buf_key(b, key, first);

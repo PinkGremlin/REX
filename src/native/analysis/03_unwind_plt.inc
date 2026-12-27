@@ -648,6 +648,193 @@ static int eh_next_start(uint64_t start, uint64_t *next)
     return eh_hdr_entry(&t, lo, next, NULL);
 }
 
+
+/* LSDA / exception landing-pad parsing                                     */
+
+typedef struct {
+    uint64_t range_start;
+    uint64_t range_end;
+    uint64_t landing_pad;
+    uint64_t action;
+    int64_t type_index;
+    uint8_t cleanup;
+} LsdaEdge;
+
+typedef struct {
+    LsdaEdge *edges;
+    size_t nedges, capedges;
+    int truncated;
+} LsdaInfo;
+
+static void lsda_info_free(LsdaInfo *info)
+{
+    free(info->edges);
+    memset(info, 0, sizeof *info);
+}
+
+static int eh_fde_start_lookup(uint64_t start, RexFde *out)
+{
+    if (G.fdes_loaded) {
+        size_t lo = 0, hi = G.nfdes;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (G.fdes[mid].start < start) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < G.nfdes && G.fdes[lo].start == start) {
+            if (out) *out = G.fdes[lo];
+            return 1;
+        }
+        return 0;
+    }
+    ensure_eh_layout();
+    EhHdrTable t;
+    if (eh_hdr_table_init(&t) && G.eh_hdr.count) {
+        uint64_t lo = 0, hi = G.eh_hdr.count;
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            uint64_t s = 0;
+            if (!eh_hdr_start_at(&t, mid, &s))
+                return 0;
+            if (s < start) lo = mid + 1;
+            else if (s > start) hi = mid;
+            else {
+                uint64_t fv = 0;
+                if (!eh_hdr_entry(&t, mid, NULL, &fv))
+                    return 0;
+                uint64_t foff = 0, avail = 0;
+                if (!va_to_file(fv, &foff, &avail))
+                    return 0;
+                EhCtx ctx = eh_ctx();
+                RexFde f;
+                if (!parse_fde(&ctx, foff, &f) || f.start != start)
+                    return 0;
+                if (out) *out = f;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    ensure_fdes_loaded();
+    size_t lo = 0, hi = G.nfdes;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.fdes[mid].start < start) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < G.nfdes && G.fdes[lo].start == start) {
+        if (out) *out = G.fdes[lo];
+        return 1;
+    }
+    return 0;
+}
+
+static int lsda_parse_for_fde(const RexFde *fde, LsdaInfo *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!fde || !fde->has_lsda || !fde->lsda)
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(fde->lsda, &off, &avail) || avail < 4)
+        return 0;
+    if (avail > 65536) avail = 65536;
+    EhCtx ctx = {
+        .base = G.map + off,
+        .end = G.map + off + avail,
+        .base_off = off,
+        .base_va = fde->lsda,
+        .datarel = G.eh_hdr.valid ? G.eh_hdr.hdr_addr : G.eh_hdr.eh_addr,
+    };
+    const uint8_t *p = ctx.base;
+    const uint8_t *end = ctx.end;
+    uint64_t lp_start = fde->start;
+    uint8_t lp_enc = *p++;
+    if (lp_enc != 0xff && !read_encoded(&ctx, &p, lp_enc, &lp_start))
+        return 0;
+    if (p >= end) return 0;
+    uint8_t ttype_enc = *p++;
+    if (ttype_enc != 0xff) {
+        uint64_t toff = 0;
+        if (!read_uleb(&p, end, &toff))
+            return 0;
+        (void)toff;
+        /* Type-table base is (address after the ULEB) + toff; entries are
+           stored backwards from that base by 1-based type index. */
+    }
+    if (p >= end) return 0;
+    uint8_t call_enc = *p++;
+    uint64_t cs_len = 0;
+    if (!read_uleb(&p, end, &cs_len))
+        return 0;
+    if (cs_len > (uint64_t)(end - p))
+        return 0;
+    const uint8_t *cs = p;
+    const uint8_t *cs_end = p + cs_len;
+    const uint8_t *action_base = cs_end;
+    uint8_t cheap_enc = call_enc & 0x0f;
+    while (cs < cs_end && out->nedges < 64) {
+        uint64_t so = 0, sl = 0, lpo = 0, action = 0;
+        if (!read_encoded(&ctx, &cs, cheap_enc, &so)
+            || !read_encoded(&ctx, &cs, cheap_enc, &sl)
+            || !read_encoded(&ctx, &cs, cheap_enc, &lpo)
+            || !read_uleb(&cs, cs_end, &action))
+            break;
+        if (!sl || so > (1ull << 32) || sl > (1ull << 32) || lpo > (1ull << 32))
+            continue;
+        uint64_t rs = lp_start + so;
+        uint64_t re = rs + sl;
+        if (re < rs) continue;
+        uint64_t pad = lpo ? lp_start + lpo : 0;
+        if (pad) {
+            uint64_t po = 0, pa = 0;
+            if (!va_to_file(pad, &po, &pa))
+                pad = 0;
+        }
+        int64_t type_index = 0;
+        int cleanup = action == 0;
+        if (action > (uint64_t)(end - action_base)) {
+            action = 0;
+            cleanup = 1;
+        }
+        if (action) {
+            const uint8_t *ar = action_base + (action - 1);
+            for (int hop = 0; hop < 8 && ar >= ctx.base && ar < end; ++hop) {
+                int64_t tf = 0, next_off = 0;
+                if (!read_sleb(&ar, end, &tf))
+                    break;
+                if (hop == 0) type_index = tf;
+                const uint8_t *noff_pos = ar;
+                if (!read_sleb(&ar, end, &next_off))
+                    break;
+                if (next_off == 0)
+                    break;
+                const uint8_t *next = noff_pos + next_off;
+                if (next < ctx.base || next >= end || next == noff_pos)
+                    break;
+                ar = next;
+            }
+        }
+        if (out->nedges == out->capedges) {
+            size_t nc = out->capedges ? out->capedges * 2 : 4;
+            LsdaEdge *ne = realloc(out->edges, nc * sizeof *ne);
+            if (!ne) { out->truncated = 1; break; }
+            out->edges = ne;
+            out->capedges = nc;
+        }
+        out->edges[out->nedges++] = (LsdaEdge){
+            .range_start = rs,
+            .range_end = re,
+            .landing_pad = pad,
+            .action = action,
+            .type_index = type_index,
+            .cleanup = (uint8_t)cleanup,
+        };
+    }
+    if (cs < cs_end)
+        out->truncated = 1;
+    return out->nedges > 0;
+}
+
 /* Capstone analysis decoder                                                 */
 
 static int cfg_ensure_handle(void)

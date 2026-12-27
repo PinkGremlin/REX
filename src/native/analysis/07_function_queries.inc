@@ -208,6 +208,27 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg,
                 buf_ch(out, '}');
             }
         }
+        for (size_t eh = 0; eh < cfg->neh_edges; ++eh) {
+            const REhEdge *ee = &cfg->eh_edges[eh];
+            if (ee->call_site < b->start || ee->call_site >= b->end)
+                continue;
+            if (!edge_first) buf_ch(out, ',');
+            edge_first = 0;
+            buf_ch(out, '{');
+            int ef = 1;
+            buf_hex_field(out, "target", ee->landing_pad, &ef);
+            buf_key(out, "kind", &ef);
+            buf_json_cstr(out, "eh_call_site", 12);
+            buf_ch(out, '}');
+            buf_ch(out, ',');
+            buf_ch(out, '{');
+            ef = 1;
+            buf_hex_field(out, "target", ee->landing_pad, &ef);
+            buf_key(out, "kind", &ef);
+            const char *ek = ee->cleanup ? "eh_cleanup" : "eh_landing_pad";
+            buf_json_cstr(out, ek, strlen(ek));
+            buf_ch(out, '}');
+        }
         buf_ch(out, ']');
         for (size_t jt = 0; jt < cfg->njtables; ++jt) {
             if (cfg->jtables[jt].from == b->start) {
@@ -223,6 +244,29 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg,
         buf_ch(out, '}');
     }
     buf_ch(out, ']');
+    if (cfg->neh_edges) {
+        buf_key(out, "eh_edges", &first);
+        buf_ch(out, '[');
+        for (size_t eh = 0; eh < cfg->neh_edges; ++eh) {
+            const REhEdge *ee = &cfg->eh_edges[eh];
+            if (eh) buf_ch(out, ',');
+            buf_ch(out, '{');
+            int ef = 1;
+            buf_hex_field(out, "call_site", ee->call_site, &ef);
+            buf_hex_field(out, "range_start", ee->range_start, &ef);
+            buf_hex_field(out, "range_end", ee->range_end, &ef);
+            buf_hex_field(out, "landing_pad", ee->landing_pad, &ef);
+            buf_dec_field(out, "action", ee->action, &ef);
+            if (ee->type_index)
+                buf_i64_field(out, "type_index", ee->type_index, &ef);
+            buf_bool_field(out, "cleanup", ee->cleanup, &ef);
+            buf_key(out, "role", &ef);
+            const char *role = ee->cleanup ? "eh_cleanup" : "eh_landing_pad";
+            buf_json_cstr(out, role, strlen(role));
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+    }
     buf_key(out, "calls", &first);
     emit_calls(out, cfg);
     buf_dec_field(out, "jump_tables", cfg->njtables, &first);
@@ -792,6 +836,8 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg,
         buf_dec_field(out, "edges", edge_count, &first);
         buf_dec_field(out, "calls", cfg.ncalls, &first);
         buf_dec_field(out, "jump_tables", cfg.njtables, &first);
+        if (cfg.neh_edges)
+            buf_dec_field(out, "eh_edges", cfg.neh_edges, &first);
         buf_key(out, "call_targets", &first);
         emit_calls_limit(out, &cfg, 128);
         if (cfg.ncalls > 128) buf_bool_field(out, "call_targets_truncated", 1, &first);

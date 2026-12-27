@@ -20,6 +20,9 @@ enum {
     GR_RELOC,
     GR_VTABLE_METHOD,
     GR_INDIRECT_CALL,
+    GR_EH_CALL_SITE,
+    GR_EH_LANDING_PAD,
+    GR_EH_CLEANUP,
 };
 
 typedef struct {
@@ -118,6 +121,9 @@ static const char *graph_role_str(uint32_t role)
     case GR_RELOC: return "relocation";
     case GR_VTABLE_METHOD: return "vtable_method";
     case GR_INDIRECT_CALL: return "resolved_indirect_call";
+    case GR_EH_CALL_SITE: return "eh_call_site";
+    case GR_EH_LANDING_PAD: return "eh_landing_pad";
+    case GR_EH_CLEANUP: return "eh_cleanup";
     default: return "reference";
     }
 }
@@ -979,6 +985,22 @@ static void graph_build(RefGraphBuilder *b)
                 continue;
             graph_scan_instruction(b, f->addr, f->end, G.cfg_insn, ri->va);
         }
+        for (size_t ei = 0; ei < cfg.neh_edges && !b->truncated; ++ei) {
+            const REhEdge *ee = &cfg.eh_edges[ei];
+            if (!ee->landing_pad)
+                continue;
+            if (graph_node_add_va(b, ee->call_site) >= 0
+                && graph_node_add_va(b, ee->landing_pad) >= 0) {
+                graph_edge_add(b, ee->call_site, ee->landing_pad, f->addr,
+                               GR_EH_CALL_SITE, 1, 0);
+                uint32_t role = ee->cleanup ? GR_EH_CLEANUP : GR_EH_LANDING_PAD;
+                graph_edge_add(b, f->addr, ee->landing_pad, f->addr,
+                               role, 1, 0);
+                if (ee->cleanup)
+                    graph_edge_add(b, f->addr, ee->landing_pad, f->addr,
+                                   GR_EH_LANDING_PAD, 1, 0);
+            }
+        }
         if (!b->truncated) {
             IRResult ir;
             if (ir_analyze_cfg(&cfg, f->addr, &ir) == AN_OK) {
@@ -1111,7 +1133,7 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
     RefGraphCacheHdr hdr;
     memset(&hdr, 0, sizeof hdr);
     memcpy(hdr.magic, "REXIDX1", 8);
-    hdr.version = 1;
+    hdr.version = 2;
     hdr.header_size = (uint32_t)sizeof hdr;
     hdr.path_hash = graph_path_hash((const uint8_t *)G.path, G.path_len);
     hdr.dev = G.identity_dev;
@@ -1200,7 +1222,7 @@ static int graph_view_open(RefGraphView *v)
     if (m == MAP_FAILED) { close(fd); return 0; }
     const RefGraphCacheHdr *h = (const RefGraphCacheHdr *)m;
     if (st.st_size < (off_t)sizeof *h || memcmp(h->magic, "REXIDX1", 7) != 0
-        || h->version != 1 || h->header_size != sizeof *h
+        || h->version != 2 || h->header_size != sizeof *h
         || h->path_hash != graph_path_hash((const uint8_t *)G.path, G.path_len)
         || h->dev != G.identity_dev || h->ino != G.identity_ino
         || h->src_size != G.size || h->mtime_sec != G.identity_mtime_sec
