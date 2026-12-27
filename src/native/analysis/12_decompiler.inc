@@ -1,6 +1,8 @@
 typedef struct {
     int valid;
     int kind; /* 0 = compare lhs vs rhs, 1 = result expression, 2 = bitwise test */
+    int fp;   /* scalar floating-point compare without integer casts */
+    uint16_t lid, rid, resid;
     char lhs[256];
     char rhs[256];
 } DCond;
@@ -108,6 +110,8 @@ static const RexDwarfType *dwarf_variable_at_addr(uint64_t addr)
 
 static char dec_alias_buf[16][96];
 static const char *dec_alias_name[16];
+static char dec_xmm_alias_buf[16][96];
+static const char *dec_xmm_alias_name[16];
 static const RexDwarfType *dec_alias_struct[16];
 static uint8_t dec_alias_width[16];
 static char dec_ret_type[96];
@@ -115,7 +119,7 @@ typedef struct {
     int64_t off;
     uint8_t size;
 } DecLocal;
-static DecLocal dec_locals[64];
+static DecLocal dec_locals[128];
 static size_t dec_nlocals;
 
 static int dec_local_compare(const void *a, const void *b)
@@ -126,7 +130,7 @@ static int dec_local_compare(const void *a, const void *b)
 
 static void dec_local_add(int64_t off, uint8_t size)
 {
-    if (off <= 0 || dec_nlocals >= 64)
+    if (off <= 0 || dec_nlocals >= 128)
         return;
     for (size_t i = 0; i < dec_nlocals; ++i) {
         if (dec_locals[i].off == off) {
@@ -192,7 +196,7 @@ static void dec_put_mem_addr(Buf *b, const cs_x86_op *op, const cs_insn *insn)
         && op->mem.disp != 0) {
         int base_idx = reg_canon_idx(op->mem.base);
         int ok = (base_idx == 6 && op->mem.disp < 0)
-              || (base_idx == 7 && op->mem.disp > -0x1001 && op->mem.disp < 0x1001);
+              || (base_idx == 7 && op->mem.disp > -0x20001 && op->mem.disp < 0x20001);
         int64_t off = op->mem.disp < 0 ? -op->mem.disp : op->mem.disp;
         if (ok) {
             for (size_t i = 0; i < dec_nlocals; ++i) {
@@ -471,6 +475,25 @@ static int dec_build_cond(const DCond *c, const char *mn, Buf *b)
     if (c->kind == 0) {
         const char *l = c->lhs;
         const char *r = c->rhs;
+        if (c->fp) {
+            const char *op = eq ? "==" : ne ? "!=" : slt ? "<" : sle ? "<="
+                             : sgt ? ">" : sge ? ">=" : ult ? "<" : ule ? "<="
+                             : ugt ? ">" : uge ? ">=" : NULL;
+            if (!op) {
+                buf_lit(b, "flags_");
+                buf_lit(b, mn);
+                buf_lit(b, "()");
+                return 0;
+            }
+            buf_ch(b, '(');
+            buf_lit(b, l);
+            buf_lit(b, ") ");
+            buf_lit(b, op);
+            buf_lit(b, " (");
+            buf_lit(b, r);
+            buf_ch(b, ')');
+            return 1;
+        }
         if (eq) {
             buf_lit(b, "("); buf_lit(b, l); buf_lit(b, ") == ("); buf_lit(b, r); buf_ch(b, ')');
         } else if (ne) {
@@ -540,6 +563,7 @@ typedef struct {
     uint16_t indent;
     uint8_t is_label;
     uint8_t synthetic;
+    uint8_t is_goto;
     uint64_t target_va;
     char *text;
 } SDecLine;
@@ -653,8 +677,10 @@ typedef struct {
     int has_cond;
     int has_switch;
     int switch_jt;
+    uint16_t switch_expr;
     uint64_t branch_va;
     uint64_t branch_target_va;
+    int branch_direct;
     Buf cond;
     Buf cond_neg;
 } DecBlockRender;
@@ -690,7 +716,7 @@ static const char *dec_invert_jcc(const char *mn)
 
 #define DEC_POOL_MAX 8192
 #define DEC_HASH_CAP 16384
-#define DEC_MAX_LOCALS 64
+#define DEC_MAX_LOCALS 128
 #define DEC_UNKNOWN 0xffffu
 
 enum {
@@ -707,6 +733,11 @@ enum {
     DEX_CALL,
     DEX_TEMP,
     DEX_STR,
+    DEX_CANARY,
+    DEX_JOIN,
+    DEX_FREG,
+    DEX_FLOAD,
+    DEX_FCAST,
 };
 
 enum {
@@ -749,9 +780,17 @@ typedef struct {
 
 typedef struct {
     uint16_t reg[16];
+    uint16_t xmm[16];
     uint16_t slot[DEC_MAX_LOCALS];
     uint16_t arg_written;
 } DecState;
+
+#define DEC_MAX_JOINS 64
+
+typedef struct {
+    uint16_t block, pred[2], value[2], node;
+    uint8_t reg;
+} DecJoin;
 
 typedef struct {
     const CFG *cfg;
@@ -761,17 +800,46 @@ typedef struct {
     DecState *entry;
     uint8_t *has;
     uint8_t *call_live;
+    uint16_t *live_in;
+    DecJoin joins[DEC_MAX_JOINS];
+    uint16_t njoins;
     uint8_t local_escaped[DEC_MAX_LOCALS];
     uint8_t local_materialized[DEC_MAX_LOCALS];
     uint8_t local_writes[DEC_MAX_LOCALS];
     uint8_t local_used[DEC_MAX_LOCALS];
     uint64_t func_addr;
     uint8_t ret_width;
+    int ret_fp;
     int failed;
 } DecCtx;
 
 static DecCtx *g_dec_ctx;
-static const int dec_arg_regs[6] = { 5, 4, 3, 2, 8, 9 };
+static uint8_t dec_xmm_used[16];
+static uint8_t dec_xmm_param_mask;
+static uint8_t dec_xmm_param_width[16];
+static int dec_arg_regs[6] = { 5, 4, 3, 2, 8, 9 };
+static int dec_arg_count = 6;
+static uint16_t dec_signature_param_mask;
+static void dec_abi_init(void)
+{
+    if (G.image_format == IMAGE_FMT_PE) {
+        dec_arg_regs[0] = 2;  /* rcx */
+        dec_arg_regs[1] = 3;  /* rdx */
+        dec_arg_regs[2] = 8;  /* r8  */
+        dec_arg_regs[3] = 9;  /* r9  */
+        dec_arg_regs[4] = 0;
+        dec_arg_regs[5] = 0;
+        dec_arg_count = 4;
+    } else {
+        dec_arg_regs[0] = 5;  /* rdi */
+        dec_arg_regs[1] = 4;  /* rsi */
+        dec_arg_regs[2] = 3;  /* rdx */
+        dec_arg_regs[3] = 2;  /* rcx */
+        dec_arg_regs[4] = 8;  /* r8  */
+        dec_arg_regs[5] = 9;  /* r9  */
+        dec_arg_count = 6;
+    }
+}
 
 static int dec_block_index(const CFG *cfg, uint64_t va);
 static void dec_call_emit(DecCtx *cx, Buf *out, const DecNode *n, int depth);
@@ -950,6 +1018,78 @@ static uint16_t dec_make_str(DecCtx *cx, const char *s, size_t len)
     return dec_node_intern(cx, &n);
 }
 
+static uint16_t dec_make_canary(DecCtx *cx, unsigned width)
+{
+    DecNode n;
+    memset(&n, 0, sizeof n);
+    n.kind = DEX_CANARY;
+    n.width = (uint8_t)(width ? width : 64);
+    return dec_node_intern(cx, &n);
+}
+
+static int dec_xmm_index(unsigned reg)
+{
+    if (reg >= X86_REG_XMM0 && reg <= X86_REG_XMM15)
+        return (int)(reg - X86_REG_XMM0);
+    return -1;
+}
+
+static uint16_t dec_make_freg(DecCtx *cx, int reg, unsigned width)
+{
+    DecNode n;
+    memset(&n, 0, sizeof n);
+    n.kind = DEX_FREG;
+    n.reg = (uint8_t)(reg >= 0 && reg < 16 ? reg : 0);
+    n.width = (uint8_t)(width == 32 ? 32 : 64);
+    if (reg >= 0 && reg < 16 && dec_xmm_alias_name[reg]) {
+        n.text = dec_xmm_alias_name[reg];
+        n.text_len = strlen(n.text);
+    }
+    return dec_node_intern(cx, &n);
+}
+
+static uint16_t dec_make_fload(DecCtx *cx, uint16_t addr, unsigned width)
+{
+    if (!addr)
+        return 0;
+    DecNode n;
+    memset(&n, 0, sizeof n);
+    n.kind = DEX_FLOAD;
+    n.a = addr;
+    n.width = (uint8_t)(width == 32 ? 32 : 64);
+    return dec_node_intern(cx, &n);
+}
+
+static uint16_t dec_make_fcast(DecCtx *cx, uint16_t a, unsigned width)
+{
+    if (!a)
+        return 0;
+    DecNode n;
+    memset(&n, 0, sizeof n);
+    n.kind = DEX_FCAST;
+    n.a = a;
+    n.width = (uint8_t)(width == 32 ? 32 : 64);
+    return dec_node_intern(cx, &n);
+}
+
+static uint16_t dec_make_fbin(DecCtx *cx, uint8_t op, uint16_t a, uint16_t b,
+                              unsigned width)
+{
+    if (!a || !b)
+        return 0;
+    DecNode n;
+    memset(&n, 0, sizeof n);
+    n.kind = DEX_BIN;
+    n.op = op;
+    n.a = a;
+    n.b = b;
+    n.width = (uint8_t)(width == 32 ? 32 : 64);
+    n.flags = 1; /* floating-point expression */
+    return dec_node_intern(cx, &n);
+}
+
+
+
 static uint16_t dec_make_mem_node(DecCtx *cx, int is_lea, uint16_t base,
                                   uint16_t index, int64_t disp, int scale,
                                   unsigned width)
@@ -987,7 +1127,7 @@ static int dec_slot_for_mem(const cs_x86_op *op)
         return -1;
     int64_t d = op->mem.disp;
     int ok = (bc == 6 && d < 0)
-          || (bc == 7 && d > -0x1001 && d < 0x1001);
+          || (bc == 7 && d > -0x20001 && d < 0x20001);
     if (!ok)
         return -1;
     int64_t off = d < 0 ? -d : d;
@@ -1058,6 +1198,10 @@ static uint16_t dec_mem_node(DecCtx *cx, const DecState *s,
         *slot_out = -1;
     if (!op || op->type != X86_OP_MEM)
         return 0;
+    if (!as_addr && op->size == 8 && op->mem.segment == X86_REG_FS && op->mem.disp == 0x28
+        && op->mem.base == X86_REG_INVALID
+        && op->mem.index == X86_REG_INVALID)
+        return dec_make_canary(cx, width_bits);
     int slot = dec_slot_for_mem(op);
     if (slot >= 0) {
         if (slot_out)
@@ -1078,7 +1222,14 @@ static uint16_t dec_mem_node(DecCtx *cx, const DecState *s,
     int64_t disp = op->mem.disp;
     uint8_t scale = op->mem.scale ? op->mem.scale : 1;
     if (op->mem.base == X86_REG_RIP) {
-        abs_addr = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+        uint64_t next = ci->address + ci->size;
+        abs_addr = next + (uint64_t)op->mem.disp;
+        uint64_t disp_off = ci->detail ? ci->detail->x86.encoding.disp_offset : 0;
+        uint64_t field = disp_off && disp_off + 4 <= ci->size
+            ? ci->address + disp_off : ci->size >= 4 ? next - 4 : next;
+        uint64_t resolved = 0;
+        if (etrel_rip_target(ci->address, field, next, &resolved))
+            abs_addr = resolved;
         have_abs = 1;
     } else if (op->mem.base == X86_REG_INVALID
                && op->mem.index == X86_REG_INVALID) {
@@ -1130,6 +1281,65 @@ static uint16_t dec_eval_operand(DecCtx *cx, const DecState *s,
         return dec_mem_node(cx, s, op, ci, w, as_addr, NULL);
     }
     return 0;
+}
+
+static int dec_is_fp_node(const DecCtx *cx, uint16_t id)
+{
+    if (!id || !cx || id >= DEC_POOL_MAX)
+        return 0;
+    const DecNode *n = &cx->nodes[id];
+    return n->kind == DEX_FREG || n->kind == DEX_FLOAD
+        || n->kind == DEX_FCAST || (n->kind == DEX_BIN && (n->flags & 1));
+}
+
+static uint16_t dec_adjust_fp(DecCtx *cx, uint16_t id, unsigned width)
+{
+    if (!id)
+        return 0;
+    unsigned want = width == 32 ? 32 : 64;
+    const DecNode *n = &cx->nodes[id];
+    if (n->width == want)
+        return id;
+    if (n->kind == DEX_IMM || n->kind == DEX_CAST)
+        return dec_make_fcast(cx, id, want);
+    return dec_make_fcast(cx, id, want);
+}
+
+static uint16_t dec_fp_operand(DecCtx *cx, const DecState *s,
+                               const cs_x86_op *op, const cs_insn *ci,
+                               unsigned width)
+{
+    if (!op || op->type == X86_OP_INVALID)
+        return dec_make_fcast(cx, dec_make_imm(cx, 0, 64), width);
+    if (op->type == X86_OP_REG) {
+        int xi = dec_xmm_index(op->reg);
+        if (xi < 0)
+            return dec_make_fcast(cx, dec_eval_operand(cx, s, op, ci, 64, 0), width);
+        uint16_t v = s->xmm[xi];
+        if (v != DEC_UNKNOWN && v)
+            return dec_adjust_fp(cx, v, width);
+        return dec_make_freg(cx, xi, width);
+    }
+    if (op->type == X86_OP_IMM) {
+        DecNode n;
+        memset(&n, 0, sizeof n);
+        n.kind = DEX_IMM;
+        n.imm = op->imm;
+        n.width = (uint8_t)width;
+        return dec_make_fcast(cx, dec_node_intern(cx, &n), width);
+    }
+    if (op->type == X86_OP_MEM) {
+        int slot = dec_slot_for_mem(op);
+        if (slot >= 0 && !cx->local_escaped[slot]
+            && !cx->local_materialized[slot]) {
+            uint16_t v = s->slot[slot];
+            if (v != DEC_UNKNOWN && v && dec_is_fp_node(cx, v))
+                return dec_adjust_fp(cx, v, width);
+        }
+        uint16_t addr = dec_mem_node(cx, s, op, ci, 64, 1, NULL);
+        return dec_make_fload(cx, addr, width);
+    }
+    return dec_make_fcast(cx, dec_make_imm(cx, 0, 64), width);
 }
 
 static void dec_put_reg_width(Buf *b, int reg, unsigned width)
@@ -1222,7 +1432,7 @@ static int dec_node_prec(const DecCtx *cx, uint16_t id)
         default: return 5;
         }
     }
-    if (n->kind == DEX_UN || n->kind == DEX_CAST)
+    if (n->kind == DEX_UN || n->kind == DEX_CAST || n->kind == DEX_FCAST)
         return 6;
     if (n->kind == DEX_LEA)
         return (!n->a && !n->b) ? 8 : 4;
@@ -1339,6 +1549,36 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
     case DEX_STR:
         dec_emit_string_literal(out, n->text ? n->text : "", n->text_len);
         break;
+    case DEX_CANARY:
+        buf_lit(out, "__readfsqword(0x28)");
+        break;
+    case DEX_JOIN:
+        buf_lit(out, "join_");
+        buf_hex(out, (uint64_t)n->imm);
+        buf_ch(out, '_');
+        dec_put_reg_width(out, n->reg, 64);
+        break;
+    case DEX_FREG:
+        if (n->reg < 16 && dec_xmm_used[n->reg] < (n->width == 32 ? 32 : 64))
+            dec_xmm_used[n->reg] = n->width == 32 ? 32 : 64;
+        if (n->text && n->text_len)
+            buf_put(out, n->text, n->text_len);
+        else {
+            buf_lit(out, "xmm");
+            buf_dec(out, n->reg);
+        }
+        break;
+    case DEX_FLOAD:
+        buf_lit(out, "*(double*)(");
+        dec_expr_emit_prec(cx, out, n->a, 0, depth + 1);
+        buf_ch(out, ')');
+        break;
+    case DEX_FCAST:
+        buf_lit(out, n->width == 32 ? "(float)(" : "(double)(");
+        dec_expr_emit_prec(cx, out, n->a, 0, depth + 1);
+        buf_ch(out, ')');
+        break;
+
     case DEX_UN: {
         if (n->op == DOP_NEG) buf_lit(out, "-");
         else buf_lit(out, "~");
@@ -1494,7 +1734,7 @@ static void dec_call_emit(DecCtx *cx, Buf *out, const DecNode *n, int depth)
         buf_lit(out, "(*");
         dec_expr_emit_prec(cx, out, n->a, 0, depth + 1);
         buf_ch(out, ')');
-    } else if (n->imm) {
+    } else if (n->flags & 8) {
         dec_put_name(out, (uint64_t)n->imm);
     } else {
         buf_lit(out, "sub_unknown");
@@ -1525,8 +1765,253 @@ static int dec_dwarf_param_count(uint64_t addr)
     return n;
 }
 
+
+/* Small libc/POSIX prototype arity table used only to avoid inventing
+   phantom arguments for well-known imports in stripped binaries. */
+typedef struct {
+    const char *name;
+    uint8_t arity;
+    uint8_t variadic;
+} DecKnownArity;
+
+static const DecKnownArity dec_known_arity_table[] = {
+    { "__errno_location", 0, 0 },
+    { "__stack_chk_fail", 0, 0 },
+    { "_exit", 1, 0 },
+    { "abort", 0, 0 },
+    { "accept", 3, 0 },
+    { "access", 2, 0 },
+    { "aligned_alloc", 2, 0 },
+    { "atof", 1, 0 },
+    { "atoi", 1, 0 },
+    { "atol", 1, 0 },
+    { "atoll", 1, 0 },
+    { "basename", 1, 0 },
+    { "bind", 3, 0 },
+    { "bindtextdomain", 2, 0 },
+    { "brk", 1, 0 },
+    { "bsearch", 5, 0 },
+    { "calloc", 2, 0 },
+    { "chdir", 1, 0 },
+    { "clearerr", 1, 0 },
+    { "clock_gettime", 2, 0 },
+    { "close", 1, 0 },
+    { "closedir", 1, 0 },
+    { "connect", 3, 0 },
+    { "dcgettext", 3, 0 },
+    { "dirname", 1, 0 },
+    { "dlclose", 1, 0 },
+    { "dlerror", 0, 0 },
+    { "dlopen", 2, 0 },
+    { "dlsym", 2, 0 },
+    { "dup", 1, 0 },
+    { "dup2", 2, 0 },
+    { "epoll_ctl", 4, 0 },
+    { "epoll_wait", 4, 0 },
+    { "err", 2, 1 },
+    { "errx", 2, 1 },
+    { "execl", 2, 1 },
+    { "execlp", 2, 1 },
+    { "execv", 2, 1 },
+    { "exit", 1, 0 },
+    { "fclose", 1, 0 },
+    { "fcntl", 2, 1 },
+    { "feof", 1, 0 },
+    { "ferror", 1, 0 },
+    { "fflush", 1, 0 },
+    { "fgetc", 1, 0 },
+    { "fgets", 3, 0 },
+    { "fileno", 1, 0 },
+    { "fopen", 2, 0 },
+    { "fork", 0, 0 },
+    { "fprintf", 2, 1 },
+    { "fputc", 2, 0 },
+    { "fputs", 2, 0 },
+    { "fread", 4, 0 },
+    { "free", 1, 0 },
+    { "freeaddrinfo", 1, 0 },
+    { "freopen", 3, 0 },
+    { "fscanf", 2, 1 },
+    { "fseek", 3, 0 },
+    { "fstat", 2, 0 },
+    { "fwrite", 4, 0 },
+    { "gai_strerror", 1, 0 },
+    { "getaddrinfo", 4, 0 },
+    { "getc", 1, 0 },
+    { "getcwd", 2, 0 },
+    { "getegid", 0, 0 },
+    { "getenv", 1, 0 },
+    { "geteuid", 0, 0 },
+    { "getgid", 0, 0 },
+    { "getopt", 3, 0 },
+    { "getopt_long", 5, 0 },
+    { "getopt_long_only", 5, 0 },
+    { "getpagesize", 0, 0 },
+    { "getpgrp", 0, 0 },
+    { "getpid", 0, 0 },
+    { "getppid", 0, 0 },
+    { "getsockopt", 5, 0 },
+    { "gettext", 1, 0 },
+    { "gettimeofday", 2, 0 },
+    { "getuid", 0, 0 },
+    { "gmtime", 1, 0 },
+    { "gsignal", 1, 0 },
+    { "htonl", 1, 0 },
+    { "htons", 1, 0 },
+    { "iconv_close", 1, 0 },
+    { "iconv_open", 2, 0 },
+    { "inet_ntop", 4, 0 },
+    { "inet_pton", 3, 0 },
+    { "ioctl", 2, 1 },
+    { "isalnum", 1, 0 },
+    { "isalpha", 1, 0 },
+    { "isatty", 1, 0 },
+    { "isdigit", 1, 0 },
+    { "islower", 1, 0 },
+    { "isspace", 1, 0 },
+    { "isupper", 1, 0 },
+    { "listen", 2, 0 },
+    { "localtime", 1, 0 },
+    { "longjmp", 2, 0 },
+    { "lseek", 3, 0 },
+    { "lstat", 2, 0 },
+    { "malloc", 1, 0 },
+    { "memcmp", 3, 0 },
+    { "memcpy", 3, 0 },
+    { "memmem", 4, 0 },
+    { "memmove", 3, 0 },
+    { "memset", 3, 0 },
+    { "mmap", 6, 0 },
+    { "mprotect", 3, 0 },
+    { "munmap", 2, 0 },
+    { "ntohl", 1, 0 },
+    { "ntohs", 1, 0 },
+    { "open", 2, 1 },
+    { "open64", 2, 1 },
+    { "opendir", 1, 0 },
+    { "pclose", 1, 0 },
+    { "pipe", 1, 0 },
+    { "poll", 2, 0 },
+    { "popen", 2, 0 },
+    { "posix_memalign", 3, 0 },
+    { "pread", 4, 0 },
+    { "printf", 1, 1 },
+    { "pthread_cond_broadcast", 1, 0 },
+    { "pthread_cond_destroy", 1, 0 },
+    { "pthread_cond_init", 2, 0 },
+    { "pthread_cond_signal", 2, 0 },
+    { "pthread_cond_wait", 2, 0 },
+    { "pthread_create", 4, 0 },
+    { "pthread_exit", 1, 0 },
+    { "pthread_getspecific", 1, 0 },
+    { "pthread_join", 2, 0 },
+    { "pthread_key_create", 2, 0 },
+    { "pthread_mutex_destroy", 1, 0 },
+    { "pthread_mutex_init", 1, 0 },
+    { "pthread_mutex_lock", 1, 0 },
+    { "pthread_mutex_trylock", 1, 0 },
+    { "pthread_mutex_unlock", 1, 0 },
+    { "pthread_mutexattr_init", 1, 0 },
+    { "pthread_self", 0, 0 },
+    { "pthread_setspecific", 2, 0 },
+    { "putchar", 1, 0 },
+    { "puts", 1, 0 },
+    { "pwrite", 4, 0 },
+    { "qsort", 4, 0 },
+    { "rand", 0, 0 },
+    { "read", 3, 0 },
+    { "realloc", 2, 0 },
+    { "realpath", 2, 0 },
+    { "recvfrom", 6, 0 },
+    { "regcomp", 3, 0 },
+    { "regexec", 5, 0 },
+    { "regfree", 1, 0 },
+    { "rewind", 1, 0 },
+    { "rmdir", 1, 0 },
+    { "scanf", 1, 1 },
+    { "sched_yield", 0, 0 },
+    { "select", 5, 0 },
+    { "sendto", 6, 0 },
+    { "setlocale", 2, 0 },
+    { "setsockopt", 5, 0 },
+    { "setvbuf", 4, 0 },
+    { "shutdown", 2, 0 },
+    { "sigaddset", 2, 0 },
+    { "sigemptyset", 1, 0 },
+    { "signal", 2, 0 },
+    { "sleep", 1, 0 },
+    { "snprintf", 3, 1 },
+    { "socket", 3, 0 },
+    { "sprintf", 2, 1 },
+    { "srand", 1, 0 },
+    { "sscanf", 2, 1 },
+    { "stat", 2, 0 },
+    { "strcat", 2, 0 },
+    { "strchr", 2, 0 },
+    { "strcmp", 2, 0 },
+    { "strcpy", 2, 0 },
+    { "strdup", 1, 0 },
+    { "strerror", 1, 0 },
+    { "strlen", 1, 0 },
+    { "strncat", 3, 0 },
+    { "strncmp", 3, 0 },
+    { "strncpy", 3, 0 },
+    { "strndup", 2, 0 },
+    { "strrchr", 2, 0 },
+    { "strsignal", 1, 0 },
+    { "strstr", 2, 0 },
+    { "strtod", 2, 0 },
+    { "strtok", 2, 0 },
+    { "strtok_r", 3, 0 },
+    { "strtol", 3, 0 },
+    { "strtoll", 3, 0 },
+    { "strtoul", 3, 0 },
+    { "strtoull", 3, 0 },
+    { "sync", 0, 0 },
+    { "syscall", 1, 1 },
+    { "system", 1, 0 },
+    { "textdomain", 1, 0 },
+    { "time", 1, 0 },
+    { "tolower", 1, 0 },
+    { "toupper", 1, 0 },
+    { "unlink", 1, 0 },
+    { "usleep", 1, 0 },
+    { "vfork", 0, 0 },
+    { "vfprintf", 3, 0 },
+    { "vprintf", 2, 0 },
+    { "vsnprintf", 4, 0 },
+    { "warn", 1, 1 },
+    { "warnx", 1, 1 },
+    { "write", 3, 0 }
+};
+
+static int dec_str_compare(const char *a, size_t alen, const char *b)
+{
+    size_t n = strlen(b);
+    size_t m = alen < n ? alen : n;
+    int c = memcmp(a, b, m);
+    if (c) return c;
+    if (alen == n) return 0;
+    return alen < n ? -1 : 1;
+}
+
+static int dec_known_arity(const uint8_t *name, size_t len, int *max_only)
+{
+    size_t lo = 0, hi = sizeof dec_known_arity_table / sizeof dec_known_arity_table[0];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = dec_str_compare((const char *)name, len, dec_known_arity_table[mid].name);
+        if (c == 0) {
+            *max_only = dec_known_arity_table[mid].variadic;
+            return dec_known_arity_table[mid].arity;
+        }
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return -1;
+}
+
 static int dec_call_arity(DecCtx *cx, const DecState *s, int direct,
-                          uint64_t target)
+                          uint64_t target, const uint8_t *name, size_t name_len)
 {
     if (direct) {
         int n = dec_dwarf_param_count(target);
@@ -1534,14 +2019,23 @@ static int dec_call_arity(DecCtx *cx, const DecState *s, int direct,
             return n;
     }
     int argc = 0;
-    for (int ai = 0; ai < 6; ++ai) {
+    for (int ai = 0; ai < dec_arg_count; ++ai) {
         int c = dec_arg_regs[ai];
         if (s->arg_written & (1u << c))
             argc = ai + 1;
         else
             break;
     }
-    if (argc > 6) argc = 6;
+    if (argc > dec_arg_count) argc = dec_arg_count;
+    int variadic = 0;
+    int known = name && name_len ? dec_known_arity(name, name_len, &variadic) : -1;
+    if (known >= 0) {
+        if (known > dec_arg_count) known = dec_arg_count;
+        if (variadic)
+            argc = argc > known ? argc : known;
+        else
+            argc = known;
+    }
     (void)cx;
     return argc;
 }
@@ -1576,18 +2070,23 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
     } else {
         indirect = dec_eval_operand(cx, s, op, ci, 64, 0);
     }
-    if (direct && !iname && target) {
+    if (direct && !iname) {
         if (!find_name_for_target(target, &nm, &nl)) {
             nm = NULL;
             nl = 0;
         }
     }
-    int argc = dec_call_arity(cx, s, direct, target);
+    /* A local function can share a libc name without sharing its prototype. */
+    const uint8_t *import = iname;
+    size_t import_len = iname_len;
+    if (direct && !import)
+        plt_name_for_va(target, NULL, NULL, &import, &import_len);
+    int argc = dec_call_arity(cx, s, direct && !iname, target, import, import_len);
     DecNode n;
     memset(&n, 0, sizeof n);
     n.kind = DEX_CALL;
-    n.flags = (uint8_t)argc;
-    n.width = cx->ret_width ? 64 : 64;
+    n.flags = (uint8_t)(argc | (direct ? 8 : 0));
+    n.width = 64;
     n.nargs = (uint8_t)argc;
     if (iname) {
         n.text = (const char *)iname;
@@ -1595,7 +2094,7 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
     } else if (nm) {
         n.text = (const char *)nm;
         n.text_len = nl;
-    } else if (target) {
+    } else if (direct) {
         n.imm = (int64_t)target;
     } else {
         n.a = indirect;
@@ -1614,8 +2113,14 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
 static void dec_clear_caller_saved(DecState *s)
 {
     static const int clobber[9] = { 0, 2, 3, 4, 5, 8, 9, 10, 11 };
-    for (int i = 0; i < 9; ++i)
-        s->reg[clobber[i]] = DEC_UNKNOWN;
+    for (int i = 0; i < 9; ++i) {
+        int c = clobber[i];
+        if (G.image_format == IMAGE_FMT_PE && (c == 4 || c == 5))
+            continue; /* Windows x64 preserves rsi/rdi */
+        s->reg[c] = DEC_UNKNOWN;
+    }
+    for (int i = 0; i < 16; ++i)
+        s->xmm[i] = DEC_UNKNOWN;
     s->arg_written = 0;
 }
 
@@ -1623,7 +2128,7 @@ static void dec_update_arg_written(DecState *s, int canon)
 {
     if (canon < 0 || canon >= 16)
         return;
-    for (int ai = 0; ai < 6; ++ai)
+    for (int ai = 0; ai < dec_arg_count; ++ai)
         if (dec_arg_regs[ai] == canon) {
             s->arg_written = (uint16_t)(s->arg_written | (1u << canon));
             return;
@@ -1701,6 +2206,41 @@ static void dec_store_value(DecCtx *cx, DecState *s, uint64_t va,
     free(line.data);
 }
 
+static void dec_store_fp(DecCtx *cx, DecState *s, uint64_t va,
+                         const cs_insn *ci, const cs_x86_op *dest,
+                         uint16_t val, unsigned width, int render)
+{
+    if (!dest || !val)
+        return;
+    if (dest->type == X86_OP_REG) {
+        int xi = dec_xmm_index(dest->reg);
+        if (xi >= 0)
+            s->xmm[xi] = dec_adjust_fp(cx, val, width);
+        return;
+    }
+    if (dest->type != X86_OP_MEM)
+        return;
+    int slot = dec_slot_for_mem(dest);
+    if (slot >= 0 && !cx->local_escaped[slot] && !cx->local_materialized[slot]) {
+        s->slot[slot] = dec_adjust_fp(cx, val, width);
+        return;
+    }
+    if (!render)
+        return;
+    uint16_t addr = dec_mem_node(cx, s, dest, ci, 64, 1, NULL);
+    Buf line = {0};
+    const char *ty = width == 32 ? "float" : "double";
+    buf_lit(&line, "*(");
+    buf_lit(&line, ty);
+    buf_lit(&line, "*)(");
+    dec_expr_emit_prec(cx, &line, addr, 0, 0);
+    buf_lit(&line, ") = ");
+    dec_expr_emit_prec(cx, &line, val, 0, 0);
+    buf_ch(&line, ';');
+    dec_emit_buf_line(va, &line);
+    free(line.data);
+}
+
 static int dec_is_cmp_or_test(const cs_insn *ci)
 {
     const char *mn = ci->mnemonic;
@@ -1709,37 +2249,74 @@ static int dec_is_cmp_or_test(const cs_insn *ci)
 }
 
 static void dec_capture_cond(DecCtx *cx, const DecState *s,
-                             const cs_insn *ci, DCond *cond)
+                             const cs_insn *ci, DCond *cond, int render)
 {
     if (!cond || !ci->detail)
         return;
     const cs_x86 *x = &ci->detail->x86;
     if (x->op_count < 2)
         return;
-    Buf lhs = {0}, rhs = {0};
+    cond->fp = 0;
     uint16_t lid = dec_eval_operand(cx, s, &x->operands[0], ci,
                                     x->operands[0].size * 8u, 0);
     uint16_t rid = dec_eval_operand(cx, s, &x->operands[1], ci,
                                     x->operands[1].size * 8u, 0);
-    dec_expr_emit_prec(cx, &lhs, lid, 0, 0);
-    dec_expr_emit_prec(cx, &rhs, rid, 0, 0);
     int is_test = !strcmp(ci->mnemonic, "test");
-    cond->valid = 1;
+    cond->lid = lid;
+    cond->rid = rid;
+    cond->resid = 0;
+    cond->valid = lid != 0 || rid != 0;
     if (is_test && lid == rid) {
         cond->kind = 1;
-        dec_copy_buf(cond->lhs, sizeof cond->lhs, &lhs);
-        cond->rhs[0] = 0;
+        cond->resid = lid;
     } else {
         cond->kind = is_test ? 2 : 0;
-        dec_copy_buf(cond->lhs, sizeof cond->lhs, &lhs);
-        dec_copy_buf(cond->rhs, sizeof cond->rhs, &rhs);
     }
+    if (!render)
+        return;
+    Buf lhs = {0}, rhs = {0};
+    dec_expr_emit_prec(cx, &lhs, lid, 0, 0);
+    dec_expr_emit_prec(cx, &rhs, rid, 0, 0);
+    dec_copy_buf(cond->lhs, sizeof cond->lhs, &lhs);
+    cond->rhs[0] = 0;
+    if (cond->kind != 1)
+        dec_copy_buf(cond->rhs, sizeof cond->rhs, &rhs);
+    free(lhs.data);
+    free(rhs.data);
+}
+
+static void dec_capture_fp_cond(DecCtx *cx, const DecState *s,
+                                const cs_insn *ci, DCond *cond, int render)
+{
+    if (!cond || !ci->detail)
+        return;
+    const cs_x86 *x = &ci->detail->x86;
+    if (x->op_count < 2)
+        return;
+    const char *mn = ci->mnemonic;
+    size_t ml = strlen(mn);
+    unsigned width = ml >= 2 && !strcmp(mn + ml - 2, "sd") ? 64 : 32;
+    uint16_t l = dec_fp_operand(cx, s, &x->operands[0], ci, width);
+    uint16_t r = dec_fp_operand(cx, s, &x->operands[1], ci, width);
+    cond->valid = 1;
+    cond->kind = 0;
+    cond->fp = 1;
+    cond->lid = l;
+    cond->rid = r;
+    cond->resid = 0;
+    if (!render)
+        return;
+    Buf lhs = {0}, rhs = {0};
+    dec_expr_emit_prec(cx, &lhs, l, 0, 0);
+    dec_expr_emit_prec(cx, &rhs, r, 0, 0);
+    dec_copy_buf(cond->lhs, sizeof cond->lhs, &lhs);
+    dec_copy_buf(cond->rhs, sizeof cond->rhs, &rhs);
     free(lhs.data);
     free(rhs.data);
 }
 
 static void dec_set_result_cond(DecCtx *cx, const DecState *s, uint16_t result,
-                                unsigned width_bits, DCond *cond)
+                                unsigned width_bits, DCond *cond, int render)
 {
     (void)s;
     if (!cond)
@@ -1748,20 +2325,26 @@ static void dec_set_result_cond(DecCtx *cx, const DecState *s, uint16_t result,
         cond->valid = 0;
         return;
     }
-    Buf tmp = {0};
-    dec_expr_emit_prec(cx, &tmp, result, 0, 0);
     cond->valid = 1;
     cond->kind = 1;
-    dec_copy_buf(cond->lhs, sizeof cond->lhs, &tmp);
-    cond->rhs[0] = 0;
-    free(tmp.data);
+    cond->fp = 0;
+    cond->lid = 0;
+    cond->rid = 0;
+    cond->resid = result;
+    if (render) {
+        Buf tmp = {0};
+        dec_expr_emit_prec(cx, &tmp, result, 0, 0);
+        dec_copy_buf(cond->lhs, sizeof cond->lhs, &tmp);
+        cond->rhs[0] = 0;
+        free(tmp.data);
+    }
     (void)width_bits;
 }
 
 static uint8_t dec_binop_for_mnemonic(const char *mn)
 {
-    if (!strcmp(mn, "add") || !strcmp(mn, "adc")) return DOP_ADD;
-    if (!strcmp(mn, "sub") || !strcmp(mn, "sbb")) return DOP_SUB;
+    if (!strcmp(mn, "add")) return DOP_ADD;
+    if (!strcmp(mn, "sub")) return DOP_SUB;
     if (!strcmp(mn, "and")) return DOP_AND;
     if (!strcmp(mn, "or")) return DOP_OR;
     if (!strcmp(mn, "xor")) return DOP_XOR;
@@ -1790,8 +2373,7 @@ static void dec_apply_binary(DecCtx *cx, DecState *s, const cs_insn *ci,
     uint16_t rhs = dec_eval_operand(cx, s, src, ci, width, 0);
     uint16_t res = dec_make_bin(cx, op, lhs, rhs, width);
     dec_store_value(cx, s, ri->va, ci, dst, res, width, render);
-    if (render)
-        dec_set_result_cond(cx, s, res, width, cond);
+    dec_set_result_cond(cx, s, res, width, cond, render);
 }
 
 static void dec_apply_unary(DecCtx *cx, DecState *s, const cs_insn *ci,
@@ -1812,8 +2394,7 @@ static void dec_apply_unary(DecCtx *cx, DecState *s, const cs_insn *ci,
         res = dec_make_un(cx, op == DOP_NEG ? DOP_NEG : DOP_NOT, lhs, width);
     }
     dec_store_value(cx, s, ri->va, ci, dst, res, width, render);
-    if (render)
-        dec_set_result_cond(cx, s, res, width, cond);
+    dec_set_result_cond(cx, s, res, width, cond, render);
 }
 
 static void dec_apply_call(DecCtx *cx, DecState *s, const cs_insn *ci,
@@ -1853,31 +2434,39 @@ static void dec_apply_call(DecCtx *cx, DecState *s, const cs_insn *ci,
     free(line.data);
 }
 
+static void dec_put_return(Buf *line, DecCtx *cx, const DecState *s)
+{
+    uint16_t rv = s->reg[0];
+    if ((rv == DEC_UNKNOWN || rv == 0) && s->xmm[0] != DEC_UNKNOWN && s->xmm[0] != 0) {
+        rv = dec_adjust_fp(cx, s->xmm[0], 64);
+    }
+    buf_lit(line, "return");
+    if (rv != DEC_UNKNOWN && rv != 0) {
+        buf_ch(line, ' ');
+        const DecNode *n = &cx->nodes[rv];
+        if (n->kind == DEX_CALL)
+            dec_call_emit(cx, line, n, 0);
+        else
+            dec_expr_emit_prec(cx, line, rv, 0, 0);
+        buf_ch(line, ';');
+    } else if (dec_ret_type[0] && strcmp(dec_ret_type, "void") != 0) {
+        buf_lit(line, " (");
+        buf_lit(line, dec_ret_type);
+        buf_lit(line, ")rax;");
+    } else if (dec_ret_type[0] && !strcmp(dec_ret_type, "void")) {
+        buf_ch(line, ';');
+    } else {
+        buf_lit(line, " rax;");
+    }
+}
+
 static void dec_emit_return(DecCtx *cx, DecState *s, const RInsn *ri,
                             int render)
 {
     if (!render)
         return;
     Buf line = {0};
-    uint16_t rv = s->reg[0];
-    buf_lit(&line, "return");
-    if (rv != DEC_UNKNOWN && rv != 0) {
-        buf_ch(&line, ' ');
-        const DecNode *n = &cx->nodes[rv];
-        if (n->kind == DEX_CALL)
-            dec_call_emit(cx, &line, n, 0);
-        else
-            dec_expr_emit_prec(cx, &line, rv, 0, 0);
-        buf_ch(&line, ';');
-    } else if (dec_ret_type[0] && strcmp(dec_ret_type, "void") != 0) {
-        buf_lit(&line, " (");
-        buf_lit(&line, dec_ret_type);
-        buf_lit(&line, ")rax;");
-    } else if (dec_ret_type[0] && !strcmp(dec_ret_type, "void")) {
-        buf_ch(&line, ';');
-    } else {
-        buf_lit(&line, " rax;");
-    }
+    dec_put_return(&line, cx, s);
     dec_emit_buf_line(ri->va, &line);
     free(line.data);
 }
@@ -1890,7 +2479,7 @@ static void dec_clear_defs(DecCtx *cx, DecState *s, const cs_insn *ci)
     for (int c = 0; c < 16; ++c) {
         if (defs & (1u << c)) {
             s->reg[c] = DEC_UNKNOWN;
-            for (int ai = 0; ai < 6; ++ai)
+            for (int ai = 0; ai < dec_arg_count; ++ai)
                 if (dec_arg_regs[ai] == c)
                     s->arg_written = (uint16_t)(s->arg_written & ~(1u << c));
         }
@@ -1906,19 +2495,94 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
     const char *mn = ci->mnemonic;
     const cs_x86 *x = &ci->detail->x86;
     unsigned nop = x->op_count;
-
+    if (!strncmp(mn, "bnd ", 4))
+        mn += 4;
+    else if (!strncmp(mn, "notrack ", 8))
+        mn += 8;
     if (!strcmp(mn, "nop") || !strcmp(mn, "endbr64") || !strcmp(mn, "endbr32")
         || !strcmp(mn, "nopw") || !strcmp(mn, "nopl") || !strcmp(mn, "data16")
         || !strcmp(mn, "vzeroupper"))
         return;
+    if ((!strncmp(mn, "ucomi", 5) || !strncmp(mn, "comi", 4)) && nop >= 2) {
+        if (render)
+            dec_capture_fp_cond(cx, s, ci, cond, 1);
+        return;
+    }
+    if (nop >= 2 && (!strcmp(mn, "movsd") || !strcmp(mn, "movss"))) {
+        unsigned fw = mn[strlen(mn) - 1] == 'd' ? 64 : 32;
+        uint16_t v = dec_fp_operand(cx, s, &x->operands[1], ci, fw);
+        dec_store_fp(cx, s, ri->va, ci, &x->operands[0], v, fw, render);
+        return;
+    }
+    if (nop >= 2 && (!strcmp(mn, "movapd") || !strcmp(mn, "movaps")
+                     || !strcmp(mn, "movupd") || !strcmp(mn, "movups"))) {
+        if (x->operands[0].type != X86_OP_REG || x->operands[1].type != X86_OP_REG)
+            goto unsupported; /* 128-bit vector memory transfer, not one double */
+        int di = dec_xmm_index(x->operands[0].reg);
+        int si = dec_xmm_index(x->operands[1].reg);
+        if (di < 0 || si < 0)
+            goto unsupported;
+        uint16_t v = s->xmm[si];
+        if (v == DEC_UNKNOWN || !v)
+            v = dec_make_freg(cx, si, 64);
+        s->xmm[di] = v;
+        return;
+    }
+    if (nop >= 2 && (!strcmp(mn, "addsd") || !strcmp(mn, "addss")
+                     || !strcmp(mn, "subsd") || !strcmp(mn, "subss")
+                     || !strcmp(mn, "mulsd") || !strcmp(mn, "mulss")
+                     || !strcmp(mn, "divsd") || !strcmp(mn, "divss"))) {
+        unsigned fw = mn[strlen(mn) - 1] == 'd' ? 64 : 32;
+        uint8_t op = mn[0] == 'a' ? DOP_ADD : mn[0] == 's' ? DOP_SUB
+                   : mn[0] == 'm' ? DOP_MUL : DOP_DIV;
+        uint16_t a = dec_fp_operand(cx, s, &x->operands[0], ci, fw);
+        uint16_t b = dec_fp_operand(cx, s, &x->operands[1], ci, fw);
+        uint16_t result = dec_make_fbin(cx, op, a, b, fw);
+        dec_store_fp(cx, s, ri->va, ci, &x->operands[0], result, fw, render);
+        return;
+    }
+    if (nop >= 2 && (!strcmp(mn, "cvtsi2sd") || !strcmp(mn, "cvtsi2ss"))) {
+        unsigned fw = mn[strlen(mn) - 1] == 'd' ? 64 : 32;
+        const cs_x86_op *src = &x->operands[1];
+        unsigned sw = src->size ? (unsigned)src->size * 8u : 64u;
+        uint16_t iv = dec_eval_operand(cx, s, src, ci, sw, 0);
+        uint16_t result = dec_make_fcast(cx, iv, fw);
+        dec_store_fp(cx, s, ri->va, ci, &x->operands[0], result, fw, render);
+        return;
+    }
+    if (nop >= 2 && (!strcmp(mn, "cvtsd2ss") || !strcmp(mn, "cvtss2sd"))) {
+        unsigned dw = mn[strlen(mn) - 1] == 'd' ? 64 : 32;
+        unsigned sw = dw == 64 ? 32 : 64;
+        uint16_t v = dec_fp_operand(cx, s, &x->operands[1], ci, sw);
+        uint16_t result = dec_make_fcast(cx, v, dw);
+        dec_store_fp(cx, s, ri->va, ci, &x->operands[0], result, dw, render);
+        return;
+    }
+    if (nop >= 2 && (!strcmp(mn, "cvttsd2si") || !strcmp(mn, "cvttss2si")
+                     || !strcmp(mn, "cvtsd2si") || !strcmp(mn, "cvtss2si"))) {
+        unsigned fw = strstr(mn, "sd") ? 64 : 32;
+        unsigned dw = x->operands[0].size ? (unsigned)x->operands[0].size * 8u : 32u;
+        uint16_t v = dec_fp_operand(cx, s, &x->operands[1], ci, fw);
+        uint16_t result = dec_make_cast(cx, DOP_CAST_TRUNC, v, dw);
+        if (x->operands[0].type == X86_OP_REG) {
+            int c = reg_canon_idx(x->operands[0].reg);
+            if (c >= 0) {
+                s->reg[c] = result;
+                dec_update_arg_written(s, c);
+            }
+        } else if (x->operands[0].type == X86_OP_MEM) {
+            dec_store_value(cx, s, ri->va, ci, &x->operands[0], result, dw, render);
+        }
+        return;
+    }
     if (dec_is_cmp_or_test(ci)) {
         if (render)
-            dec_capture_cond(cx, s, ci, cond);
+            dec_capture_cond(cx, s, ci, cond, 1);
         return;
     }
     if (insn_is_call(ci)) {
         dec_apply_call(cx, s, ci, ri, idx, render);
-        if (render && cond)
+        if (cond)
             cond->valid = 0;
         return;
     }
@@ -1928,10 +2592,17 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
     }
     if (insn_is_jump(ci) || ci->id == X86_INS_JMP)
         return;
+    /* Memory xchg is atomic even without LOCK. The ordinary load/assign
+       lift cannot represent synchronization or direction-flag effects. */
+    if (x->prefix[0] == 0xf0 || x->prefix[0] == 0xf2 || x->prefix[0] == 0xf3
+        || (ci->id == X86_INS_XCHG && nop >= 2
+            && (x->operands[0].type == X86_OP_MEM || x->operands[1].type == X86_OP_MEM)))
+        goto unsupported;
     if ((!strcmp(mn, "push") || !strcmp(mn, "pop")) && nop >= 1
         && x->operands[0].type == X86_OP_REG) {
         int c = reg_canon_idx(x->operands[0].reg);
-        if (c == 6 || c == 1 || (c >= 12 && c <= 15))
+        if (c == 6 || c == 1 || (c >= 12 && c <= 15)
+            || (G.image_format == IMAGE_FMT_PE && (c == 4 || c == 5)))
             return; /* callee-saved prologue/epilogue */
         if (render) {
             Buf line = {0};
@@ -1967,22 +2638,20 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
         if (nop >= 2 && x->operands[0].type == X86_OP_REG
             && x->operands[1].type == X86_OP_REG
             && x->operands[0].reg == x->operands[1].reg) {
+            int xi = dec_xmm_index(x->operands[0].reg);
+            if (xi >= 0) {
+                uint16_t z = dec_make_fcast(cx, dec_make_imm(cx, 0, 64), 64);
+                dec_store_fp(cx, s, ri->va, ci, &x->operands[0], z, 64, render);
+                return;
+            }
             int c = reg_canon_idx(x->operands[0].reg);
             unsigned width = x->operands[0].size * 8u;
-            if (c >= 0) {
-                uint16_t z = dec_make_imm(cx, 0, width ? width : 64);
-                s->reg[c] = z;
-                dec_update_arg_written(s, c);
-                if (render)
-                    dec_set_result_cond(cx, s, z, width ? width : 64, cond);
-            } else if (render) {
-                Buf line = {0};
-                buf_lit(&line, "asm(\"");
-                buf_lit(&line, mn);
-                buf_lit(&line, "\");");
-                dec_emit_buf_line(ri->va, &line);
-                free(line.data);
-            }
+            if (c < 0)
+                goto unsupported;
+            uint16_t z = dec_make_imm(cx, 0, width ? width : 64);
+            s->reg[c] = z;
+            dec_update_arg_written(s, c);
+            dec_set_result_cond(cx, s, z, width ? width : 64, cond, render);
             return;
         }
     }
@@ -1993,7 +2662,9 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
              && reg_canon_idx(x->operands[0].reg) < 0)
             || (x->operands[1].type == X86_OP_REG
                 && reg_canon_idx(x->operands[1].reg) < 0))
-            return; /* SIMD/vector move; represented by surrounding memory */
+            goto unsupported;
+        if (x->operands[0].type == X86_OP_MEM && x->operands[1].type == X86_OP_MEM)
+            goto unsupported; /* Non-repeated string moves also depend on DF. */
         unsigned width = x->operands[0].size * 8u;
         if (!width) width = x->operands[1].size * 8u;
         if (!width) width = 64;
@@ -2001,6 +2672,23 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
         if (x->operands[0].type == X86_OP_REG) {
             int c = reg_canon_idx(x->operands[0].reg);
             if (c >= 0) {
+                if (val && cx->nodes[val].kind == DEX_CANARY) {
+                    /* A saved guard is a snapshot, not another TLS read
+                       when the value is used in the epilogue. */
+                    uint16_t temp = dec_make_temp(cx, ri->va, width);
+                    if (render && temp) {
+                        Buf line = {0};
+                        dec_put_type(&line, width / 8);
+                        buf_ch(&line, ' ');
+                        dec_expr_emit_prec(cx, &line, temp, 0, 0);
+                        buf_lit(&line, " = ");
+                        dec_expr_emit_prec(cx, &line, val, 0, 0);
+                        buf_ch(&line, ';');
+                        dec_emit_buf_line(ri->va, &line);
+                        free(line.data);
+                    }
+                    val = temp;
+                }
                 s->reg[c] = dec_adjust_width(cx, val, width, 0);
                 dec_update_arg_written(s, c);
             } else {
@@ -2047,6 +2735,37 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
         dec_apply_binary(cx, s, ci, ri, bop, cond, render);
         return;
     }
+    if ((!strcmp(mn, "div") || !strcmp(mn, "idiv")) && nop >= 1) {
+        const cs_x86_op *src = &x->operands[0];
+        unsigned w = src->size ? (unsigned)src->size * 8u : 64u;
+        uint16_t dividend = dec_state_reg_value(cx, s, X86_REG_RAX, w / 8u, 0);
+        uint16_t divisor = dec_eval_operand(cx, s, src, ci, w, 0);
+        if (!strcmp(mn, "idiv")) {
+            dividend = dec_make_cast(cx, DOP_CAST_SEXT, dividend, w);
+            divisor = dec_make_cast(cx, DOP_CAST_SEXT, divisor, w);
+        }
+        s->reg[0] = dec_make_bin(cx, DOP_DIV, dividend, divisor, w);
+        s->reg[3] = dec_make_bin(cx, DOP_MOD, dividend, divisor, w);
+        return;
+    }
+    if ((!strcmp(mn, "btc") || !strcmp(mn, "btr") || !strcmp(mn, "bts")) && nop >= 2) {
+        const cs_x86_op *dst = &x->operands[0];
+        unsigned w = dst->size ? (unsigned)dst->size * 8u : 64u;
+        uint16_t idx = dec_eval_operand(cx, s, &x->operands[1], ci, w, 0);
+        uint16_t one = dec_make_imm(cx, 1, w);
+        uint16_t mask = dec_make_bin(cx, DOP_SHL, one, idx, w);
+        uint16_t old = dec_eval_operand(cx, s, dst, ci, w, 0);
+        uint16_t res;
+        if (!strcmp(mn, "btc"))
+            res = dec_make_bin(cx, DOP_XOR, old, mask, w);
+        else if (!strcmp(mn, "btr"))
+            res = dec_make_bin(cx, DOP_AND, old,
+                               dec_make_un(cx, DOP_NOT, mask, w), w);
+        else
+            res = dec_make_bin(cx, DOP_OR, old, mask, w);
+        dec_store_value(cx, s, ri->va, ci, dst, res, w, render);
+        return;
+    }
     if (!strcmp(mn, "imul") && nop >= 2) {
         const cs_x86_op *dst = &x->operands[0];
         unsigned width = dst->size * 8u;
@@ -2056,8 +2775,7 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
             : dec_eval_operand(cx, s, dst, ci, width, 0);
         uint16_t res = dec_make_bin(cx, DOP_MUL, a, b, width ? width : 64);
         dec_store_value(cx, s, ri->va, ci, dst, res, width ? width : 64, render);
-        if (render)
-            dec_set_result_cond(cx, s, res, width ? width : 64, cond);
+        dec_set_result_cond(cx, s, res, width ? width : 64, cond, render);
         return;
     }
     if ((!strcmp(mn, "inc") || !strcmp(mn, "dec") || !strcmp(mn, "neg")
@@ -2089,8 +2807,7 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
                 dec_update_arg_written(s, c);
             }
         }
-        if (render)
-            dec_set_result_cond(cx, s, res, width ? width : 64, cond);
+        dec_set_result_cond(cx, s, res, width ? width : 64, cond, render);
         return;
     }
     if (!strcmp(mn, "cdqe") || !strcmp(mn, "cwde")) {
@@ -2137,12 +2854,27 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
     }
     if (!strncmp(mn, "set", 3) && nop >= 1) {
         unsigned w = x->operands[0].size * 8u;
+        unsigned reg = x->operands[0].type == X86_OP_REG ? x->operands[0].reg : X86_REG_INVALID;
+        int c = reg_canon_idx(reg);
+        uint16_t old = c >= 0 ? s->reg[c] : 0;
+        /* A low-byte write does not define the rest of the register. The
+           common zero-then-setcc idiom does, since those bits are known zero. */
+        uint16_t temp = 0;
+        if (c >= 0 && reg != X86_REG_AH && reg != X86_REG_BH
+            && reg != X86_REG_CH && reg != X86_REG_DH && old && old != DEC_UNKNOWN
+            && cx->nodes[old].kind == DEX_IMM && cx->nodes[old].imm == 0
+            && cx->nodes[old].width >= 32)
+            temp = dec_make_temp(cx, ri->va, 32);
+        char jn[16];
+        snprintf(jn, sizeof jn, "j%s", mn + 3);
         if (render) {
             Buf line = {0}, cb = {0};
-            char jn[16];
-            snprintf(jn, sizeof jn, "j%s", mn + 3);
             dec_build_cond(cond, jn, &cb);
-            dec_emit_lvalue(cx, s, &line, &x->operands[0], ci, w ? w : 8);
+            if (temp) {
+                buf_lit(&line, "u32 ");
+                dec_expr_emit_prec(cx, &line, temp, 0, 0);
+            } else
+                dec_emit_lvalue(cx, s, &line, &x->operands[0], ci, w ? w : 8);
             buf_lit(&line, " = (");
             buf_put(&line, cb.data, cb.len);
             buf_lit(&line, ") ? 1 : 0;");
@@ -2150,9 +2882,10 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
             free(line.data);
             free(cb.data);
         }
-        if (x->operands[0].type == X86_OP_REG) {
-            int c = reg_canon_idx(x->operands[0].reg);
-            if (c >= 0) s->reg[c] = DEC_UNKNOWN;
+        if (c >= 0) {
+            s->reg[c] = temp ? temp : DEC_UNKNOWN;
+            if (temp)
+                dec_update_arg_written(s, c);
         }
         return;
     }
@@ -2204,31 +2937,46 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
         }
         return;
     }
-    if (!strcmp(mn, "int3"))
-        return;
-    /* Unknown instruction: preserve explicit asm and conservatively clobber
-       written registers. */
+unsupported:
+    /* Unknown instruction: keep the raw instruction as an honest comment so
+       output stays valid C and downstream parsers ignore the unsupported
+       semantics; follow with a conservative register clobber. */
     if (render) {
         Buf line = {0};
-        buf_lit(&line, "asm(\"");
+        buf_lit(&line, "/* unsupported: ");
         for (size_t k = 0; ri->mnemonic[k]; ++k) {
             char ch = ri->mnemonic[k];
-            if (ch == '"' || ch == '\\') buf_ch(&line, '\\');
-            buf_ch(&line, ch);
+            if (ch == '*' && ri->mnemonic[k + 1] == '/') {
+                buf_lit(&line, "* /");
+                ++k;
+            } else {
+                buf_ch(&line, ch);
+            }
         }
         if (ri->operands[0]) {
             buf_ch(&line, ' ');
             for (size_t k = 0; ri->operands[k]; ++k) {
                 char ch = ri->operands[k];
-                if (ch == '"' || ch == '\\') buf_ch(&line, '\\');
-                buf_ch(&line, ch);
+                if (ch == '*' && ri->operands[k + 1] == '/') {
+                    buf_lit(&line, "* /");
+                    ++k;
+                } else {
+                    buf_ch(&line, ch);
+                }
             }
         }
-        buf_lit(&line, "\");");
+        buf_lit(&line, " */");
         dec_emit_buf_line(ri->va, &line);
         free(line.data);
     }
     dec_clear_defs(cx, s, ci);
+    if (nop >= 1 && x->operands[0].type == X86_OP_REG) {
+        int xi = dec_xmm_index(x->operands[0].reg);
+        if (xi >= 0)
+            s->xmm[xi] = DEC_UNKNOWN;
+    }
+    if (cond)
+        cond->valid = 0;
 }
 
 /* Register use/def masks for the decompiler's liveness pass. */
@@ -2249,9 +2997,10 @@ static void dec_insn_use_def(const cs_insn *ci, uint16_t *use_out,
     if (is_call) {
         /* Caller-saved registers are clobbered; arguments are consumed on
            the way in, and the return value is defined at the call. */
+        int keep_si = G.image_format == IMAGE_FMT_PE;
         for (int c = 0; c < 16; ++c)
-            if (c == 0 || c == 2 || c == 3 || c == 4 || c == 5
-                || (c >= 8 && c <= 11))
+            if (c == 0 || c == 2 || c == 3 || (c == 4 && !keep_si)
+                || (c == 5 && !keep_si) || (c >= 8 && c <= 11))
                 d |= 1u << c;
         *use_out = 0;
         *def_out = (uint16_t)d;
@@ -2309,7 +3058,7 @@ static void dec_insn_use_def(const cs_insn *ci, uint16_t *use_out,
                 d |= 1u << c;
                 if (!write_only && !xor_self)
                     u |= 1u << c;
-            } else {
+            } else if (!xor_self) {
                 u |= 1u << c;
             }
         } else if (op->type == X86_OP_MEM) {
@@ -2336,9 +3085,10 @@ static void dec_insn_use_def(const cs_insn *ci, uint16_t *use_out,
         d |= (1u << 0) | (1u << 3);
     }
     if (is_syscall) {
+        int keep_si = G.image_format == IMAGE_FMT_PE;
         for (int c = 0; c < 16; ++c)
-            if (c == 0 || c == 2 || c == 3 || c == 4 || c == 5
-                || (c >= 8 && c <= 11))
+            if (c == 0 || c == 2 || c == 3 || (c == 4 && !keep_si)
+                || (c == 5 && !keep_si) || (c >= 8 && c <= 11))
                 d |= 1u << c;
     }
     *use_out = (uint16_t)u;
@@ -2396,8 +3146,10 @@ static int dec_block_succs(const CFG *cfg, size_t bi, int *out, int cap)
 
 static void dec_state_init_unknown(DecState *s)
 {
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 16; ++i) {
         s->reg[i] = DEC_UNKNOWN;
+        s->xmm[i] = DEC_UNKNOWN;
+    }
     for (int i = 0; i < DEC_MAX_LOCALS; ++i)
         s->slot[i] = DEC_UNKNOWN;
     s->arg_written = 0;
@@ -2409,6 +3161,10 @@ static int dec_state_merge(DecState *dst, const DecState *src)
     for (int i = 0; i < 16; ++i) {
         if (dst->reg[i] != src->reg[i] && dst->reg[i] != DEC_UNKNOWN) {
             dst->reg[i] = DEC_UNKNOWN;
+            changed = 1;
+        }
+        if (dst->xmm[i] != src->xmm[i] && dst->xmm[i] != DEC_UNKNOWN) {
+            dst->xmm[i] = DEC_UNKNOWN;
             changed = 1;
         }
     }
@@ -2473,10 +3229,10 @@ static void dec_ctx_liveness(DecCtx *cx)
         return;
     uint16_t *buse = calloc(nb, sizeof *buse);
     uint16_t *bdef = calloc(nb, sizeof *bdef);
-    uint16_t *lin = calloc(nb, sizeof *lin);
+    uint16_t *lin = cx->live_in;
     uint16_t *lout = calloc(nb, sizeof *lout);
     if (!buse || !bdef || !lin || !lout) {
-        free(buse); free(bdef); free(lin); free(lout);
+        free(buse); free(bdef); free(lout);
         return;
     }
     for (size_t bi = 0; bi < nb; ++bi) {
@@ -2536,22 +3292,43 @@ static void dec_ctx_liveness(DecCtx *cx)
     }
     free(buse);
     free(bdef);
-    free(lin);
     free(lout);
 }
 
-static void dec_ctx_propagate(DecCtx *cx, size_t bi, const DecState *st,
+static int dec_block_is_ret_only(const CFG *cfg, int bi)
+{
+    if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
+        return 0;
+    const RBlock *b = &cfg->blocks[bi];
+    if (b->insn_count != 1)
+        return 0;
+    const RInsn *ri = &cfg->insns[b->first_insn];
+    return !strcmp(ri->mnemonic, "ret") || !strncmp(ri->mnemonic, "ret", 3);
+}
+
+/* A conditional branch to a bare return block is a shared return, not a
+   real fan-in of runtime values. Keep the branch path's return value out
+   of the join state; the structure builder emits it on the branch path. */
+static int dec_skip_ret_edge(const CFG *cfg, size_t bi, int si)
+{
+    const RBlock *b = &cfg->blocks[bi];
+    if (b->succ_count < 2 || !dec_block_is_ret_only(cfg, si))
+        return 0;
+    for (uint8_t e = 0; e < b->succ_count; ++e)
+        if (b->succ_kind[e] == 2)
+            return 1;
+    return 0;
+}
+
+static void dec_ctx_propagate(DecCtx *cx, size_t bi, size_t entry, const DecState *st,
                               int *changed)
 {
     const CFG *cfg = cx->cfg;
     int succ[260];
     int ns = dec_block_succs(cfg, bi, succ, 260);
-    size_t entry = 0;
-    for (size_t i = 0; i < cfg->nblocks; ++i)
-        if (cfg->blocks[i].start == cx->func_addr) { entry = i; break; }
     for (int k = 0; k < ns; ++k) {
         int si = succ[k];
-        if ((size_t)si == entry)
+        if ((size_t)si == entry || dec_skip_ret_edge(cfg, bi, si))
             continue;
         if (!cx->has[si]) {
             cx->entry[si] = *st;
@@ -2561,6 +3338,115 @@ static void dec_ctx_propagate(DecCtx *cx, size_t bi, const DecState *st,
             *changed = 1;
         }
     }
+}
+
+static void dec_eval_block(DecCtx *cx, size_t bi, DecState *s)
+{
+    const RBlock *b = &cx->cfg->blocks[bi];
+    DCond cond;
+    memset(&cond, 0, sizeof cond);
+    for (uint32_t k = 0; k < b->insn_count; ++k) {
+        size_t idx = b->first_insn + k;
+        const RInsn *ri = &cx->cfg->insns[idx];
+        const uint8_t *cp = ri->bytes;
+        size_t clen = ri->size;
+        uint64_t va = ri->va;
+        if (cs_disasm_iter(G.cfg_handle, &cp, &clen, &va, G.cfg_insn))
+            dec_step_insn(cx, s, G.cfg_insn, ri, idx, &cond, 0);
+    }
+}
+
+static int dec_ctx_solve(DecCtx *cx, size_t entry, const DecState *initial)
+{
+    size_t nb = cx->cfg->nblocks;
+    memset(cx->has, 0, nb);
+    cx->entry[entry] = *initial;
+    cx->has[entry] = 1;
+    for (int round = 0; round < 32 && !cx->failed; ++round) {
+        int changed = 0;
+        for (size_t bi = 0; bi < nb; ++bi) {
+            if (!cx->has[bi])
+                continue;
+            DecState cur = cx->entry[bi];
+            for (uint16_t j = 0; j < cx->njoins; ++j)
+                if (cx->joins[j].block == bi)
+                    cur.reg[cx->joins[j].reg] = cx->joins[j].node;
+            dec_eval_block(cx, bi, &cur);
+            const RBlock *cb = &cx->cfg->blocks[bi];
+            if (cb->insn_count) {
+                const RInsn *last = &cx->cfg->insns[cb->first_insn + cb->insn_count - 1];
+                if (!strncmp(last->mnemonic, "ret", 3)
+                    && cur.reg[0] == DEC_UNKNOWN && cur.xmm[0] != DEC_UNKNOWN
+                    && cur.xmm[0] != 0)
+                    cx->ret_fp = 1;
+            }
+            dec_ctx_propagate(cx, bi, entry, &cur, &changed);
+            if (cx->failed)
+                break;
+        }
+        if (!changed && !cx->failed)
+            return 1;
+    }
+    return 0;
+}
+
+/* Start with the unambiguous case: two edges whose predecessor blocks
+   have no other exit, with stable RHS values on both paths. Assigning
+   in those blocks works with structured branches and with explicit gotos
+   without moving a read or a side effect across an edge. */
+static void dec_ctx_find_joins(DecCtx *cx, size_t entry)
+{
+    const CFG *cfg = cx->cfg;
+    if (cfg->nblocks < 3 || cfg->stop || cfg->has_unresolved_jump
+        || cfg->neh_edges || cx->failed)
+        return;
+    struct Incoming { uint16_t pred[2]; uint8_t count, complex; };
+    struct Incoming *incoming = calloc(cfg->nblocks, sizeof *incoming);
+    if (!incoming)
+        return;
+    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+        const RBlock *b = &cfg->blocks[bi];
+        int succ[260];
+        int ns = dec_block_succs(cfg, bi, succ, 260);
+        int simple = b->succ_count == 1 && ns == 1 && !b->unresolved_indirect
+            && (b->succ_kind[0] == 1 || b->succ_kind[0] == 3);
+        for (int k = 0; k < ns; ++k) {
+            struct Incoming *in = &incoming[succ[k]];
+            if (!simple || bi == (size_t)succ[k] || !cx->has[bi] || in->count == 2) {
+                in->complex = 1;
+                continue;
+            }
+            in->pred[in->count++] = (uint16_t)bi;
+        }
+    }
+    for (size_t bi = 0; bi < cfg->nblocks && cx->njoins < DEC_MAX_JOINS && !cx->failed; ++bi) {
+        struct Incoming *in = &incoming[bi];
+        if (bi == entry || in->complex || in->count != 2 || !cx->has[bi])
+            continue;
+        DecState a = cx->entry[in->pred[0]], b = cx->entry[in->pred[1]];
+        dec_eval_block(cx, in->pred[0], &a);
+        dec_eval_block(cx, in->pred[1], &b);
+        for (int r = 0; r < 16 && cx->njoins < DEC_MAX_JOINS; ++r) {
+            uint16_t x = a.reg[r], y = b.reg[r];
+            if (r == 6 || r == 7 || !(cx->live_in[bi] & (1u << r))
+                || cx->entry[bi].reg[r] != DEC_UNKNOWN
+                || !x || !y || x == DEC_UNKNOWN || y == DEC_UNKNOWN || x == y)
+                continue;
+            const DecNode *nx = &cx->nodes[x], *ny = &cx->nodes[y];
+            if ((nx->kind != DEX_IMM && nx->kind != DEX_ARG)
+                || (ny->kind != DEX_IMM && ny->kind != DEX_ARG)
+                || nx->width != ny->width || (nx->width != 32 && nx->width != 64))
+                continue;
+            DecNode node = { .kind = DEX_JOIN, .width = nx->width,
+                             .reg = (uint8_t)r, .imm = (int64_t)cfg->blocks[bi].start };
+            uint16_t id = dec_node_intern(cx, &node);
+            if (!id)
+                break;
+            cx->joins[cx->njoins++] = (DecJoin){ .block = (uint16_t)bi,
+                .pred = {in->pred[0], in->pred[1]}, .value = {x, y}, .node = id, .reg = (uint8_t)r };
+        }
+    }
+    free(incoming);
 }
 
 static DecCtx *dec_ctx_prepare(const CFG *cfg, uint64_t func_addr,
@@ -2580,9 +3466,10 @@ static DecCtx *dec_ctx_prepare(const CFG *cfg, uint64_t func_addr,
     cx->entry = calloc(nb, sizeof *cx->entry);
     cx->has = calloc(nb, 1);
     cx->call_live = calloc(cfg->ninsns, 1);
-    if (!cx->nodes || !cx->ht || !cx->entry || !cx->has || !cx->call_live) {
+    cx->live_in = calloc(nb, sizeof *cx->live_in);
+    if (!cx->nodes || !cx->ht || !cx->entry || !cx->has || !cx->call_live || !cx->live_in) {
         free(cx->nodes); free(cx->ht); free(cx->entry);
-        free(cx->has); free(cx->call_live); free(cx);
+        free(cx->has); free(cx->call_live); free(cx->live_in); free(cx);
         return NULL;
     }
     dec_ctx_scan_escapes(cx);
@@ -2594,39 +3481,20 @@ static DecCtx *dec_ctx_prepare(const CFG *cfg, uint64_t func_addr,
         dec_state_init_unknown(&cx->entry[i]);
     DecState st;
     dec_state_init_unknown(&st);
-    for (int ai = 0; ai < 6; ++ai) {
+    for (int ai = 0; ai < dec_arg_count; ++ai) {
         int c = dec_arg_regs[ai];
         unsigned w = dec_alias_width[c] ? dec_alias_width[c] : 64;
         uint16_t id = dec_make_arg(cx, c, w);
         if (id)
             st.reg[c] = id;
     }
-    cx->entry[entry] = st;
-    cx->has[entry] = 1;
-    for (int round = 0; round < 32; ++round) {
-        int changed = 0;
-        for (size_t bi = 0; bi < nb; ++bi) {
-            if (!cx->has[bi])
-                continue;
-            DecState cur = cx->entry[bi];
-            const RBlock *b = &cfg->blocks[bi];
-            for (uint32_t k = 0; k < b->insn_count; ++k) {
-                size_t idx = b->first_insn + k;
-                const RInsn *ri = &cfg->insns[idx];
-                const uint8_t *cp = ri->bytes;
-                size_t clen = ri->size;
-                uint64_t a = ri->va;
-                if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
-                    continue;
-                dec_step_insn(cx, &cur, G.cfg_insn, ri, idx, NULL, 0);
-            }
-            dec_ctx_propagate(cx, bi, &cur, &changed);
-            if (cx->failed)
-                break;
-        }
-        if (!changed || cx->failed)
-            break;
-    }
+    for (int i = 0; i < 16; ++i)
+        if (dec_xmm_param_mask & (1u << i))
+            st.xmm[i] = dec_make_freg(cx, i, dec_xmm_param_width[i]);
+    if (dec_ctx_solve(cx, entry, &st))
+        dec_ctx_find_joins(cx, entry);
+    if (cx->njoins)
+        dec_ctx_solve(cx, entry, &st);
     g_dec_ctx = cx;
     return cx;
 }
@@ -2642,8 +3510,12 @@ static void dec_ctx_free_current(void)
     free(cx->entry);
     free(cx->has);
     free(cx->call_live);
+    free(cx->live_in);
     free(cx);
 }
+
+static int dec_target_is_stack_chk_fail(uint64_t target);
+static int dec_block_is_stack_chk_trap(const CFG *cfg, int bi);
 
 static void dec_render_block(const CFG *cfg, const RBlock *block,
                              DecBlockRender *br, DecCtx *cx)
@@ -2659,6 +3531,16 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
         env = cx->entry[bi];
     else
         dec_state_init_unknown(&env);
+    for (uint16_t j = 0; j < cx->njoins; ++j)
+        if (cx->joins[j].block == bi)
+            env.reg[cx->joins[j].reg] = cx->joins[j].node;
+    const RJumpTable *block_jt = NULL;
+    for (size_t j = 0; j < cfg->njtables; ++j)
+        if (cfg->jtables[j].from == block->start) {
+            block_jt = &cfg->jtables[j];
+            break;
+        }
+    uint16_t switch_index_expr = 0;
     for (uint32_t ii = 0; ii < block->insn_count; ++ii) {
         size_t idx = block->first_insn + ii;
         const RInsn *ri = &cfg->insns[idx];
@@ -2667,60 +3549,110 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
         uint64_t a = ri->va;
         if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn)) {
             buf_reset(&line);
-            buf_lit(&line, "asm(\"");
-            buf_lit(&line, ri->mnemonic);
-            buf_lit(&line, " ");
-            buf_lit(&line, ri->operands);
-            buf_lit(&line, "\");");
+            buf_lit(&line, "/* undecodable */");
             dec_emit_buf_line(ri->va, &line);
             continue;
         }
         const cs_insn *ci = G.cfg_insn;
         const char *mn = ci->mnemonic;
+        if (!strncmp(mn, "notrack ", 8))
+            mn += 8;
+        else if (!strncmp(mn, "bnd ", 4))
+            mn += 4;
+        else if (!strncmp(mn, "lock ", 5))
+            mn += 5;
         const cs_x86 *x = &ci->detail->x86;
         unsigned nop = x->op_count;
+        if (block_jt && block_jt->index_reg < 16 && nop) {
+            int idxr = block_jt->index_reg;
+            int writes_idx = 0, uses_idx_mem = 0;
+            if (x->operands[0].type == X86_OP_REG
+                && reg_canon_idx(x->operands[0].reg) == idxr)
+                writes_idx = 1;
+            for (unsigned oi = 0; oi < nop; ++oi) {
+                const cs_x86_op *op = &x->operands[oi];
+                if (op->type != X86_OP_MEM)
+                    continue;
+                if (reg_canon_idx(op->mem.base) == idxr
+                    || reg_canon_idx(op->mem.index) == idxr)
+                    uses_idx_mem = 1;
+            }
+            if (writes_idx && uses_idx_mem) {
+                uint16_t id = env.reg[idxr];
+                if (id && id != DEC_UNKNOWN)
+                    switch_index_expr = id;
+            }
+        }
         buf_reset(&line);
-        if (!strcmp(mn, "jmp") || (mn[0] == 'j' && strcmp(mn, "jmp"))) {
+        /* Jump-table dispatch (including prefixed indirect jumps such as
+           `notrack jmp rax`, `bnd jmp [mem]`). */
+        if (ci->id == X86_INS_JMP && nop && x->operands[0].type != X86_OP_IMM) {
+            for (size_t j = 0; j < cfg->njtables; ++j) {
+                const RJumpTable *jt = &cfg->jtables[j];
+                if (jt->site == ri->va && jt->case_count && jt->case_targets) {
+                    br->has_switch = 1;
+                    br->switch_jt = (int)j;
+                    br->branch_va = ri->va;
+                    if (switch_index_expr) {
+                        br->switch_expr = switch_index_expr;
+                    } else if (jt->index_reg < 16) {
+                        uint16_t id = env.reg[jt->index_reg];
+                        if (id && id != DEC_UNKNOWN)
+                            br->switch_expr = id;
+                    }
+                    break;
+                }
+            }
+            if (br->has_switch)
+                continue;
+        }
+        if (insn_is_jump(ci) || ci->id == X86_INS_JMP) {
             uint64_t target = 0;
             int direct = 0;
             if (nop >= 1 && x->operands[0].type == X86_OP_IMM) {
                 target = (uint64_t)x->operands[0].imm;
                 direct = 1;
             }
-            if (!strcmp(mn, "jmp")) {
+            if (ci->id == X86_INS_JMP) {
                 if (direct) {
                     if (!cfg_has_block(cfg, target)) {
+                        const uint8_t *tnm = NULL;
+                        size_t tnl = 0;
+                        plt_name_for_va(target, NULL, NULL, &tnm, &tnl);
+                        int targc = dec_call_arity(cx, &env, 1, target,
+                                                   tnm, tnl);
                         buf_lit(&line, "return ");
                         dec_put_name(&line, target);
-                        buf_lit(&line, "(); /* tail call */");
+                        buf_ch(&line, '(');
+                        for (int ai = 0; ai < targc; ++ai) {
+                            if (ai) buf_lit(&line, ", ");
+                            uint16_t id = dec_state_reg_raw(cx, &env,
+                                                            dec_arg_regs[ai]);
+                            dec_expr_emit_prec(cx, &line, id, 0, 0);
+                        }
+                        buf_lit(&line, "); /* tail call */");
                     }
                 } else {
-                    const RJumpTable *jt = NULL;
-                    for (size_t j = 0; j < cfg->njtables; ++j) {
-                        if (cfg->jtables[j].site == ri->va) {
-                            jt = &cfg->jtables[j];
-                            break;
-                        }
-                    }
-                    if (jt && jt->case_count && jt->case_targets) {
-                        br->has_switch = 1;
-                        br->switch_jt = (int)(jt - cfg->jtables);
-                        br->branch_va = ri->va;
-                    } else {
-                        uint16_t tgt = dec_eval_operand(cx, &env, &x->operands[0],
-                                                       ci, 64, 0);
-                        buf_lit(&line, "goto *(");
-                        dec_expr_emit_prec(cx, &line, tgt, 0, 0);
-                        buf_lit(&line, "); /* unresolved_jump */");
-                    }
+                    uint16_t tgt = nop ? dec_eval_operand(cx, &env, &x->operands[0],
+                                                          ci, 64, 0) : 0;
+                    buf_lit(&line, "goto *(");
+                    dec_expr_emit_prec(cx, &line, tgt, 0, 0);
+                    buf_lit(&line, "); /* unresolved_jump */");
                 }
+            } else if (direct && (dec_target_is_stack_chk_fail(target)
+                                  || dec_block_is_stack_chk_trap(
+                                         cfg, dec_block_index(cfg, target)))) {
+                /* Stack-guard failure branches are compiler instrumentation,
+                   not source-level control flow. The prologue/epilogue
+                   __readfsqword expression remains visible. */
             } else {
                 br->has_cond = 1;
                 br->branch_va = ri->va;
                 br->branch_target_va = target;
+                br->branch_direct = direct;
                 buf_reset(&br->cond);
                 buf_reset(&br->cond_neg);
-                if (direct) {
+                if (direct && mn[0] == 'j') {
                     dec_build_cond(&cond, mn, &br->cond);
                     const char *inv = dec_invert_jcc(mn);
                     if (inv) {
@@ -2749,6 +3681,23 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
             continue;
         }
         dec_step_insn(cx, &env, ci, ri, idx, &cond, 1);
+    }
+    for (uint16_t j = 0; j < cx->njoins; ++j) {
+        const DecJoin *join = &cx->joins[j];
+        int edge = join->pred[0] == bi ? 0 : join->pred[1] == bi ? 1 : -1;
+        if (edge < 0 || !block->insn_count)
+            continue;
+        buf_reset(&line);
+        dec_expr_emit_prec(cx, &line, join->node, 0, 0);
+        buf_lit(&line, " = ");
+        uint16_t value = env.reg[join->reg];
+        dec_expr_emit_prec(cx, &line, value && value != DEC_UNKNOWN ? value : join->value[edge], 0, 0);
+        buf_ch(&line, ';');
+        const RInsn *last = &cfg->insns[block->first_insn + block->insn_count - 1];
+        size_t before = s_nlines;
+        dec_emit_buf_line(last->va, &line);
+        if (s_nlines > before)
+            s_lines[s_nlines - 1].synthetic = 1;
     }
     free(line.data);
     free(tmp1.data);
@@ -2787,6 +3736,9 @@ typedef struct {
     int *switch_jt;
     uint64_t *cond_true_ext;
     uint64_t *jump_ext;
+    uint8_t *guard_trap;
+    uint8_t *ret_only;
+    uint8_t *ret_split;
 } StructInfo;
 
 static int si_bit(const uint64_t *bits, int idx)
@@ -2856,7 +3808,63 @@ static void dec_struct_free(StructInfo *si)
     free(si->switch_jt);
     free(si->cond_true_ext);
     free(si->jump_ext);
+    free(si->guard_trap);
+    free(si->ret_only);
+    free(si->ret_split);
     memset(si, 0, sizeof *si);
+}
+
+static uint64_t dec_parse_hex_operand(const char *s)
+{
+    if (!s || s[0] != '0' || (s[1] != 'x' && s[1] != 'X'))
+        return 0;
+    uint64_t v = 0;
+    int any = 0;
+    for (const char *p = s + 2; *p; ++p) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else break;
+        v = (v << 4) | (uint64_t)d;
+        any = 1;
+    }
+    return any ? v : 0;
+}
+
+static int dec_target_is_stack_chk_fail(uint64_t target)
+{
+    load_plts();
+    size_t lo = 0, hi = G.nplts;
+    if (!target || !hi || target < G.plts[0].stub || target > G.plts[hi - 1].stub)
+        return 0;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.plts[mid].stub < target) lo = mid + 1; else hi = mid;
+    }
+    if (lo >= G.nplts || G.plts[lo].stub != target)
+        return 0;
+    const uint8_t *nm = G.plts[lo].name;
+    size_t nl = G.plts[lo].name_len;
+    return (nl == 16 && !memcmp(nm, "__stack_chk_fail", 16))
+        || (nl == 22 && !memcmp(nm, "__stack_chk_fail_local", 22));
+}
+
+static int dec_block_is_stack_chk_trap(const CFG *cfg, int bi)
+{
+    if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
+        return 0;
+    const RBlock *b = &cfg->blocks[bi];
+    uint32_t lim = b->insn_count < 8 ? b->insn_count : 8;
+    for (uint32_t k = 0; k < lim; ++k) {
+        const RInsn *ri = &cfg->insns[b->first_insn + k];
+        if (strcmp(ri->mnemonic, "call") && strcmp(ri->mnemonic, "jmp"))
+            continue;
+        uint64_t tgt = dec_parse_hex_operand(ri->operands);
+        if (tgt && dec_target_is_stack_chk_fail(tgt))
+            return 1;
+    }
+    return 0;
 }
 
 static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
@@ -2892,14 +3900,21 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
     si->jump_ext = calloc((size_t)n, sizeof *si->jump_ext);
     si->dom = calloc((size_t)n * (size_t)words, sizeof *si->dom);
     si->pdom = calloc(((size_t)n + 1) * (size_t)pwords, sizeof *si->pdom);
+    si->guard_trap = calloc((size_t)n, 1);
+    si->ret_only = calloc((size_t)n, 1);
+    si->ret_split = calloc((size_t)n, 1);
     int *eu = NULL, *ev = NULL;
     size_t ne = 0, cape = 0;
     if (!si->adj_start || !si->pred_start || !si->idom || !si->ipdom
         || !si->reachable || !si->can_exit || !si->exit_edge || !si->visited
         || !si->loop_header || !si->cond_true || !si->cond_false || !si->jump_to
         || !si->fall_to || !si->switch_jt || !si->cond_true_ext || !si->jump_ext
-        || !si->dom || !si->pdom)
+        || !si->dom || !si->pdom || !si->guard_trap || !si->ret_only || !si->ret_split)
         goto fail;
+    for (int i = 0; i < n; ++i) {
+        si->guard_trap[i] = (uint8_t)dec_block_is_stack_chk_trap(cfg, i);
+        si->ret_only[i] = (uint8_t)dec_block_is_ret_only(cfg, i);
+    }
     for (int i = 0; i < n; ++i)
         si->cond_true[i] = si->cond_false[i] = si->jump_to[i] = si->fall_to[i] = -1;
     for (int i = 0; i < n; ++i)
@@ -2928,6 +3943,9 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 si->cond_false[i] = v;
                 if (v < 0) si->exit_edge[i] = 1;
             } else if (k == 2) {
+                if ((v >= 0 && si->guard_trap[v])
+                    || (v < 0 && dec_target_is_stack_chk_fail(tva)))
+                    continue; /* compiler guard branch, not source control flow */
                 si->cond_true[i] = v;
                 if (v < 0) si->cond_true_ext[i] = tva;
             } else if (k == 3) {
@@ -2938,6 +3956,10 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 }
             } else if (k == 4) {
                 si->exit_edge[i] = 1;
+            }
+            if (v >= 0 && (k == 1 || k == 2) && dec_skip_ret_edge(cfg, (size_t)i, v)) {
+                si->ret_split[v] = 1;
+                continue;
             }
             if (v >= 0) {
                 int seen = 0;
@@ -2965,9 +3987,12 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
             if (ne == cape) {
                 size_t nc = cape ? cape * 2 : 512;
                 int *nu = realloc(eu, nc * sizeof *nu);
+                if (!nu) goto fail;
+                eu = nu;
                 int *nv = realloc(ev, nc * sizeof *nv);
-                if (!nu || !nv) { free(nu); free(nv); goto fail; }
-                eu = nu; ev = nv; cape = nc;
+                if (!nv) goto fail;
+                ev = nv;
+                cape = nc;
             }
             eu[ne] = i;
             ev[ne] = tlist[q];
@@ -3222,7 +4247,10 @@ static void dec_push_goto_line(uint64_t va, uint64_t target)
     buf_lit(&b, "goto ");
     dec_label(&b, target);
     b.data[b.len - 1] = ';';
+    size_t before = s_nlines;
     sline_push(va, (const char *)b.data, b.len, 0, target);
+    if (s_nlines > before)
+        s_lines[before].is_goto = 1;
     free(b.data);
 }
 
@@ -3263,13 +4291,32 @@ static void dec_push_if_action(uint64_t va, const Buf *cond, int negate,
         dec_put_name(&b, target);
         buf_lit(&b, "(); /* tail call */");
     }
+    size_t before = s_nlines;
     sline_push(va, (const char *)b.data, b.len, 0, tgt);
+    if (s_nlines > before && kind == 2)
+        s_lines[before].is_goto = 1;
     free(b.data);
 }
 
 static void dec_push_brace_line(uint64_t va, const char *text)
 {
     sline_push(va, text, strlen(text), 0, 0);
+}
+
+static void dec_branch_return_line(DecCtx *cx, int bi, Buf *out)
+{
+    DecState st;
+    if (cx && bi >= 0 && (size_t)bi < cx->cfg->nblocks && cx->has[bi])
+        st = cx->entry[bi];
+    else
+        dec_state_init_unknown(&st);
+    if (cx && bi >= 0) {
+        for (uint16_t j = 0; j < cx->njoins; ++j)
+            if (cx->joins[j].block == bi)
+                st.reg[cx->joins[j].reg] = cx->joins[j].node;
+        dec_eval_block(cx, (size_t)bi, &st);
+    }
+    dec_put_return(out, cx, &st);
 }
 
 static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
@@ -3294,7 +4341,10 @@ static int dec_struct_emit_switch(StructInfo *si, int b, const DecBlockRender *b
     sline_push(cva, (const char *)line.data, line.len, 0, 0);
     buf_reset(&line);
     buf_lit(&line, "switch (");
-    dec_put_canon_reg(&line, jt->index_reg);
+    if (br->switch_expr)
+        dec_expr_emit_prec(si->dcx, &line, br->switch_expr, 0, 0);
+    else
+        dec_put_canon_reg(&line, jt->index_reg);
     buf_lit(&line, ") {");
     sline_push(cva, (const char *)line.data, line.len, 0, 0);
     free(line.data);
@@ -3303,14 +4353,15 @@ static int dec_struct_emit_switch(StructInfo *si, int b, const DecBlockRender *b
     if (merge == b)
         merge = -1;
     s_indent++;
-    uint32_t cj = 0;
-    while (cj < jt->case_count) {
-        uint64_t tva = jt->case_targets ? jt->case_targets[cj] : 0;
-        uint32_t cj2 = cj + 1;
-        while (cj2 < jt->case_count && jt->case_targets
-               && jt->case_targets[cj2] == tva)
-            cj2++;
-        for (uint32_t k = cj; k < cj2; ++k) {
+    uint8_t emitted[256] = {0}; /* CFG recovery caps the table at 256 entries. */
+    for (uint32_t cj = 0; cj < jt->case_count; ++cj) {
+        if (emitted[cj])
+            continue;
+        uint64_t tva = jt->case_targets[cj];
+        for (uint32_t k = cj; k < jt->case_count; ++k) {
+            if (jt->case_targets[k] != tva)
+                continue;
+            emitted[k] = 1;
             Buf lbl = {0};
             buf_lit(&lbl, "case ");
             buf_dec(&lbl, k);
@@ -3318,47 +4369,38 @@ static int dec_struct_emit_switch(StructInfo *si, int b, const DecBlockRender *b
             sline_push(cva, (const char *)lbl.data, lbl.len, 0, 0);
             free(lbl.data);
         }
-        if (!tva) {
+        int t = dec_block_index(cfg, tva);
+        if (t < 0) {
+            s_indent++;
+            Buf jump = {0};
+            buf_lit(&jump, "goto *(");
+            buf_hex(&jump, tva);
+            buf_lit(&jump, "); /* unresolved_jump */");
+            sline_push(cva, (const char *)jump.data, jump.len, 0, 0);
+            free(jump.data);
+            s_indent--;
+        } else if (t == merge || t == stop) {
             s_indent++;
             sline_push(cva, "break;", 6, 0, 0);
             s_indent--;
+        } else if (si->visited[t] || (loop_hdr >= 0 && !si_bit(loop_set, t))) {
+            s_indent++;
+            dec_push_goto_line(cva, cfg->blocks[t].start);
+            s_indent--;
         } else {
-            int t = dec_block_index(cfg, tva);
-            if (t < 0) {
-                s_indent++;
-                dec_push_action(cva, 3, tva);
-                s_indent--;
-            } else if ((merge >= 0 && t == merge)
-                       || (stop >= 0 && t == stop)) {
-                s_indent++;
-                sline_push(cva, "break;", 6, 0, 0);
-                s_indent--;
-            } else if (loop_hdr >= 0 && !si_bit(loop_set, t)) {
-                s_indent++;
-                dec_push_goto_line(cva, cfg->blocks[t].start);
-                s_indent--;
-            } else if (si->visited[t]) {
-                s_indent++;
-                dec_push_goto_line(cva, cfg->blocks[t].start);
-                s_indent--;
-            } else {
-                size_t before = s_nlines;
-                s_indent++;
-                dec_struct_build(si, t, merge, loop_hdr, loop_after, loop_set, 0);
-                int terminated = 0;
-                if (s_nlines > before) {
-                    const char *last = s_lines[s_nlines - 1].text;
-                    if (!strncmp(last, "return", 6) || !strncmp(last, "break", 5)
-                        || !strncmp(last, "continue", 8) || !strncmp(last, "goto", 4)
-                        || !strcmp(last, "}"))
-                        terminated = 1;
-                }
-                if (!terminated)
-                    sline_push(cva, "break;", 6, 0, 0);
-                s_indent--;
+            size_t before = s_nlines;
+            s_indent++;
+            dec_struct_build(si, t, merge, loop_hdr, loop_after, loop_set, 0);
+            int terminated = 0;
+            if (s_nlines > before && s_lines[s_nlines - 1].indent == s_indent) {
+                const SDecLine *last = &s_lines[s_nlines - 1];
+                terminated = !strncmp(last->text, "return", 6) || !strcmp(last->text, "break;")
+                    || !strcmp(last->text, "continue;") || !strncmp(last->text, "goto ", 5);
             }
+            if (!terminated)
+                sline_push(cva, "break;", 6, 0, 0);
+            s_indent--;
         }
-        cj = cj2;
     }
     s_indent--;
     dec_push_brace_line(cva, "}");
@@ -3396,6 +4438,8 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
     const CFG *cfg = si->cfg;
     int b = start;
     while (b >= 0) {
+        if (si->guard_trap[b])
+            return 0;
         if (stop >= 0 && b == stop)
             return 0;
         if (loop_hdr >= 0 && b == loop_hdr && !at_header) {
@@ -3441,6 +4485,26 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
             int t = si->cond_true[b];
             int f = si->cond_false[b];
             uint64_t bva = br.branch_va ? br.branch_va : block->start;
+            int t_ret = t >= 0 && si->ret_only[t];
+            int f_ret = f >= 0 && si->ret_only[f];
+            if (br.branch_direct && (t_ret || f_ret)) {
+                Buf ret = {0}, line = {0};
+                dec_branch_return_line(si->dcx, b, &ret);
+                const Buf *cond = t_ret ? &br.cond : &br.cond_neg;
+                buf_lit(&line, "if (");
+                buf_put(&line, cond->data, cond->len);
+                buf_lit(&line, ") {");
+                sline_push(bva, (const char *)line.data, line.len, 0, 0);
+                s_indent++;
+                sline_push(bva, (const char *)ret.data, ret.len, 0, 0);
+                s_indent--;
+                dec_push_brace_line(bva, "}");
+                free(line.data);
+                free(ret.data);
+                free(br.cond.data); free(br.cond_neg.data);
+                b = t_ret ? f : t;
+                continue;
+            }
             int t_out = (loop_hdr >= 0) ? (t < 0 || !si_bit(loop_set, t)) : (t < 0);
             int f_out = (loop_hdr >= 0) ? (f < 0 || !si_bit(loop_set, f)) : (f < 0);
             if (loop_hdr >= 0 && (t_out || f_out)) {
@@ -3453,7 +4517,7 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                     } else if (t == loop_hdr) {
                         kt = 1;
                     }
-                } else if (br.branch_target_va) {
+                } else if (br.branch_direct) {
                     kt = 3; tt = br.branch_target_va;
                 }
                 if (f >= 0) {
@@ -3501,7 +4565,7 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 return 0;
             }
             if (t < 0) {
-                if (br.branch_target_va)
+                if (br.branch_direct)
                     dec_push_if_action(bva, &br.cond, 0, 3, br.branch_target_va);
                 int next = f;
                 free(br.cond.data); free(br.cond_neg.data);
@@ -3709,7 +4773,7 @@ static void dec_annotate_gotos(const CFG *cfg)
 {
     for (size_t i = 0; i < s_nlines; ++i) {
         SDecLine *l = &s_lines[i];
-        if (l->is_label || l->target_va == 0 || !strstr(l->text, "goto "))
+        if (!l->is_goto)
             continue;
         Buf hint = {0};
         dec_block_hint(cfg, l->target_va, &hint);
@@ -3727,6 +4791,8 @@ static void dec_annotate_gotos(const CFG *cfg)
     }
 }
 
+static int dec_is_type_prefix(const char *t);
+
 static void dec_collapse_single_line_ifs(void)
 {
     if (!s_lines || s_nlines < 3)
@@ -3743,7 +4809,8 @@ static void dec_collapse_single_line_ifs(void)
                 && a->text[0] == 'i' && a->text[1] == 'f' && a->text[2] == ' '
                 && alen >= 2 && a->text[alen - 2] == ' ' && a->text[alen - 1] == '{'
                 && b->indent == a->indent + 1 && c->indent == a->indent
-                && !strchr(b->text, '{') && !strchr(b->text, '}')) {
+                && !strchr(b->text, '{') && !strchr(b->text, '}')
+                && !dec_is_type_prefix(b->text)) {
                 size_t blen = strlen(b->text);
                 char *joined = malloc(alen + blen + 3);
                 if (joined) {
@@ -3752,8 +4819,11 @@ static void dec_collapse_single_line_ifs(void)
                     memcpy(joined + alen - 1, b->text, blen + 1);
                     free(a->text);
                     a->text = joined;
-                    if (b->target_va)
+                    if (b->is_goto) {
                         a->target_va = b->target_va;
+                        a->is_goto = 1;
+                    }
+                    a->synthetic |= b->synthetic;
                     free(b->text);
                     free(c->text);
                     s_lines[w++] = *a;
@@ -3775,9 +4845,10 @@ static void dec_prune_lines(void)
     if (!dead)
         return;
     for (size_t i = 0; i + 1 < s_nlines; ++i) {
-        if (s_lines[i].is_label || s_lines[i].target_va == 0)
+        if (!s_lines[i].is_goto || strncmp(s_lines[i].text, "goto ", 5))
             continue;
         if (s_lines[i + 1].is_label
+            && s_lines[i + 1].indent == s_lines[i].indent
             && s_lines[i + 1].target_va == s_lines[i].target_va)
             dead[i] = 1;
     }
@@ -3785,7 +4856,7 @@ static void dec_prune_lines(void)
     size_t nr = 0;
     if (!refs) { free(dead); return; }
     for (size_t i = 0; i < s_nlines; ++i) {
-        if (dead[i] || s_lines[i].is_label || s_lines[i].target_va == 0)
+        if (dead[i] || !s_lines[i].is_goto)
             continue;
         refs[nr++] = s_lines[i].target_va;
     }
@@ -3797,7 +4868,7 @@ static void dec_prune_lines(void)
             free(s_lines[i].text);
             continue;
         }
-        if (s_lines[i].is_label && s_lines[i].target_va != 0) {
+        if (s_lines[i].is_label) {
             size_t lo = 0, hi = nr;
             while (lo < hi) {
                 size_t mid = lo + (hi - lo) / 2;
@@ -3853,27 +4924,234 @@ static void dec_emit_eh_annotations(const CFG *cfg)
     }
 }
 
+static int dec_is_type_prefix(const char *t)
+{
+    static const char *const prefs[] = {
+        "u8 ", "u16 ", "u32 ", "u64 ", "i8 ", "i16 ", "i32 ", "i64 ",
+        "void* ", "unsigned long long ", "unsigned int ", "int ", "long "
+    };
+    for (size_t i = 0; i < sizeof prefs / sizeof prefs[0]; ++i) {
+        size_t n = strlen(prefs[i]);
+        if (!strncmp(t, prefs[i], n))
+            return (int)n;
+    }
+    return 0;
+}
+
+/* Hoist materialized call temporaries to function scope and prepend local
+   declarations. C99 scoping would otherwise hide loop/branch temporaries
+   that feed values after the block; the original compiler kept them in
+   function-scope locals/registers. */
+static int dec_append_decl(char ***arr, size_t *n, size_t *cap, char *decl)
+{
+    if (!decl)
+        return 0;
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 32;
+        char **next = realloc(*arr, nc * sizeof *next);
+        if (!next) {
+            free(decl);
+            return 0;
+        }
+        *arr = next;
+        *cap = nc;
+    }
+    (*arr)[(*n)++] = decl;
+    return 1;
+}
+
+typedef struct {
+    const char *name;
+    uint8_t canon;
+} DecRegAlias;
+
+static const DecRegAlias dec_reg_aliases[] = {
+    {"rax",0},{"eax",0},{"ax",0},{"al",0},{"ah",0},
+    {"rbx",1},{"ebx",1},{"bx",1},{"bl",1},{"bh",1},
+    {"rcx",2},{"ecx",2},{"cx",2},{"cl",2},{"ch",2},
+    {"rdx",3},{"edx",3},{"dx",3},{"dl",3},{"dh",3},
+    {"rsi",4},{"esi",4},{"si",4},{"sil",4},
+    {"rdi",5},{"edi",5},{"di",5},{"dil",5},
+    {"rbp",6},{"ebp",6},{"bp",6},{"bpl",6},
+    {"rsp",7},{"esp",7},{"sp",7},{"spl",7},
+    {"r8",8},{"r8d",8},{"r8w",8},{"r8b",8},
+    {"r9",9},{"r9d",9},{"r9w",9},{"r9b",9},
+    {"r10",10},{"r10d",10},{"r10w",10},{"r10b",10},
+    {"r11",11},{"r11d",11},{"r11w",11},{"r11b",11},
+    {"r12",12},{"r12d",12},{"r12w",12},{"r12b",12},
+    {"r13",13},{"r13d",13},{"r13w",13},{"r13b",13},
+    {"r14",14},{"r14d",14},{"r14w",14},{"r14b",14},
+    {"r15",15},{"r15d",15},{"r15w",15},{"r15b",15},
+};
+
+static int dec_is_ident_char(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Raw register fallbacks appear when value propagation loses a merged value;
+   declare each referenced register-like identifier so emitted pseudocode stays
+   valid C rather than relying on undeclared identifiers. */
+static void dec_collect_register_decls(char ***arr, size_t *n, size_t *cap)
+{
+    uint8_t seen[sizeof dec_reg_aliases / sizeof dec_reg_aliases[0]];
+    memset(seen, 0, sizeof seen);
+    for (size_t li = 0; li < s_nlines; ++li) {
+        const char *t = s_lines[li].text;
+        if (!t || s_lines[li].is_label)
+            continue;
+        int in_str = 0, esc = 0;
+        for (size_t i = 0; t[i]; ++i) {
+            char c = t[i];
+            if (in_str) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') in_str = 0;
+                continue;
+            }
+            if (c == '"') { in_str = 1; continue; }
+            if (c == '/' && t[i + 1] == '*')
+                break;
+            if (!dec_is_ident_char((unsigned char)c))
+                continue;
+            size_t j = i;
+            while (t[j] && dec_is_ident_char((unsigned char)t[j])) j++;
+            size_t len = j - i;
+            if (len <= 4) {
+                for (size_t ai = 0; ai < sizeof dec_reg_aliases / sizeof dec_reg_aliases[0]; ++ai) {
+                    const char *rn = dec_reg_aliases[ai].name;
+                    if (strlen(rn) != len || memcmp(rn, t + i, len) != 0)
+                        continue;
+                    if (seen[ai]) break;
+                    seen[ai] = 1;
+                    int canon = dec_reg_aliases[ai].canon;
+                    const char *canon_name = dec_canon_reg_names[canon];
+                    if (len == strlen(canon_name)
+                        && memcmp(canon_name, rn, len) == 0
+                        && (dec_signature_param_mask & (1u << canon)))
+                        break;
+                    size_t dl = len + 6;
+                    char *decl = malloc(dl);
+                    if (decl) {
+                        memcpy(decl, "u64 ", 4);
+                        memcpy(decl + 4, rn, len);
+                        decl[4 + len] = ';';
+                        decl[5 + len] = 0;
+                        dec_append_decl(arr, n, cap, decl);
+                    }
+                    break;
+                }
+            }
+            i = j - 1;
+        }
+    }
+}
+
+/* Hoist materialized call temporaries to function scope and prepend local
+   declarations. C99 scoping would otherwise hide loop/branch temporaries
+   that feed values after the block; the original compiler kept them in
+   function-scope locals/registers. */
 static void dec_prepend_local_decls(DecCtx *cx)
 {
-    if (!cx || !dec_nlocals)
+    if (!cx || !s_lines)
         return;
+    char **extra = NULL;
+    size_t nextra = 0, capextra = 0;
+    for (uint16_t j = 0; j < cx->njoins; ++j) {
+        uint16_t id = cx->joins[j].node;
+        Buf decl = {0};
+        dec_put_type(&decl, cx->nodes[id].width / 8);
+        buf_ch(&decl, ' ');
+        dec_expr_emit_prec(cx, &decl, id, 0, 0);
+        buf_lit(&decl, ";");
+        buf_ch(&decl, 0);
+        if (decl.failed)
+            free(decl.data);
+        else
+            dec_append_decl(&extra, &nextra, &capextra, (char *)decl.data);
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!dec_xmm_used[i] || (dec_xmm_param_mask & (1u << i)))
+            continue;
+        Buf decl = {0};
+        buf_lit(&decl, dec_xmm_used[i] == 32 ? "float xmm" : "double xmm");
+        buf_dec(&decl, (uint64_t)i);
+        buf_ch(&decl, ';');
+        buf_ch(&decl, 0);
+        if (decl.failed)
+            free(decl.data);
+        else
+            dec_append_decl(&extra, &nextra, &capextra, (char *)decl.data);
+    }
+    for (size_t i = 0; i < s_nlines; ++i) {
+        SDecLine *l = &s_lines[i];
+        if (l->is_label || !l->text)
+            continue;
+        int pre = dec_is_type_prefix(l->text);
+        if (pre <= 0)
+            continue;
+        char *eq = strstr(l->text + pre, " = ");
+        if (!eq)
+            continue;
+        char *name = l->text + pre;
+        if (strncmp(name, "tmp_0x", 6) != 0)
+            continue;
+        size_t nlen = (size_t)(eq - name);
+        if (nlen == 0 || nlen > 64)
+            continue;
+        size_t tlen = (size_t)(name - l->text) - 1;
+        char *decl = malloc(tlen + 1 + nlen + 2);
+        if (!decl)
+            continue;
+        memcpy(decl, l->text, tlen);
+        decl[tlen] = ' ';
+        memcpy(decl + tlen + 1, name, nlen);
+        decl[tlen + 1 + nlen] = ';';
+        decl[tlen + 2 + nlen] = 0;
+        size_t oldn = strlen(l->text);
+        size_t rhs_off = (size_t)(eq + 3 - l->text);
+        size_t rhs_len = oldn - rhs_off;
+        char *nt = malloc(nlen + 3 + rhs_len + 1);
+        if (!nt) {
+            free(decl);
+            continue;
+        }
+        if (!dec_append_decl(&extra, &nextra, &capextra, decl)) {
+            free(nt);
+            continue;
+        }
+        memcpy(nt, name, nlen);
+        memcpy(nt + nlen, " = ", 3);
+        memcpy(nt + nlen + 3, l->text + rhs_off, rhs_len);
+        nt[nlen + 3 + rhs_len] = 0;
+        free(l->text);
+        l->text = nt;
+    }
+    dec_collect_register_decls(&extra, &nextra, &capextra);
     size_t used = 0;
     for (size_t i = 0; i < dec_nlocals; ++i)
         if (cx->local_used[i])
             used++;
-    if (!used)
+    if (!used && !nextra) {
+        free(extra);
         return;
-    if (s_nlines + used > s_caplines) {
+    }
+    size_t nd = used + nextra;
+    if (s_nlines + nd > s_caplines) {
         size_t nc = s_caplines ? s_caplines : 256;
-        while (nc < s_nlines + used)
+        while (nc < s_nlines + nd)
             nc *= 2;
         SDecLine *next = realloc(s_lines, nc * sizeof *next);
-        if (!next)
+        if (!next) {
+            for (size_t i = 0; i < nextra; ++i) free(extra[i]);
+            free(extra);
             return;
+        }
         s_lines = next;
         s_caplines = nc;
     }
-    memmove(s_lines + used, s_lines, s_nlines * sizeof *s_lines);
+    memmove(s_lines + nd, s_lines, s_nlines * sizeof *s_lines);
     size_t k = 0;
     for (size_t i = 0; i < dec_nlocals; ++i) {
         if (!cx->local_used[i])
@@ -3894,12 +5172,23 @@ static void dec_prepend_local_decls(DecCtx *cx)
             .va = cx->func_addr,
             .indent = 0,
             .is_label = 0,
-            .synthetic = 0,
+            .synthetic = 1,
             .target_va = 0,
             .text = copy,
         };
     }
-    s_nlines += used;
+    for (size_t i = 0; i < nextra; ++i) {
+        s_lines[k++] = (SDecLine){
+            .va = cx->func_addr,
+            .indent = 0,
+            .is_label = 0,
+            .synthetic = 1,
+            .target_va = 0,
+            .text = extra[i],
+        };
+    }
+    free(extra);
+    s_nlines += nd;
 }
 
 static void dec_fold_call_temps(void)
@@ -3953,7 +5242,8 @@ static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *d
     si.dcx = dcx;
     dec_struct_build(&si, si.entry, -1, -1, -1, NULL, 0);
     for (int i = 0; i < si.n; ++i) {
-        if (!si.visited[i])
+        if (!si.visited[i] && !si.guard_trap[i]
+            && !(si.ret_only[i] && si.ret_split[i] && !si.reachable[i]))
             dec_struct_build(&si, i, -1, -1, -1, NULL, 0);
     }
     dec_prune_lines();
@@ -3983,8 +5273,9 @@ static void dec_infer_arg_signature(const CFG *cfg, uint8_t used[6],
             entry = i;
             break;
         }
-    const uint16_t argmask = (uint16_t)((1u << 5) | (1u << 4) | (1u << 3)
-                                        | (1u << 2) | (1u << 8) | (1u << 9));
+    uint16_t argmask = 0;
+    for (int ai = 0; ai < dec_arg_count; ++ai)
+        argmask = (uint16_t)(argmask | (1u << dec_arg_regs[ai]));
     uint16_t *state = calloc(nb, sizeof *state);
     uint8_t *have = calloc(nb, 1);
     int *queue = malloc((nb * 8 + 16) * sizeof *queue);
@@ -4027,7 +5318,7 @@ static void dec_infer_arg_signature(const CFG *cfg, uint8_t used[6],
                     if (c < 0 || !(argmask & (1u << c)) || !(mask & (1u << c))
                         || !(use & (1u << c)))
                         continue;
-                    for (int ai = 0; ai < 6; ++ai) {
+                    for (int ai = 0; ai < dec_arg_count; ++ai) {
                         if (dec_arg_regs[ai] != c)
                             continue;
                         used[ai] = 1;
@@ -4043,7 +5334,7 @@ static void dec_infer_arg_signature(const CFG *cfg, uint8_t used[6],
                         if (c < 0 || !(argmask & (1u << c))
                             || !(mask & (1u << c)) || !(use & (1u << c)))
                             continue;
-                        for (int ai = 0; ai < 6; ++ai) {
+                        for (int ai = 0; ai < dec_arg_count; ++ai) {
                             if (dec_arg_regs[ai] != c)
                                 continue;
                             used[ai] = 1;
@@ -4080,6 +5371,7 @@ static void dec_infer_arg_signature(const CFG *cfg, uint8_t used[6],
         }
     }
     for (int ai = 0; ai < 6; ++ai) {
+        if (ai >= dec_arg_count) { used[ai] = 0; width[ai] = 0; continue; }
         if (ptr_hint[ai] && (used[ai] || width[ai])) {
             used[ai] = 1;
             width[ai] = 64;
@@ -4093,8 +5385,137 @@ static void dec_infer_arg_signature(const CFG *cfg, uint8_t used[6],
     free(queued);
 }
 
+static void dec_xmm_use_def(const cs_insn *ci, uint16_t *use, uint16_t *def)
+{
+    *use = 0;
+    *def = 0;
+    if (!ci->detail)
+        return;
+    const cs_x86 *x = &ci->detail->x86;
+    const char *mn = ci->mnemonic;
+    unsigned nop = x->op_count;
+    if (!nop)
+        return;
+    uint16_t mask[8];
+    for (unsigned i = 0; i < nop && i < 8; ++i) {
+        int xi = x->operands[i].type == X86_OP_REG
+               ? dec_xmm_index(x->operands[i].reg) : -1;
+        mask[i] = xi >= 0 ? (uint16_t)(1u << xi) : 0;
+    }
+    if (!strncmp(mn, "ucomi", 5) || !strncmp(mn, "comi", 4)) {
+        for (unsigned i = 0; i < nop && i < 8; ++i)
+            *use |= mask[i];
+        return;
+    }
+    if ((!strcmp(mn, "xorps") || !strcmp(mn, "xorpd") || !strcmp(mn, "pxor"))
+        && nop >= 2 && x->operands[0].type == X86_OP_REG
+        && x->operands[1].type == X86_OP_REG
+        && x->operands[0].reg == x->operands[1].reg) {
+        *def = mask[0];
+        return;
+    }
+    int read_dst = !strncmp(mn, "add", 3) || !strncmp(mn, "sub", 3)
+                || !strncmp(mn, "mul", 3) || !strncmp(mn, "div", 3)
+                || !strncmp(mn, "sqrt", 4);
+    *def = mask[0];
+    for (unsigned i = 1; i < nop && i < 8; ++i)
+        *use |= mask[i];
+    if (read_dst)
+        *use |= mask[0];
+}
+
+static void dec_infer_fp_args(const CFG *cfg, uint8_t used[8], uint8_t width[8])
+{
+    memset(used, 0, 8);
+    memset(width, 0, 8);
+    size_t nb = cfg->nblocks;
+    if (!nb || !cfg->ninsns)
+        return;
+    size_t entry = 0;
+    for (size_t i = 0; i < nb; ++i)
+        if (cfg->blocks[i].start == cfg->func_start) {
+            entry = i;
+            break;
+        }
+    uint16_t *state = calloc(nb, sizeof *state);
+    uint8_t *have = calloc(nb, 1);
+    int *queue = malloc((nb * 4 + 16) * sizeof *queue);
+    uint8_t *queued = calloc(nb, 1);
+    if (!state || !have || !queue || !queued) {
+        free(state); free(have); free(queue); free(queued);
+        return;
+    }
+    uint16_t candidates = G.image_format == IMAGE_FMT_PE ? 0x000f : 0x00ff;
+    state[entry] = candidates;
+    have[entry] = 1;
+    size_t qh = 0, qt = 0, qcap = nb * 4 + 16;
+    queue[qt++] = (int)entry;
+    queued[entry] = 1;
+    int rounds = 0;
+    while (qh < qt && rounds < 64) {
+        size_t bi = (size_t)queue[qh++];
+        queued[bi] = 0;
+        if (qh == qt) rounds++;
+        const RBlock *b = &cfg->blocks[bi];
+        uint16_t mask = state[bi];
+        for (uint32_t k = 0; k < b->insn_count && mask; ++k) {
+            const RInsn *ri = &cfg->insns[b->first_insn + k];
+            const uint8_t *cp = ri->bytes;
+            size_t clen = ri->size;
+            uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            uint16_t use = 0, def = 0;
+            dec_xmm_use_def(ci, &use, &def);
+            uint16_t live = (uint16_t)(use & mask);
+            if (live) {
+                size_t ml = strlen(ci->mnemonic);
+                int is64 = ml && ci->mnemonic[ml - 1] == 'd';
+                if (!strcmp(ci->mnemonic, "cvtsd2ss"))
+                    is64 = 1;
+                else if (!strcmp(ci->mnemonic, "cvtss2sd"))
+                    is64 = 0;
+                for (int r = 0; r < 8; ++r) {
+                    if (!(live & (1u << r)))
+                        continue;
+                    used[r] = 1;
+                    uint8_t w = is64 ? 64 : 32;
+                    if (w > width[r]) width[r] = w;
+                }
+            }
+            mask = (uint16_t)(mask & ~def);
+        }
+        if (!mask)
+            continue;
+        int succ[260];
+        int ns = dec_block_succs(cfg, bi, succ, 260);
+        for (int k = 0; k < ns; ++k) {
+            int si = succ[k];
+            uint16_t merged = have[si] ? (uint16_t)(state[si] & mask) : mask;
+            if (!have[si] || merged != state[si]) {
+                state[si] = merged;
+                have[si] = 1;
+                if (!queued[si] && qt < qcap) {
+                    queue[qt++] = si;
+                    queued[si] = 1;
+                }
+            }
+        }
+    }
+    free(state);
+    free(have);
+    free(queue);
+    free(queued);
+}
+
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
+    dec_abi_init();
+    dec_signature_param_mask = 0;
+    dec_xmm_param_mask = 0;
+    memset(dec_xmm_param_width, 0, sizeof dec_xmm_param_width);
+    memset(dec_xmm_used, 0, sizeof dec_xmm_used);
     if (line_limit == 0) line_limit = 8192;
     if (line_limit > 8192 || line_start > (1ull << 24)
         || line_start > UINT64_MAX - line_limit)
@@ -4102,6 +5523,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     memset(dec_alias_name, 0, sizeof dec_alias_name);
     memset(dec_alias_struct, 0, sizeof dec_alias_struct);
     memset(dec_alias_width, 0, sizeof dec_alias_width);
+    memset(dec_xmm_alias_name, 0, sizeof dec_xmm_alias_name);
     dec_ret_type[0] = 0;
     dec_nlocals = 0;
     RexFunc fcopy;
@@ -4127,7 +5549,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     }
     uint8_t arg_pointer[6] = {0, 0, 0, 0, 0, 0};
     uint8_t ir_ret_width = 0;
-    static const int arg_canon[6] = { 5, 4, 3, 2, 8, 9 };
+    const int *arg_canon = dec_arg_regs;
     for (size_t ii = 0; ii < cfg.ninsns; ++ii) {
         const RInsn *ri = &cfg.insns[ii];
         const uint8_t *cp = ri->bytes;
@@ -4142,12 +5564,12 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             const cs_x86_op *op = &x->operands[oi];
             if (op->type == X86_OP_MEM && op->mem.base != X86_REG_INVALID) {
                 int bi = reg_canon_idx(op->mem.base);
-                for (int ai = 0; ai < 6; ++ai) {
+                for (int ai = 0; ai < dec_arg_count; ++ai) {
                     if (bi == arg_canon[ai]) { arg_pointer[ai] = 1; break; }
                 }
                 if (op->mem.index == X86_REG_INVALID && op->mem.disp != 0) {
                     int ok = (bi == 6 && op->mem.disp < 0)
-                          || (bi == 7 && op->mem.disp > -0x1001 && op->mem.disp < 0x1001);
+                          || (bi == 7 && op->mem.disp > -0x20001 && op->mem.disp < 0x20001);
                     if (ok) {
                         int64_t off = op->mem.disp < 0 ? -op->mem.disp : op->mem.disp;
                         dec_local_add(off, op->size);
@@ -4159,7 +5581,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     {
         IRResult irres;
         if (ir_analyze_cfg(&cfg, fcopy.addr, &irres) == AN_OK) {
-            for (int ai = 0; ai < 6; ++ai)
+            for (int ai = 0; ai < dec_arg_count; ++ai)
                 if (irres.pointer_args_mask & (1u << arg_canon[ai]))
                     arg_pointer[ai] = 1;
             ir_ret_width = irres.return_width;
@@ -4183,7 +5605,6 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     emit_func_name(out, &fcopy);
     buf_bool_field(out, "symbol", fcopy.name != NULL && fcopy.name_len > 0, &first);
     buf_bool_field(out, "heuristic", 1, &first);
-    buf_key(out, "signature", &first);
     Buf sig = {0};
     const RexDwarfType *sp = NULL;
     DbgBlob dbg_info = {0};
@@ -4249,13 +5670,30 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         else
             dec_put_name(&sig, fcopy.addr);
         buf_ch(&sig, '(');
-        static const char *const arg_names[6] = {
+        static const char *const sysv_names[6] = {
             "rdi", "rsi", "rdx", "rcx", "r8", "r9"
         };
+        static const char *const win_names[4] = {
+            "rcx", "rdx", "r8", "r9"
+        };
+        const char *const *arg_names = G.image_format == IMAGE_FMT_PE
+            ? win_names : sysv_names;
         uint8_t arg_used[6] = {0}, arg_width[6] = {0};
         dec_infer_arg_signature(&cfg, arg_used, arg_width, arg_pointer);
+        uint8_t fp_used[8] = {0}, fp_width[8] = {0};
+        dec_infer_fp_args(&cfg, fp_used, fp_width);
+        for (int i = 0; i < 8; ++i) {
+            if (!fp_used[i])
+                continue;
+            dec_xmm_param_mask = (uint8_t)(dec_xmm_param_mask | (1u << i));
+            dec_xmm_param_width[i] = fp_width[i] == 32 ? 32 : 64;
+        }
+        for (int ai = 0; ai < dec_arg_count; ++ai)
+            if (arg_used[ai])
+                dec_signature_param_mask = (uint16_t)(dec_signature_param_mask
+                                                      | (1u << dec_arg_regs[ai]));
         int emitted_args = 0;
-        for (int ai = 0; ai < 6; ++ai) {
+        for (int ai = 0; ai < dec_arg_count; ++ai) {
             if (!arg_used[ai])
                 continue;
             if (emitted_args) buf_lit(&sig, ", ");
@@ -4273,21 +5711,57 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             buf_lit(&sig, arg_names[ai]);
             emitted_args++;
         }
+        for (int i = 0; i < 8; ++i) {
+            if (!(dec_xmm_param_mask & (1u << i)))
+                continue;
+            if (emitted_args) buf_lit(&sig, ", ");
+            buf_lit(&sig, dec_xmm_param_width[i] == 32 ? "float " : "double ");
+            buf_lit(&sig, "xmm");
+            buf_dec(&sig, (uint64_t)i);
+            emitted_args++;
+        }
         if (!emitted_args)
             buf_lit(&sig, "void");
         buf_ch(&sig, ')');
     }
-    buf_json_str(out, sig.data, sig.len);
-    free(sig.data);
     if (sp) {
         const RexDwarfType *meta = dwarf_metadata_type(sp);
-        static const int arg_regs[6] = { 5, 4, 3, 2, 8, 9 };
-        size_t pi = 0;
-        for (size_t mi = 0; mi < meta->nmembers && pi < 6; ++mi) {
+        size_t pi = 0, xi = 0;
+        for (size_t mi = 0; mi < meta->nmembers; ++mi) {
             const RexDwarfMember *m = &meta->members[mi];
             if (m->is_enumerator)
                 continue;
-            int ci = arg_regs[pi];
+            Buf mt = {0};
+            dwarf_type_label_into(m->type_off, &mt, 0);
+            int is_fp = 0, fp_w = 64;
+            if (mt.len && !memchr(mt.data, '*', mt.len)) {
+                if (memmem(mt.data, mt.len, "double", 6) || memmem(mt.data, mt.len, "float", 5))
+                    is_fp = 1;
+                if (memmem(mt.data, mt.len, "float", 5))
+                    fp_w = 32;
+            }
+            free(mt.data);
+            if (is_fp) {
+                if (xi >= 8)
+                    continue;
+                int xr = (int)xi++;
+                dec_xmm_param_mask = (uint8_t)(dec_xmm_param_mask | (1u << xr));
+                dec_xmm_param_width[xr] = (uint8_t)fp_w;
+                if (m->name_len) {
+                    size_t n = m->name_len < sizeof dec_xmm_alias_buf[xr] - 1
+                             ? m->name_len : sizeof dec_xmm_alias_buf[xr] - 1;
+                    memcpy(dec_xmm_alias_buf[xr], m->name, n);
+                    dec_xmm_alias_buf[xr][n] = 0;
+                } else {
+                    snprintf(dec_xmm_alias_buf[xr], sizeof dec_xmm_alias_buf[xr], "arg%zu", pi);
+                }
+                dec_xmm_alias_name[xr] = dec_xmm_alias_buf[xr];
+                pi++;
+                continue;
+            }
+            if (pi >= 6)
+                continue;
+            int ci = dec_arg_regs[pi < (size_t)dec_arg_count ? pi : 0];
             if (m->name_len) {
                 size_t n = m->name_len < sizeof dec_alias_buf[ci] - 1
                          ? m->name_len : sizeof dec_alias_buf[ci] - 1;
@@ -4309,15 +5783,38 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         cfg_free(&cfg);
         return AN_ERR_OOM;
     }
+    if (dcx->ret_fp && !sp && sig.len > 4 && sig.data[0] == 'u') {
+        size_t pos = 0;
+        while (pos < sig.len && sig.data[pos] != ' ') pos++;
+        if (pos < sig.len) {
+            Buf fp_sig = {0};
+            buf_lit(&fp_sig, "double");
+            buf_put(&fp_sig, sig.data + pos, sig.len - pos);
+            if (!fp_sig.failed) {
+                free(sig.data);
+                sig = fp_sig;
+            } else {
+                free(fp_sig.data);
+            }
+        }
+    }
+    buf_key(out, "signature", &first);
+    buf_json_str(out, sig.data, sig.len);
+    free(sig.data);
     buf_key(out, "lines", &first);
     buf_ch(out, '[');
 
     Buf line = {0}, tmp1 = {0}, tmp2 = {0}, condb = {0};
     (void)first_line; (void)nlines; (void)max_lines;
-    dec_structure_function(&cfg, fcopy.addr, dcx);
+    if (!dec_structure_function(&cfg, fcopy.addr, dcx) || s_oom) {
+        sline_free_all();
+        dec_ctx_free_current();
+        cfg_free(&cfg);
+        return AN_ERR_OOM;
+    }
     dec_emit_eh_annotations(&cfg);
-    dec_prepend_local_decls(dcx);
     dec_fold_call_temps();
+    dec_prepend_local_decls(dcx);
     size_t total_lines = s_nlines;
     size_t page_start = line_start < total_lines ? (size_t)line_start : total_lines;
     size_t page_end = page_start + (size_t)line_limit;

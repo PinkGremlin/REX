@@ -16,6 +16,8 @@ static void emit_sources(Buf *out, uint16_t source, int *first)
         { FUNC_SRC_GO, "gopclntab" },
         { FUNC_SRC_ADDR, "address" },
         { FUNC_SRC_GAP, "gap" },
+        { FUNC_SRC_PDATA, "pdata" },
+        { FUNC_SRC_FUNCSTARTS, "function_starts" },
     };
     for (size_t i = 0; i < sizeof srcs / sizeof srcs[0]; ++i) {
         if (!(source & srcs[i].bit))
@@ -57,7 +59,11 @@ static int find_name_for_target(uint64_t target, const uint8_t **nm, size_t *nl)
     if (symbol_name_for_va(target, nm, nl, &bind, &ty))
         return 1;
     uint64_t st = 0, en = 0;
-    return plt_name_for_va(target, &st, &en, nm, nl);
+    if (plt_name_for_va(target, &st, &en, nm, nl))
+        return 1;
+    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO)
+        return pe_export_name_for_va(target, nm, nl);
+    return 0;
 }
 
 static void emit_calls_limit(Buf *out, const CFG *cfg, size_t max)
@@ -69,7 +75,7 @@ static void emit_calls_limit(Buf *out, const CFG *cfg, size_t max)
         buf_ch(out, '{');
         int f = 1;
         buf_hex_field(out, "site", c->site, &f);
-        if (c->direct && c->target) {
+        if (c->direct) {
             buf_hex_field(out, "target", c->target, &f);
             buf_key(out, "kind", &f);
             buf_json_cstr(out, c->tail ? "tail_call" : "call", c->tail ? 9 : 4);
@@ -771,7 +777,7 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
 {
     if (limit == 0 || limit > AN_MAX_PAGE)
         return AN_ERR_ARGS;
-    if (!discover && G.e_type != 1
+    if (!discover && G.image_format == IMAGE_FMT_ELF && G.e_type != 1
         && emit_funcs_query_fast(out, cursor, limit, name, name_len))
         return AN_OK;
     ensure_funcs_loaded();

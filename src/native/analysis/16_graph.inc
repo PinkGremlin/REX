@@ -112,7 +112,7 @@ static int graph_mkdir_p(const char *path)
 static uint64_t graph_align8(uint64_t v);
 static int graph_write_all(int fd, const void *data, size_t n);
 
-#define FUNC_CACHE_VERSION 2
+#define FUNC_CACHE_VERSION 4
 
 typedef struct {
     char magic[8];

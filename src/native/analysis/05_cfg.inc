@@ -5,6 +5,7 @@ typedef struct {
     size_t count, cap;
     uint64_t *keys;
     size_t hcap;
+    int has_zero;
 } WorkList;
 
 static inline size_t va_hash_slot(uint64_t va, size_t cap)
@@ -19,6 +20,8 @@ static int wl_rehash(WorkList *w, size_t nc)
         return 0;
     for (size_t i = 0; i < w->count; ++i) {
         uint64_t v = w->items[i];
+        if (!v)
+            continue;
         size_t pos = va_hash_slot(v, nc);
         while (nk[pos]) pos = (pos + 1) & (nc - 1);
         nk[pos] = v;
@@ -31,6 +34,8 @@ static int wl_rehash(WorkList *w, size_t nc)
 
 static int wl_contains(const WorkList *w, uint64_t va)
 {
+    if (!va)
+        return w->has_zero;
     if (!w->keys) {
         for (size_t i = 0; i < w->count; ++i)
             if (w->items[i] == va)
@@ -78,9 +83,13 @@ static int wl_push(WorkList *w, uint64_t va)
         w->items = next;
         w->cap = nc;
     }
-    size_t pos = va_hash_slot(va, w->hcap);
-    while (w->keys[pos]) pos = (pos + 1) & (w->hcap - 1);
-    w->keys[pos] = va;
+    if (va) {
+        size_t pos = va_hash_slot(va, w->hcap);
+        while (w->keys[pos]) pos = (pos + 1) & (w->hcap - 1);
+        w->keys[pos] = va;
+    } else {
+        w->has_zero = 1;
+    }
     w->items[w->count++] = va;
     return 1;
 }
@@ -136,7 +145,7 @@ static void cfg_block_hash_put(CFG *cfg, uint64_t start, uint32_t idx)
 
 static int cfg_block_index(const CFG *cfg, uint64_t start)
 {
-    if (!cfg->block_hash_keys) {
+    if (!start || !cfg->block_hash_keys) {
         for (size_t i = 0; i < cfg->nblocks; ++i)
             if (cfg->blocks[i].start == start)
                 return (int)i;
@@ -504,7 +513,14 @@ static void jt_set_mem_desc(const cs_insn *ci, const cs_x86_op *op, RJtOp *o)
 {
     if (op->mem.base == X86_REG_RIP) {
         o->mem_base = JTM_RIP;
-        o->val = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+        uint64_t next = ci->address + ci->size;
+        o->val = next + (uint64_t)op->mem.disp;
+        uint64_t disp_off = ci->detail ? ci->detail->x86.encoding.disp_offset : 0;
+        uint64_t field = disp_off && disp_off + 4 <= ci->size
+            ? ci->address + disp_off : ci->size >= 4 ? next - 4 : next;
+        uint64_t resolved = 0;
+        if (etrel_rip_target(ci->address, field, next, &resolved))
+            o->val = resolved;
     } else if (op->mem.base == X86_REG_INVALID) {
         o->mem_base = JTM_ABS;
         o->val = (uint64_t)op->mem.disp;
@@ -940,7 +956,14 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
         if (index_reg < 0)
             return 0;
         if (op->mem.base == X86_REG_RIP) {
-            table_base = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+            uint64_t next = ci->address + ci->size;
+            table_base = next + (uint64_t)op->mem.disp;
+            uint64_t disp_off = ci->detail->x86.encoding.disp_offset;
+            uint64_t field = disp_off && disp_off + 4 <= ci->size
+                ? ci->address + disp_off : ci->size >= 4 ? next - 4 : next;
+            uint64_t resolved = 0;
+            if (etrel_rip_target(ci->address, field, next, &resolved))
+                table_base = resolved;
         } else if (op->mem.base == X86_REG_INVALID) {
             table_base = (uint64_t)op->mem.disp;
         } else {
@@ -982,6 +1005,9 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
                        : entry_size == 2 ? (uint64_t)rex_rd16(G.map + foff)
                        : entry_size == 4 ? (uint64_t)rex_rd32(G.map + foff)
                        : rex_rd64(G.map + foff);
+        uint64_t relocated = 0;
+        if (G.e_type == 1 && etrel_resolve_field_value(loc, &relocated))
+            entry = relocated;
         if (sign_extend) {
             if (entry_size == 1)
                 entry = (uint64_t)(int64_t)(int8_t)(uint8_t)entry;
@@ -1036,13 +1062,62 @@ static int insn_rip_mem_target(const cs_insn *insn, uint64_t *target)
     const cs_x86_op *op = &insn->detail->x86.operands[0];
     if (op->type != X86_OP_MEM || op->mem.base != X86_REG_RIP)
         return 0;
-    *target = (uint64_t)(insn->address + insn->size + (uint64_t)op->mem.disp);
+    uint64_t next = insn->address + insn->size;
+    *target = next + (uint64_t)op->mem.disp;
+    uint64_t disp_off = insn->detail->x86.encoding.disp_offset;
+    uint64_t field = disp_off && disp_off + 4 <= insn->size
+        ? insn->address + disp_off : insn->size >= 4 ? next - 4 : next;
+    uint64_t resolved = 0;
+    if (etrel_rip_target(insn->address, field, next, &resolved))
+        *target = resolved;
     return 1;
 }
 
 static int insn_is_call(const cs_insn *insn)
 {
     return insn->id == X86_INS_CALL || insn_has_group(insn, CS_GRP_CALL);
+}
+
+/* Known no-return imports. A call to one of these terminates the basic block
+   (no fallthrough), preventing cold error/assert code or neighbouring
+   functions from being parsed as reachable code. */
+static int cfg_noreturn_name(const uint8_t *nm, size_t nl)
+{
+    if (!nm || !nl)
+        return 0;
+    static const char *const names[] = {
+        "exit", "_exit", "_Exit", "abort", "quick_exit", "thrd_exit",
+        "pthread_exit", "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk",
+        "__stack_chk_fail", "__stack_chk_fail_local", "__chk_fail",
+        "__assert_fail", "__assert_perror_fail", "__fortify_fail",
+        "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume", "__forced_unwind",
+        "err", "errx", "verr", "verrx",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        size_t n = strlen(names[i]);
+        if (nl == n && memcmp(nm, names[i], n) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int cfg_target_is_noreturn(uint64_t target)
+{
+    /* An ordinary local symbol named "exit" is not ABI evidence. Avoid
+       scanning sections on every direct call; only exact import entries count. */
+    load_plts();
+    size_t lo = 0, hi = G.nplts;
+    if (!hi || target < G.plts[0].stub || target > G.plts[hi - 1].stub)
+        return 0;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.plts[mid].stub < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < G.nplts && G.plts[lo].stub == target
+        && cfg_noreturn_name(G.plts[lo].name, G.plts[lo].name_len);
 }
 
 static int insn_is_ret(const cs_insn *insn)
@@ -1531,7 +1606,14 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                     if (op->type == X86_OP_IMM) {
                         tgt = (uint64_t)op->imm;
                     } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
-                        tgt = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+                        uint64_t next = ci->address + ci->size;
+                        tgt = next + (uint64_t)op->mem.disp;
+                        uint64_t disp_off = ix->encoding.disp_offset;
+                        uint64_t field = disp_off && disp_off + 4 <= ci->size
+                            ? ci->address + disp_off : ci->size >= 4 ? next - 4 : next;
+                        uint64_t resolved = 0;
+                        if (etrel_rip_target(ci->address, field, next, &resolved))
+                            tgt = resolved;
                     }
                     if (!tgt || tgt == insn_va || !analyze_is_code_va(tgt))
                         continue;
@@ -1566,8 +1648,10 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
             if (ci_call) {
                 uint64_t target = 0;
                 int has_target = insn_imm_target(ci, &target);
+                int noreturn = 0;
                 if (has_target) {
                     cfg_add_call(cfg, insn_va, target, 1);
+                    noreturn = cfg_target_is_noreturn(target);
                 } else {
                     uint64_t got = 0;
                     const GotRel *gr = NULL;
@@ -1575,10 +1659,15 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                         gr = got_lookup(got);
                     if (gr) {
                         cfg_add_import_call(cfg, insn_va, got, gr->name, gr->name_len, 0);
+                        noreturn = cfg_noreturn_name(gr->name, gr->name_len);
                     } else {
                         cfg_add_call(cfg, insn_va, 0, 0);
                         cfg->has_indirect_call = 1;
                     }
+                }
+                if (noreturn) {
+                    stop_block = 1;
+                    break;
                 }
                 continue;
             }
@@ -1698,4 +1787,3 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
         cfg_attach_eh(cfg, start);
     return cfg->nblocks > 0;
 }
-

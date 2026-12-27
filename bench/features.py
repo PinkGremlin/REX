@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import json
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 REX = ROOT / "build/rex"
@@ -76,6 +77,21 @@ def make_fixtures(tmp):
     big_bin = Path(tmp) / "large_fixture"
     subprocess.run([clang, "-O0", "-o", str(big_bin), str(big_src)], check=True)
     paths["large_external"] = big_bin
+    macho = Path(tmp) / "fixture.macho.o"
+    cross = subprocess.run(
+        [clang, "-target", "x86_64-apple-macos11", "-O2", "-c",
+         str(src), "-o", str(macho)],
+        capture_output=True,
+    )
+    if cross.returncode == 0:
+        paths["macho"] = macho
+    apk = Path(tmp) / "fixture.apk"
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr("AndroidManifest.xml", "<manifest package='example.fixture'/>")
+        archive.writestr("resources.arsc", b"")
+        for i in range(2048):
+            archive.writestr(f"assets/entry-{i}.txt", b"fixture")
+    paths["apk"] = apk
     return paths
 
 
@@ -122,10 +138,23 @@ def main():
             target = str(fx["large_external"])
             add("analyze external fixture", ["analyze", target], args.slow_runs)
             add("funcs --discover external fixture", ["funcs", target, "--discover", "--limit", "16"], args.slow_runs)
+        if "macho" in fx:
+            target = str(fx["macho"])
+            add("detect Mach-O fixture", ["detect", target])
+            add("map Mach-O fixture", ["map", target, "--va", "0x0"])
+            add("disasm Mach-O fixture", ["disasm", target, "--va", "0x0", "--count", "16"])
+            add("decompile Mach-O fixture", ["decompile", target, "--va", "0x0"])
+        if "apk" in fx:
+            target = str(fx["apk"])
+            add("apk summary fixture", ["apk", target, "--limit", "16"])
+            add("zip resume fixture", ["zip", target, "--cursor", "1800", "--limit", "16"])
         print("| Benchmark | Median ms | Min ms | n |")
         print("|---|---:|---:|---:|")
         for name, med, mn, n in rows:
             print(f"| {name} | {med:.2f} | {mn:.2f} | {n} |")
+        slow = [name for name, med, _, _ in rows if med >= 150]
+        if slow:
+            raise SystemExit("150 ms median gate failed: " + ", ".join(slow))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

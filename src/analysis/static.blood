@@ -25,6 +25,8 @@ priv fn analysis_error(rc: i32) -> Rejected {
     if rc == -15 { return Rejected { code: "stale_preview", message: "preview token does not match the current file image or bytes" } }
     if rc == -16 { return Rejected { code: "destination_exists", message: "refusing to overwrite an existing output path" } }
     if rc == -17 { return Rejected { code: "patch_failed", message: "copy-only patch could not be applied and verified" } }
+    if rc == -18 { return Rejected { code: "invalid_format", message: "input does not match the requested format" } }
+    if rc == -19 { return Rejected { code: "unsupported_format", message: "the format or architecture is not supported by this analysis query" } }
     Rejected { code: "analysis_failed", message: "static analysis failed" }
 }
 
@@ -45,6 +47,32 @@ pub fn analysis_copy_text(len: u64) -> str needs { StaticAnalyzer } {
 
 pub fn analysis_write_native() -> i32 needs { StaticAnalyzer } {
     StaticAnalyzer.native_write()
+}
+
+pub fn read_code_image(path: str, query: ElfQuery) -> ElfAnswer needs { std.sys.Fs, X86Decoder, StaticAnalyzer } {
+    let (op, a, b) = match query {
+        .InspectNative => ("image-inspect", 0u64, 0u64),
+        .Map { va } => ("image-map", va, 0u64),
+        .MapOffset { offset } => ("image-map", offset, 1u64),
+        .DisassembleNative { va, count } => ("image-disasm", va, count),
+        _ => return read_elf(path, query),
+    }
+    let answer = read_elf(path, query)
+    if answer is .Failed { error } {
+        if error.code == "not_elf" || error.code == "truncated_header" {
+            return match analysis_native_len(op, path, a, b, 0, "") {
+                .Ok(len) => .NativeJson { len },
+                .Err(err) => {
+                    if err.code == "not_elf" || err.code == "truncated_header" {
+                        .Failed { error: error.clone() }
+                    } else {
+                        .Failed { error: err }
+                    }
+                },
+            }
+        }
+    }
+    move answer
 }
 
 pub fn analysis_json(op: str, path: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, name: str = "")

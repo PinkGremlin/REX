@@ -1251,6 +1251,22 @@ test "CFG recovers switch jump tables" {
         assert dec.stdout.contains("return 0xb;")
         assert dec.stdout.contains("return 0x16;")
         assert dec.stdout.contains("return 0x21;")
+
+        let shared = jump_table_elf()
+        shared.put_u32_le(0x148, 0xffffffd7)
+        let shared_path = dir.join("shared.elf")?
+        std.sys.Fs.write(shared_path, std.bytes.Bytes.into_vec(move shared))?
+        let grouped = run_rex(["decompile", shared_path, "--va", "0x400000"])?
+        assert grouped.status == .Code(0) && !grouped.stdout.contains("goto ")
+        let lines = std.json.Cursor.new(grouped.stdout).field("lines")?
+        let previous = ""
+        let adjacent = false
+        while lines.next_elem()? is .Some(line) {
+            let text = line.field("text")?.as_str()?.trim()
+            if previous == "case 0:" && text == "case 2:" { adjacent = true }
+            previous = text.clone()
+        }
+        assert adjacent
     }
 }
 
@@ -1267,7 +1283,9 @@ test "compiled C fixture exposes debug lines, DWARF types and pseudocode" {
         source.push_str("struct Point gp = { 1, 2, \"abc\" };\n")
         source.push_str("enum Color gc = GREEN;\n")
         source.push_str("int use(struct Point *p) { return p->x + (int)p->y + p->name[0] + (int)gc; }\n")
-        source.push_str("int main(void) { return use(&gp); }\n")
+        source.push_str("double fp(double a, double b) { return a * 2.5 + b; }\n")
+        source.push_str("int pick(int x, int y) { return x > 3 ? y : 9; }\n")
+        source.push_str("int main(void) { return use(&gp) + (int)fp(1, 2) + pick(2, 5); }\n")
         std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
         let cc = std.sys.command("clang")
         cc.args = ["-g", "-O1", "-o", bin.clone(), src.clone()]
@@ -1329,6 +1347,22 @@ test "compiled C fixture exposes debug lines, DWARF types and pseudocode" {
         assert dec.stdout.contains("p->name[0]")
         assert dec.stdout.contains(" + gc;")
         assert dec.stdout.contains("return ")
+
+        let fp_funcs = run_rex(["funcs", bin.clone(), "--name", "fp"])?
+        let fp_addr = std.json.Cursor.new(fp_funcs.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let fp_dec = run_rex(["decompile", bin.clone(), "--va", fp_addr])?
+        assert fp_dec.status == .Code(0) && fp_dec.stderr.is_empty()
+        assert fp_dec.stdout.contains("\"signature\":\"double fp(double a, double b)\"")
+        assert fp_dec.stdout.contains("return a * ")
+        assert fp_dec.stdout.contains("0x2008") && fp_dec.stdout.contains(" + b;")
+        assert !fp_dec.stdout.contains("unsupported: movsd")
+
+        let pick_funcs = run_rex(["funcs", bin, "--name", "pick"])?
+        let pick_addr = std.json.Cursor.new(pick_funcs.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let pick_dec = run_rex(["decompile", dir.join("fixture")?, "--va", pick_addr])?
+        assert pick_dec.status == .Code(0) && pick_dec.stderr.is_empty()
+        assert pick_dec.stdout.contains(") ? (y) : (0x9);")
+        assert pick_dec.stdout.contains("return (")
     }
 }
 
@@ -3325,5 +3359,474 @@ test "P4 workflow diff patch emu debug annotations cache and query work" {
         assert q.status == .Code(0) && q.stdout.contains("\"format\":\"ELF64\"")
         let badq = run_rex(["query", "patch-apply", bin])?
         assert badq.status == .Code(2)
+    }
+}
+
+@tag("integration")
+test "CET PLT stubs point at entry and decompiler preserves the guard check" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-cet")?
+        defer dir.close_quiet()
+        let src = dir.join("cet.c")?
+        let bin = dir.join("cet")?
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("#include <stdio.h>\n#include <string.h>\n")
+        sb.push_str("int guard(int x, const char *s) { char buf[64]; strcpy(buf, s); if (x < 0) return -1; printf(\"%d %s\\n\", x, buf); return (int)strlen(buf); }\n")
+        sb.push_str("int tail(int x, const char *s) { return guard(x, s); }\n")
+        sb.push_str("int main(int argc, char **argv) { return guard(argc, argv[0]) + tail(argc, argv[0]); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move sb))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", "-fcf-protection=branch", "-fstack-protector-all", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let plt = run_rex(["plt", bin.clone(), "--limit", "8"])?
+        assert plt.status == .Code(0) && plt.stderr.is_empty()
+        let pj = std.json.Cursor.new(plt.stdout)
+        let stub = pj.field("items")?.index(0)?.field("stub")?.as_str()?.clone()
+        assert stub.starts_with("0x")
+        let pbytes = run_rex(["bytes", bin.clone(), "--va", stub, "--length", "4"])?
+        assert pbytes.status == .Code(0) && pbytes.stderr.is_empty()
+        assert pbytes.stdout.contains("f30f1efa") || pbytes.stdout.contains("\"hex\":\"ff25")
+
+        let fq = run_rex(["funcs", bin.clone(), "--name", "guard"])?
+        assert fq.status == .Code(0) && fq.stderr.is_empty()
+        let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let dec = run_rex(["decompile", bin.clone(), "--va", va])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        assert dec.stdout.contains("guard(")
+        assert !dec.stdout.contains("__stack_chk_fail")
+        assert dec.stdout.contains("__readfsqword(0x28)")
+    }
+}
+
+@tag("integration")
+test "decompiler carries diamond values and marks unlifted machine operations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-lift")?
+        defer dir.close_quiet()
+        let asm = r#".text
+.globl pick
+.type pick,@function
+pick:
+    test %edi,%edi
+    je .Lzero
+    mov $7,%eax
+    jmp .Ldone
+.Lzero:
+    mov $9,%eax
+.Ldone:
+    ret
+.size pick,.-pick
+.globl zero_then_set
+.type zero_then_set,@function
+zero_then_set:
+    xor %eax,%eax
+    test %edi,%edi
+    sete %al
+    lea 7(%rax,%rax),%eax
+    ret
+.size zero_then_set,.-zero_then_set
+.globl machine_ops
+.type machine_ops,@function
+machine_ops:
+    std
+    rep stosq
+    cld
+    lock incq (%rsi)
+    xchgq %rax,(%rsi)
+    fld1
+    fstp %st(0)
+    ret
+.size machine_ops,.-machine_ops
+.text
+.globl shared_table
+.type shared_table,@function
+shared_table:
+    mov $-1,%eax
+    cmp $3,%edi
+    ja .Lret
+    mov %edi,%eax
+    lea .Ltable(%rip),%rcx
+    movzbl (%rax,%rcx),%eax
+.Lret:
+    ret
+.size shared_table,.-shared_table
+.section .rodata
+.Ltable:
+    .byte 11,23,33,43
+.text
+.globl int_ops
+.type int_ops,@function
+int_ops:
+    mov $7,%eax
+    xor %edx,%edx
+    div %edi
+    btc $3,%rax
+    ret
+.size int_ops,.-int_ops
+"#
+        let source = dir.join("lift.s")?
+        let object = dir.join("lift.o")?
+        std.sys.write_text(source, asm)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-c", source, "-o", object.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert built.status == .Code(0)
+        let fq = run_rex(["funcs", object.clone(), "--name", "pick"])?
+        let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let dec = run_rex(["decompile", object.clone(), "--va", va])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        assert dec.stdout.contains("join_") && dec.stdout.contains(" = 0x7;") && dec.stdout.contains(" = 0x9;")
+        assert dec.stdout.contains("return join_") && !dec.stdout.contains("return rax;")
+        assert dec.stdout.contains("\"synthetic\":true")
+
+        let sq = run_rex(["funcs", object.clone(), "--name", "zero_then_set"])?
+        let sva = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let set = run_rex(["decompile", object.clone(), "--va", sva])?
+        assert set.status == .Code(0) && set.stdout.contains(") ? 1 : 0;")
+        assert set.stdout.contains("return tmp_") && !set.stdout.contains("return rax")
+
+        let oq = run_rex(["funcs", object.clone(), "--name", "machine_ops"])?
+        let ova = std.json.Cursor.new(oq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let ops = run_rex(["decompile", object.clone(), "--va", ova])?
+        assert ops.status == .Code(0) && ops.stderr.is_empty()
+        assert ops.stdout.contains("unsupported: rep stosq") && !ops.stdout.contains("__builtin_memset")
+        assert ops.stdout.contains("unsupported: lock inc") && ops.stdout.contains("unsupported: xchg")
+        assert ops.stdout.contains("unsupported: fld1") && ops.stdout.contains("unsupported: fstp")
+
+        let secs = run_rex(["sections", object.clone()])?
+        let sec_items = std.json.Cursor.new(secs.stdout).field("items")?
+        let rova = ""
+        while sec_items.next_elem()? is .Some(row) {
+            if row.field("name")?.as_str()? == ".rodata" {
+                rova = row.field("va")?.as_str()?.clone()
+            }
+        }
+        assert !rova.is_empty()
+        let tq = run_rex(["funcs", object.clone(), "--name", "shared_table"])?
+        let tva = std.json.Cursor.new(tq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let table = run_rex(["decompile", object.clone(), "--va", tva])?
+        assert table.status == .Code(0) && table.stderr.is_empty()
+        assert table.stdout.contains("if ((u64)((i32)(rdi)) > (u64)(0x3)) return 0xffffffff;")
+        assert table.stdout.contains("*(u8*)") && table.stdout.contains(rova)
+        assert !table.stdout.contains("goto *") && !table.stdout.contains("return rax;")
+
+        let iq = run_rex(["funcs", object.clone(), "--name", "int_ops"])?
+        let iva = std.json.Cursor.new(iq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let iops = run_rex(["decompile", object, "--va", iva])?
+        assert iops.status == .Code(0) && iops.stderr.is_empty()
+        assert iops.stdout.contains(" / ") && iops.stdout.contains(" ^ 0x1 << 0x3")
+        assert iops.stdout.contains("\"signature\":\"u64 int_ops(u32 rdi)\"")
+        assert !iops.stdout.contains("unsupported:")
+    }
+}
+
+@tag("integration")
+test "multi-format readers cover PE, Mach-O, APK, DEX, Java and WASM" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-formats")?
+        defer dir.close_quiet()
+        let script = r#"import sys,struct,zipfile,pathlib
+d=pathlib.Path(sys.argv[1])
+# minimal PE32+ x86-64 executable with one .text function returning 7
+buf=bytearray(0x400)
+buf[0:2]=b'MZ'; struct.pack_into('<I',buf,0x3c,0x80); buf[0x80:0x84]=b'PE\0\0'
+struct.pack_into('<HHIIIHH',buf,0x84,0x8664,1,0,0,0,0xF0,0x22)
+opt=0x98; struct.pack_into('<H',buf,opt,0x20b); struct.pack_into('<I',buf,opt+16,0x1000)
+struct.pack_into('<Q',buf,opt+24,0x140000000); struct.pack_into('<I',buf,opt+32,0x1000)
+struct.pack_into('<I',buf,opt+36,0x200); struct.pack_into('<I',buf,opt+56,0x2000)
+struct.pack_into('<I',buf,opt+60,0x200); struct.pack_into('<H',buf,opt+68,3)
+struct.pack_into('<H',buf,opt+70,0x140); struct.pack_into('<Q',buf,opt+72,0x100000)
+struct.pack_into('<Q',buf,opt+80,0x1000); struct.pack_into('<Q',buf,opt+88,0x100000)
+struct.pack_into('<Q',buf,opt+96,0x1000); struct.pack_into('<I',buf,opt+108,16)
+sec=0x188; buf[sec:sec+5]=b'.text'; struct.pack_into('<IIII',buf,sec+8,0x240,0x1000,0x200,0x200)
+struct.pack_into('<I',buf,sec+36,0x60000020); buf[0x200:0x206]=bytes([0xb8,7,0,0,0,0xc3])
+(d/'minpe.exe').write_bytes(buf)
+pe32=bytearray(buf)
+struct.pack_into('<H',pe32,0x84,0x14c); struct.pack_into('<H',pe32,opt,0x10b)
+(d/'minpe32.exe').write_bytes(pe32)
+(d/'shortpe.exe').write_bytes(buf[:0x205])
+(d/'thin.macho').write_bytes(struct.pack('<IIIIIIII',0xfeedfacf,0x01000007,3,2,0,0,0,0))
+# Executable segment with one instruction section and one data section. The
+# data intentionally ends in an incomplete opcode; analyze must not decode it.
+cmdsz=72+2*80
+cmdbytes=cmdsz+24+16
+textoff=32+cmdbytes
+code=b'\xb8\x07\0\0\0\xc3\xb8\x09\0\0\0\xc3'
+dataoff=textoff+len(code)
+symoff=dataoff+1
+strings=b'\0_first\0_second\0_not_code\0'
+stroff=symoff+3*16
+startoff=stroff+len(strings)
+header=struct.pack('<IIIIIIII',0xfeedfacf,0x01000007,3,1,3,cmdbytes,0,0)
+seg=struct.pack('<II16sQQQQIIII',0x19,cmdsz,b'__TEXT',0,13,textoff,13,7,5,2,0)
+def msect(name,addr,size,off,flags):
+ return struct.pack('<16s16sQQIIIIIIII',name,b'__TEXT',addr,size,off,0,0,0,flags,0,0,0)
+seg+=msect(b'__text',0,len(code),textoff,0x80000400)+msect(b'__const',12,1,dataoff,0)
+symcmd=struct.pack('<IIIIII',2,24,symoff,3,stroff,len(strings))
+startcmd=struct.pack('<IIII',0x26,16,startoff,2)
+def nlist(name,section,va):
+ return struct.pack('<IBBHQ',strings.index(name),0x0f,section,0,va)
+syms=nlist(b'_first',1,0)+nlist(b'_second',1,6)+nlist(b'_not_code',2,12)
+macho=header+seg+symcmd+startcmd+code+b'\x0f'+syms+strings+b'\x06\0'
+(d/'text.o').write_bytes(macho)
+(d/'badcmd.o').write_bytes(macho[:36]+struct.pack('<I',cmdsz+8)+macho[40:])
+(d/'empty-fat.macho').write_bytes(b'\xca\xfe\xba\xbe\0\0\0\0')
+# Java class A
+cp=b'\x01\x00\x01A\x07\x00\x01'
+cls=b'\xca\xfe\xba\xbe'+struct.pack('>HHH',0,52,3)+cp+struct.pack('>HHHHHHH',0x21,2,0,0,0,0,0)
+(d/'A.class').write_bytes(cls)
+# WASM: () -> i32 returning 42 exported as f
+def uleb(n):
+ out=b''
+ while True:
+  b=n&0x7f; n>>=7
+  if n: out+=bytes([b|0x80])
+  else: out+=bytes([b]); return out
+def sec(i,p): return bytes([i])+uleb(len(p))+p
+w=b'\x00asm\x01\x00\x00\x00'+sec(1,uleb(1)+b'\x60'+uleb(0)+uleb(1)+b'\x7f')
+w+=sec(3,uleb(1)+uleb(0))+sec(7,uleb(1)+uleb(1)+b'f\x00\x00')+sec(10,uleb(1)+uleb(4)+uleb(0)+b'\x41'+uleb(42)+b'\x0b')
+(d/'m.wasm').write_bytes(w)
+# APK manifest binary XML
+els=[('manifest',[('package','com.t',3,'com.t'),('versionCode',None,0x10,7)]),
+ ('uses-sdk',[('minSdkVersion',None,0x10,21)]),
+ ('uses-permission',[('name','android.permission.CAMERA',3,'android.permission.CAMERA')])]
+strs=[]
+def add(s):
+ if s not in strs: strs.append(s)
+for en,attrs in els:
+ add(en)
+ for an,raw,dt,data in attrs:
+  add(an)
+  if isinstance(raw,str): add(raw)
+  if isinstance(data,str): add(data)
+sd=b''; offs=[]
+for s in strs:
+ b=s.encode(); offs.append(len(sd)); sd+=bytes([len(s),len(b)])+b+b'\0'
+pool_hdr=28; ss=pool_hdr+4*len(strs)
+pool=struct.pack('<HHI',1,pool_hdr,pool_hdr+4*len(strs)+len(sd))+struct.pack('<IIIII',len(strs),0,0x100,ss,0)+b''.join(struct.pack('<I',o) for o in offs)+sd
+def elem(name,attrs):
+ ei=strs.index(name); ab=b''
+ for an,raw,dt,data in attrs:
+  ai=strs.index(an); rv=0xffffffff if raw is None else (strs.index(raw) if isinstance(raw,str) else raw)
+  if isinstance(data,str): data=strs.index(data)
+  ab+=struct.pack('<IIIHBBI',0xffffffff,ai,rv,8,0,dt,data)
+ return struct.pack('<HHIII',0x0102,16,16+20+len(ab),1,0xffffffff)+struct.pack('<IIHHHHHH',0xffffffff,ei,20,20,len(attrs),0,0,0)+ab
+xb=pool+b''.join(elem(en,attrs) for en,attrs in els)
+xml=struct.pack('<HHI',3,8,8+len(xb))+xb
+(d/'AndroidManifest.xml').write_bytes(xml)
+# minimal DEX
+ds=['I','Lcom/t/A;','Ljava/lang/Object;','A.java','add']
+def a4(x): return (x+3)&~3
+off=0x70; sid=off; off+=4*len(ds); tid=a4(off); off=tid+12; pid=a4(off); off=pid+12
+fid=a4(off); off=fid; mid=a4(off); off=mid+8; cid=a4(off); off=cid+32; data=a4(off)
+sdb=b''; so=[]
+cur=data
+for s in ds:
+ so.append(cur+len(sdb)); sdb+=uleb(len(s))+s.encode()+b'\0'
+cur=data+len(sdb); par=a4(cur); tl=struct.pack('<IHH',2,0,0); cur=par+len(tl)
+cd=cur; cdata=uleb(0)+uleb(0)+uleb(0)+uleb(1)+uleb(0)+uleb(1)+uleb(0)
+total=cur+len(cdata); db=bytearray(total); db[:8]=b'dex\n035\0'
+def w32(o,v): db[o:o+4]=struct.pack('<I',v)
+def w16(o,v): db[o:o+2]=struct.pack('<H',v)
+w32(32,total); w32(36,0x70); w32(40,0x12345678); w32(56,len(ds)); w32(60,sid)
+w32(64,3); w32(68,tid); w32(72,1); w32(76,pid); w32(80,0); w32(84,0)
+w32(88,1); w32(92,mid); w32(96,1); w32(100,cid); w32(104,total-data); w32(108,data)
+for i,o in enumerate(so): w32(sid+4*i,o)
+w32(tid,0); w32(tid+4,1); w32(tid+8,2); w32(pid,0); w32(pid+4,0); w32(pid+8,par)
+w16(mid,1); w16(mid+2,0); w32(mid+4,4)
+w32(cid,1); w32(cid+4,1); w32(cid+8,2); w32(cid+12,0); w32(cid+16,3); w32(cid+20,0); w32(cid+24,cd); w32(cid+28,0)
+db[data:data+len(sdb)]=sdb; db[par:par+len(tl)]=tl; db[cd:cd+len(cdata)]=cdata
+(d/'classes.dex').write_bytes(db)
+with zipfile.ZipFile(d/'app.apk','w',zipfile.ZIP_DEFLATED) as z:
+ z.writestr('AndroidManifest.xml',xml); z.writestr('classes.dex',bytes(db))
+ z.writestr('lib/arm64-v8a/libx.so',b'\x7fELF'+b'\0'*60)
+archive=bytearray((d/'app.apk').read_bytes())
+struct.pack_into('<HH',archive,len(archive)-14,4,4)
+(d/'short-directory.apk').write_bytes(archive)
+# Minimal ZIP64 catalog with one more entry than the scan budget. Entries
+# have no readable payloads; this fixture exercises central-directory paging.
+entry=bytearray(47)
+struct.pack_into('<I',entry,0,0x02014b50)
+struct.pack_into('<H',entry,28,1)
+entry[46]=ord('a')
+central=bytes(entry)*65537
+z64=struct.pack('<IQHHIIQQQQ',0x06064b50,44,45,45,0,0,65537,65537,len(central),0)
+loc=struct.pack('<IIQI',0x07064b50,0,len(central),1)
+eocd=struct.pack('<IHHHHIIH',0x06054b50,0,0,65535,65535,len(central),0,0)
+(d/'large.zip').write_bytes(central+z64+loc+eocd)
+(d/'raw.bin').write_bytes(b'not a binary format at all')"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+
+        let dpe = run_rex(["detect", dir.join("minpe.exe")?])?
+        assert dpe.status == .Code(0) && dpe.stderr.is_empty()
+        assert dpe.stdout.contains("\"format\":\"PE32+\"") && dpe.stdout.contains("\"engine_supported\":true")
+        let pe = run_rex(["pe", dir.join("minpe.exe")?, "--limit", "4"])?
+        assert pe.status == .Code(0) && pe.stderr.is_empty()
+        assert pe.stdout.contains("\"format\":\"PE32+\"") && pe.stdout.contains("\"aslr\":true")
+        assert pe.stdout.contains("\"name\":\".text\"")
+        let pdec = run_rex(["decompile", dir.join("minpe.exe")?, "--va", "0x140001000"])?
+        assert pdec.status == .Code(0) && pdec.stderr.is_empty()
+        assert pdec.stdout.contains("return 0x7;")
+        let pem = run_rex(["map", dir.join("minpe.exe")?, "--va", "0x140001200"])?
+        assert pem.status == .Code(0) && pem.stdout.contains("\"kind\":\"zero_fill\"")
+        let ped = run_rex(["disasm", dir.join("minpe.exe")?, "--va", "0x140001000", "--count", "2"])?
+        assert ped.status == .Code(0) && ped.stdout.contains("\"bytes\":\"b807000000\"")
+        let nope = run_rex(["summary", dir.join("minpe.exe")?])?
+        assert nope.status == .Code(1) && nope.stderr.contains("\"code\":\"unsupported_format\"")
+        let pe32 = run_rex(["detect", dir.join("minpe32.exe")?])?
+        assert pe32.status == .Code(0) && pe32.stdout.contains("\"format\":\"PE32\"")
+        assert pe32.stdout.contains("\"engine_supported\":false")
+        let no32 = run_rex(["decompile", dir.join("minpe32.exe")?, "--va", "0x401000"])?
+        assert no32.status == .Code(1) && no32.stderr.contains("\"code\":\"unsupported_format\"")
+        let shortpe = run_rex(["detect", dir.join("shortpe.exe")?])?
+        assert shortpe.status == .Code(0) && shortpe.stdout.contains("\"engine_supported\":false")
+
+        let dm = run_rex(["detect", dir.join("thin.macho")?])?
+        assert dm.status == .Code(0) && dm.stdout.contains("\"format\":\"Mach-O\"")
+        assert dm.stdout.contains("\"engine_supported\":false")
+        let mo = run_rex(["macho", dir.join("thin.macho")?])?
+        assert mo.status == .Code(0) && mo.stderr.is_empty()
+        assert mo.stdout.contains("\"magic\":\"MH_MAGIC_64\"") && mo.stdout.contains("\"filetype\":\"execute\"")
+
+        let object = dir.join("text.o")?
+        let md = run_rex(["detect", object.clone()])?
+        assert md.status == .Code(0) && md.stdout.contains("\"engine_supported\":true")
+        let meta = run_rex(["macho", object.clone()])?
+        assert meta.status == .Code(0)
+        let header = run_rex(["inspect", object.clone()])?
+        assert header.status == .Code(0) && header.stdout.contains("\"format\":\"Mach-O\"")
+        let mapped = run_rex(["map", object.clone(), "--va", "0x0"])?
+        assert mapped.status == .Code(0) && mapped.stdout.contains("\"kind\":\"file_backed\"")
+        let off = std.json.Cursor.new(mapped.stdout).field("file_offset")?.as_str()?.clone()
+        let inverse = run_rex(["map", object.clone(), "--offset", off])?
+        assert inverse.status == .Code(0) && inverse.stdout.contains("\"va\":\"0x0\"")
+        let dis = run_rex(["disasm", object.clone(), "--va", "0x0", "--count", "2"])?
+        assert dis.status == .Code(0) && dis.stdout.contains("\"bytes\":\"b807000000\"")
+        assert dis.stdout.contains("\"mnemonic\":\"ret\"") && dis.stdout.contains("\"next_va\":\"0x6\"")
+        let funcs = run_rex(["funcs", object.clone(), "--limit", "1"])?
+        assert funcs.status == .Code(0)
+        let page = std.json.Cursor.new(funcs.stdout)
+        assert page.field("items")?.index(0)?.field("addr")?.as_str()? == "0x0"
+        assert page.field("items")?.index(0)?.field("name")?.as_str()? == "first"
+        let next = page.field("next_cursor")?.as_str()?.clone()
+        assert next == "0x6"
+        let funcs2 = run_rex(["funcs", object.clone(), "--limit", "1", "--cursor", next])?
+        assert funcs2.status == .Code(0) && funcs2.stdout.contains("\"name\":\"second\"")
+        assert funcs2.stdout.contains("\"function_starts\"") && funcs2.stdout.contains("\"stop_reason\":\"end\"")
+        let mdec = run_rex(["decompile", object.clone(), "--va", "0x0"])?
+        assert mdec.status == .Code(0) && mdec.stdout.contains("first(") && mdec.stdout.contains("return 0x7;")
+        let coverage = run_rex(["analyze", object.clone()])?
+        assert coverage.status == .Code(0)
+        assert coverage.stdout.contains("\"exec_sections\":1") && coverage.stdout.contains("\"decoded_bytes\":\"0xc\"")
+        assert coverage.stdout.contains("\"decoder_error\":false")
+        let malformed = dir.join("badcmd.o")?
+        let bad_detect = run_rex(["detect", malformed.clone()])?
+        assert bad_detect.status == .Code(0) && bad_detect.stdout.contains("\"engine_supported\":false")
+        let bad_macho = run_rex(["analyze", malformed])?
+        assert bad_macho.status == .Code(1) && bad_macho.stderr.contains("\"code\":\"invalid_format\"")
+        let bad_fat = run_rex(["macho", dir.join("empty-fat.macho")?])?
+        assert bad_fat.status == .Code(1) && bad_fat.stderr.contains("\"code\":\"invalid_format\"")
+
+        let encoded = std.json.encode(object)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"detect_format\",\"arguments\":{\"path\":$encoded}", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"macho_info\",\"arguments\":{\"path\":$encoded}", true))
+        wire.push(frame(4, "tools/call", "\"name\":\"list_functions\",\"arguments\":{\"path\":$encoded,\"limit\":1}", true))
+        wire.push(frame(5, "tools/call", "\"name\":\"decompile\",\"arguments\":{\"path\":$encoded,\"va\":\"0x0\"}", true))
+        wire.push(frame(6, "tools/call", "\"name\":\"inspect\",\"arguments\":{\"path\":$encoded}", true))
+        wire.push(frame(7, "tools/call", "\"name\":\"map_address\",\"arguments\":{\"path\":$encoded,\"va\":\"0x0\"}", true))
+        wire.push(frame(8, "tools/call", "\"name\":\"disassemble\",\"arguments\":{\"path\":$encoded,\"va\":\"0x0\",\"count\":2}", true))
+        let response = mcp_exchange(wire)?
+        assert response.status == .Code(0) && response.stderr.is_empty()
+        let replies: u64 = 0
+        for line in response.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id < 2 || id > 8 { continue }
+            let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+            let expected = match id {
+                2 => md.stdout.trim(),
+                3 => meta.stdout.trim(),
+                4 => funcs.stdout.trim(),
+                5 => mdec.stdout.trim(),
+                6 => header.stdout.trim(),
+                7 => mapped.stdout.trim(),
+                _ => dis.stdout.trim(),
+            }
+            assert payload == expected
+            replies += 1
+        }
+        assert replies == 7
+
+        let dj = run_rex(["detect", dir.join("A.class")?])?
+        assert dj.status == .Code(0) && dj.stdout.contains("\"format\":\"JavaClass\"")
+        let jc = run_rex(["class", dir.join("A.class")?])?
+        assert jc.status == .Code(0) && jc.stderr.is_empty()
+        assert jc.stdout.contains("\"this_class\":\"A\"") && jc.stdout.contains("\"major_version\":52")
+
+        let wm = run_rex(["wasm", dir.join("m.wasm")?])?
+        assert wm.status == .Code(0) && wm.stderr.is_empty()
+        assert wm.stdout.contains("\"exports_total\":1") && wm.stdout.contains("\"name\":\"f\"")
+        assert wm.stdout.contains("\"body_size\":\"0x4\"")
+
+        let dx = run_rex(["dex", dir.join("classes.dex")?])?
+        assert dx.status == .Code(0) && dx.stderr.is_empty()
+        assert dx.stdout.contains("\"descriptor\":\"Lcom/t/A;\"")
+        assert dx.stdout.contains("\"name\":\"add\"") && dx.stdout.contains("\"proto\":\"(II)I\"")
+
+        let ap = run_rex(["apk", dir.join("app.apk")?, "--limit", "2"])?
+        assert ap.status == .Code(0) && ap.stderr.is_empty()
+        assert ap.stdout.contains("\"format\":\"APK\"") && ap.stdout.contains("\"package\":\"com.t\"")
+        assert ap.stdout.contains("\"version_code\":7") && ap.stdout.contains("\"min_sdk\":21")
+        assert ap.stdout.contains("\"android.permission.CAMERA\"")
+        assert ap.stdout.contains("\"dex_classes\":1") && ap.stdout.contains("\"abi\":\"arm64-v8a\"")
+        assert ap.stdout.contains("\"entries_truncated\":true")
+        let ap2 = run_rex(["apk", dir.join("app.apk")?, "--cursor", "2", "--limit", "2"])?
+        assert ap2.status == .Code(0) && ap2.stdout.contains("\"entries_offset\":2")
+        let zq = run_rex(["zip", dir.join("app.apk")?, "--limit", "2"])?
+        assert zq.status == .Code(0) && zq.stdout.contains("\"format\":\"APK\"")
+        let broken = dir.join("short-directory.apk")?
+        let partial = run_rex(["apk", broken.clone()])?
+        assert partial.status == .Code(0) && partial.stdout.contains("\"summary_partial\":true")
+        assert partial.stdout.contains("\"stop_reason\":\"invalid_directory\"")
+        let partial_zip = run_rex(["zip", broken.clone()])?
+        assert partial_zip.status == .Code(0) && partial_zip.stdout.contains("\"entries_truncated\":true")
+        assert partial_zip.stdout.contains("\"stop_reason\":\"invalid_directory\"")
+        let too_far = run_rex(["zip", broken, "--cursor", "5"])?
+        assert too_far.status == .Code(1) && too_far.stderr.contains("\"code\":\"invalid_cursor\"")
+        let capped = run_rex(["zip", dir.join("large.zip")?, "--cursor", "65535", "--limit", "2"])?
+        assert capped.status == .Code(0) && capped.stdout.contains("\"entries_emitted\":1")
+        assert capped.stdout.contains("\"stop_reason\":\"scan_limit\"") && !capped.stdout.contains("\"next_cursor\"")
+
+        let apk_path = std.json.encode(dir.join("app.apk")?)
+        let package_wire = frame(1, "server/discover", "", true)
+        package_wire.push(frame(2, "tools/call", "\"name\":\"apk_info\",\"arguments\":{\"path\":$apk_path,\"limit\":2}", true))
+        package_wire.push(frame(3, "tools/call", "\"name\":\"zip_entries\",\"arguments\":{\"path\":$apk_path,\"limit\":2}", true))
+        let package_mcp = mcp_exchange(package_wire)?
+        assert package_mcp.status == .Code(0) && package_mcp.stderr.is_empty()
+        let package_replies: u64 = 0
+        for line in package_mcp.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id != 2 && id != 3 { continue }
+            let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+            assert payload == (if id == 2 { ap.stdout.trim() } else { zq.stdout.trim() })
+            package_replies += 1
+        }
+        assert package_replies == 2
+
+        let bad = run_rex(["dex", dir.join("raw.bin")?])?
+        assert bad.status == .Code(1)
+        assert bad.stderr.contains("\"code\":\"invalid_format\"")
     }
 }

@@ -15,14 +15,21 @@ typedef struct {
     uint64_t *keys;
     size_t cap;
     size_t count;
+    int has_zero;
 } FuncAddrSet;
 
 static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
 {
+    if (!va) {
+        if (set->has_zero)
+            return 0;
+        set->has_zero = 1;
+        return 1;
+    }
     if (set->cap == 0) {
-        set->cap = 2048;
-        set->keys = calloc(set->cap, sizeof *set->keys);
+        set->keys = calloc(2048, sizeof *set->keys);
         if (!set->keys) return 0;
+        set->cap = 2048;
     }
     if ((set->count + 1) * 2 >= set->cap) {
         size_t nc = set->cap * 2;
@@ -106,7 +113,7 @@ static void func_add(RexFunc **arr, size_t *n, size_t *cap,
                      const uint8_t *name, size_t name_len,
                      uint16_t source, uint8_t binding, uint8_t sym_type)
 {
-    if (!start || !is_exec_va(start))
+    if ((!start && G.image_format != IMAGE_FMT_MACHO) || !is_exec_va(start))
         return;
     if (*n == *cap) {
         size_t nc = *cap ? *cap * 2 : 512;
@@ -581,6 +588,94 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
 static int func_cache_try_load(AnalyzeStats *stats_out);
 static void func_cache_save(const AnalyzeStats *st);
 
+static void collect_pe_functions(RexFunc **arr, size_t *n, size_t *cap)
+{
+    if (G.image_format != IMAGE_FMT_PE)
+        return;
+    /* PE32+ exception directory: every RUNTIME_FUNCTION provides exact
+       function bounds. */
+    uint32_t er = 0, es = 0;
+    if (pe_dir(PE_DIR_EXCEPTION, &er, &es)) {
+        uint64_t count = es / 12;
+        if (count > 65536) count = 65536;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t off = 0, avail = 0;
+            uint64_t row = er + i * 12;
+            if (row > UINT32_MAX || !pe_rva_to_file((uint32_t)row, &off, &avail) || avail < 12)
+                break;
+            const uint8_t *p = G.map + off;
+            uint32_t begin = rex_rd32(p);
+            uint32_t end = rex_rd32(p + 4);
+            if (!begin || end <= begin || end > G.pe_image_size
+                || end > UINT64_MAX - G.pe_image_base)
+                continue;
+            uint64_t va = G.pe_image_base + begin;
+            uint64_t eva = G.pe_image_base + end;
+            if (!pe_va_is_exec(va) || !va_to_file(va, NULL, &avail) || eva - va > avail)
+                continue;
+            const uint8_t *nm = NULL;
+            size_t nl = 0;
+            uint16_t src = FUNC_SRC_PDATA;
+            if (pe_export_name_for_va(va, &nm, &nl))
+                src |= FUNC_SRC_SYMBOL;
+            else {
+                nm = NULL;
+                nl = 0;
+            }
+            func_add(arr, n, cap, va, eva, nm, nl, src, 0, 0);
+        }
+    }
+    pe_build_exports();
+    for (size_t i = 0; i < G.npe_exports; ++i) {
+        if (pe_va_is_exec(G.pe_exports[i].va))
+            func_add(arr, n, cap, G.pe_exports[i].va, 0,
+                     G.pe_exports[i].name, G.pe_exports[i].name_len,
+                     FUNC_SRC_SYMBOL, 1, 2);
+    }
+    /* TLS callbacks run before the entry point. */
+    uint32_t tr = 0, ts = 0;
+    if (pe_dir(PE_DIR_TLS, &tr, &ts) && ts >= 40) {
+        uint64_t toff = 0, tavail = 0;
+        if (pe_rva_to_file(tr, &toff, &tavail) && tavail >= 40) {
+            uint64_t cb_va = rex_rd64(G.map + toff + 24);
+            if (cb_va >= G.pe_image_base) {
+                uint64_t cb_rva = cb_va - G.pe_image_base;
+                for (int i = 0; i < 32; ++i) {
+                    uint64_t off = 0, avail = 0;
+                    if (cb_rva > UINT32_MAX - (uint32_t)i * 8
+                        || !pe_rva_to_file((uint32_t)cb_rva + (uint32_t)i * 8, &off, &avail)
+                        || avail < 8)
+                        break;
+                    uint64_t fn = rex_rd64(G.map + off);
+                    if (!fn || fn == UINT64_MAX)
+                        break;
+                    if (fn >= G.pe_image_base)
+                        func_add(arr, n, cap, fn, 0, NULL, 0,
+                                 FUNC_SRC_ENTRY | FUNC_SRC_CALL, 0, 0);
+                }
+            }
+        }
+    }
+}
+
+static void collect_macho_functions(RexFunc **arr, size_t *n, size_t *cap)
+{
+    if (G.image_format != IMAGE_FMT_MACHO)
+        return;
+    for (size_t i = 0; i < G.npe_exports; ++i) {
+        const RexPeSym *s = &G.pe_exports[i];
+        func_add(arr, n, cap, s->va, 0, s->name, s->name_len,
+                 FUNC_SRC_SYMBOL, 1, 2);
+    }
+    for (size_t i = 0; i < G.nmacho_func_starts; ++i) {
+        uint64_t va = G.macho_func_starts[i];
+        const uint8_t *nm = NULL;
+        size_t nl = 0;
+        pe_export_name_for_va(va, &nm, &nl);
+        func_add(arr, n, cap, va, 0, nm, nl, FUNC_SRC_FUNCSTARTS, 0, 0);
+    }
+}
+
 static void ensure_funcs_loaded(void)
 {
     if (G.funcs_loaded)
@@ -593,6 +688,8 @@ static void ensure_funcs_loaded(void)
     load_plts();
 
     collect_symbol_functions(&arr, &n, &cap);
+    collect_pe_functions(&arr, &n, &cap);
+    collect_macho_functions(&arr, &n, &cap);
 
     ensure_fdes_loaded();
     if (G.fdes_valid) {
@@ -642,7 +739,8 @@ static void ensure_funcs_loaded(void)
     if (n > 0) {
         int has_func_seed = 0;
         for (size_t i = 0; i < n; ++i) {
-            if (arr[i].source & (FUNC_SRC_SYMBOL | FUNC_SRC_EH_FRAME)) {
+            if (arr[i].source & (FUNC_SRC_SYMBOL | FUNC_SRC_EH_FRAME | FUNC_SRC_PDATA
+                                 | FUNC_SRC_FUNCSTARTS)) {
                 has_func_seed = 1;
                 break;
             }
@@ -792,7 +890,7 @@ static int va_in_plt_section(uint64_t va)
 static int plt_name_for_va(uint64_t va, uint64_t *start_out, uint64_t *end_out,
                            const uint8_t **name, size_t *len)
 {
-    if (!va_in_plt_section(va))
+    if (G.image_format != IMAGE_FMT_MACHO && !va_in_plt_section(va))
         return 0;
     load_plts();
     for (size_t i = 0; i < G.nplts; ++i) {
@@ -868,6 +966,13 @@ static void ensure_functions_expanded(void);
 static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallback)
 {
     memset(out, 0, sizeof *out);
+    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO) {
+        size_t idx = 0;
+        if (func_find_containing(va, &idx) || func_find_exact(va, &idx)) {
+            *out = G.funcs[idx];
+            return 1;
+        }
+    }
     if (G.funcs_expanded) {
         size_t idx = 0;
         if (func_find_containing(va, &idx) || func_find_exact(va, &idx)) {
@@ -922,7 +1027,7 @@ static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallba
     if (have_eh) src |= FUNC_SRC_EH_FRAME;
     if (have_symbol) src |= FUNC_SRC_SYMBOL;
     if (have_plt) src |= FUNC_SRC_PLT;
-    if (start == G.e_entry) src |= FUNC_SRC_ENTRY;
+    if (G.e_entry && start == G.e_entry) src |= FUNC_SRC_ENTRY;
     if (!src) src = FUNC_SRC_ADDR;
     out->source = src;
     return 1;
@@ -1206,7 +1311,7 @@ static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t 
 
 static int analyze_is_code_va_slow(uint64_t va)
 {
-    if (!va)
+    if (!va && G.image_format != IMAGE_FMT_MACHO)
         return 0;
     if (!G.sec_loaded)
         load_sections();
@@ -1226,7 +1331,7 @@ static int analyze_is_code_va_slow(uint64_t va)
 
 static inline int analyze_is_code_va(uint64_t va)
 {
-    if (!va)
+    if (!va && G.image_format != IMAGE_FMT_MACHO)
         return 0;
     if (G.sec_loaded && G.sec_valid && G.secs && G.exec_range_count >= 0) {
         for (int i = 0; i < G.exec_range_count; ++i) {
@@ -1710,7 +1815,8 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
         }
         for (size_t i = 0; i < *n && qn < FUNC_QMAX; ++i) {
             const RexFunc *sf = &(*arr)[i];
-            if (sf->source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
+            if (sf->source & (FUNC_SRC_SYMBOL | FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY
+                              | FUNC_SRC_PLT | FUNC_SRC_PDATA | FUNC_SRC_FUNCSTARTS))
                 RECUR_PUSH(sf->addr);
             else if (fde_gap_needs_parse(sf))
                 RECUR_PUSH(sf->addr);
@@ -1967,4 +2073,3 @@ static void ensure_functions_expanded(void)
     expand_gap_functions(&st);
     G.funcs_expanded = 1;
 }
-

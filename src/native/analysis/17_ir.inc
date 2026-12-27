@@ -1,7 +1,12 @@
 /* Compact x86-64 IR, SSA-ish dataflow, types and pointer-argument recovery */
 
 #define IR_MAX_SLOTS 32
-#define IR_ARG_MASK ((1u << 5) | (1u << 4) | (1u << 3) | (1u << 2) | (1u << 8) | (1u << 9))
+static inline uint32_t ir_arg_mask(void)
+{
+    if (G.image_format == IMAGE_FMT_PE)
+        return (1u << 2) | (1u << 3) | (1u << 8) | (1u << 9);
+    return (1u << 5) | (1u << 4) | (1u << 3) | (1u << 2) | (1u << 8) | (1u << 9);
+}
 #define IR_MAX_DEF_USE 16384u
 
 typedef struct {
@@ -462,7 +467,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         for (uint8_t i = 0; i < x->op_count; ++i) {
             if (x->operands[i].type == X86_OP_MEM) {
                 uint32_t o = ir_mem_origins(s, &x->operands[i], 0);
-                *ptr_args |= (o & IR_ARG_MASK);
+                *ptr_args |= (o & ir_arg_mask());
             }
         }
     }
@@ -518,10 +523,10 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
             row->call_confidence = ICONF_EXACT;
         } else if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG
                    && op0_reg >= 0
-                   && (s->origins[op0_reg] & IR_ARG_MASK)
+                   && (s->origins[op0_reg] & ir_arg_mask())
                    && s->vdepth[op0_reg] == 2) {
             row->call_vtable_candidate = 1;
-            row->call_origin = s->origins[op0_reg] & IR_ARG_MASK;
+            row->call_origin = s->origins[op0_reg] & ir_arg_mask();
             row->call_slot = s->vslot[op0_reg];
         } else if (x->op_count >= 1 && x->operands[0].type == X86_OP_MEM) {
             const cs_x86_op *m = &x->operands[0];
@@ -560,17 +565,20 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                 } else {
                     row->call_confidence = ICONF_EXACT;
                 }
-            } else if (bi >= 0 && (s->origins[bi] & IR_ARG_MASK)
+            } else if (bi >= 0 && (s->origins[bi] & ir_arg_mask())
                        && s->vdepth[bi] == 1
                        && m->mem.index == X86_REG_INVALID) {
                 row->call_vtable_candidate = 1;
-                row->call_origin = s->origins[bi] & IR_ARG_MASK;
+                row->call_origin = s->origins[bi] & ir_arg_mask();
                 row->call_slot = s->vslot[bi] + (int32_t)m->mem.disp;
             }
         }
-        /* SysV caller-saved registers are clobbered; callee-saved survive. */
+        /* Caller-saved registers are clobbered; callee-saved survive.
+           Windows x64 additionally preserves rsi/rdi across calls. */
         for (int c = 0; c < 16; ++c) {
             if (c == 1 || c == 6 || c == 7 || c >= 12)
+                continue;
+            if (G.image_format == IMAGE_FMT_PE && (c == 4 || c == 5))
                 continue;
             ir_clear_reg(s, c);
             row->defs = (uint16_t)(row->defs | (1u << c));
@@ -667,7 +675,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                            && m->mem.base != X86_REG_RIP) {
                     bcanon = reg_canon_idx(m->mem.base);
                 }
-                if (bcanon >= 0 && (s->origins[bcanon] & IR_ARG_MASK)) {
+                if (bcanon >= 0 && (s->origins[bcanon] & ir_arg_mask())) {
                     if (s->vdepth[bcanon] == 0 && m->mem.disp == 0
                         && op0_width == 64) {
                         mdepth = 1;
@@ -690,7 +698,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
     if (is_mov && x->op_count >= 1 && x->operands[0].type == X86_OP_MEM) {
         const cs_x86_op *m = &x->operands[0];
         uint32_t o = ir_mem_origins(s, m, 0);
-        *ptr_args |= (o & IR_ARG_MASK);
+        *ptr_args |= (o & ir_arg_mask());
         uint8_t mw = ir_width_bits((uint8_t)m->size);
         if (m->mem.base == X86_REG_RBP && m->mem.index == X86_REG_INVALID
             && op1_type == X86_OP_REG) {
@@ -889,7 +897,7 @@ static void ir_full_pass(const CFG *cfg, IRState *ins, IRRow *rows,
                                         ir_width_bits((uint8_t)op->size));
                     else if (op->mem.index == X86_REG_INVALID) {
                         int bi2 = reg_canon_idx(op->mem.base);
-                        if (bi2 >= 0 && (st.origins[bi2] & IR_ARG_MASK)
+                        if (bi2 >= 0 && (st.origins[bi2] & ir_arg_mask())
                             && op->mem.disp != 0)
                             ir_collect_field(res, (int32_t)op->mem.disp);
                     }
@@ -1155,9 +1163,12 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
         }
     }
     buf_lit(out, ",\"pointer_args\":[");
-    static const int argv[6] = { 5, 4, 3, 2, 8, 9 };
+    static const int sysv_argv[6] = { 5, 4, 3, 2, 8, 9 };
+    static const int win_argv[4] = { 2, 3, 8, 9 };
+    const int *argv = G.image_format == IMAGE_FMT_PE ? win_argv : sysv_argv;
+    int argc_abi = G.image_format == IMAGE_FMT_PE ? 4 : 6;
     int af = 1;
-    for (int a = 0; a < 6; ++a) {
+    for (int a = 0; a < argc_abi; ++a) {
         int r = argv[a];
         if (!(ir.pointer_args_mask & (1u << r))) continue;
         if (!af) buf_ch(out, ',');

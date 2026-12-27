@@ -98,19 +98,135 @@ static int lookup_va_kind(uint64_t va, uint64_t *off_out, uint64_t *span_out)
     if (G.sec_valid && G.secs) {
         for (size_t i = 0; i < G.shnum; ++i) {
             const RexSec *s = &G.secs[i];
-            if (!(s->flags & 2) || s->type == 8 || s->type == 0)
+            if (!(s->flags & 2) || s->type == 0)
                 continue;
-            if (s->off > G.size || s->size > G.size - s->off)
-                continue;
-            if (va < s->addr || va - s->addr >= s->size)
+            if (va < s->addr)
                 continue;
             uint64_t rel = va - s->addr;
-            if (off_out) *off_out = s->off + rel;
-            if (span_out) *span_out = s->size - rel;
-            return AN_OK;
+            if (rel >= s->size) {
+                if (G.image_format == IMAGE_FMT_PE && rel - s->size < s->info)
+                    zero_found = 1;
+                continue;
+            }
+            if (s->type == 8) {
+                if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO)
+                    zero_found = 1;
+                continue;
+            }
+            if (s->off > G.size || s->size > G.size - s->off)
+                continue;
+            uint64_t mapped = s->off + rel;
+            if (file_found && off != mapped)
+                return AN_ERR_AMBIGUOUS;
+            file_found = 1;
+            off = mapped;
+            uint64_t available = s->size - rel;
+            if (!span || available < span)
+                span = available;
         }
     }
+    if (file_found) {
+        if (off_out) *off_out = off;
+        if (span_out) *span_out = span;
+        return AN_OK;
+    }
+    if (zero_found)
+        return AN_ERR_ZERO_FILL;
     return AN_ERR_UNMAPPED;
+}
+
+static void emit_image_mapping(Buf *out, uint64_t address, int by_offset)
+{
+    uint64_t mapped = 0, span = 0;
+    int rc = AN_ERR_UNMAPPED;
+    if (!by_offset) {
+        rc = lookup_va_kind(address, &mapped, &span);
+    } else {
+        for (size_t i = 0; i < G.shnum; ++i) {
+            const RexSec *s = &G.secs[i];
+            if (s->type != 1 || address < s->off || address - s->off >= s->size)
+                continue;
+            uint64_t rel = address - s->off;
+            uint64_t va = s->addr + rel;
+            if (rc == AN_OK && mapped != va) {
+                rc = AN_ERR_AMBIGUOUS;
+                break;
+            }
+            uint64_t available = s->size - rel;
+            if (rc != AN_OK || available < span)
+                span = available;
+            mapped = va;
+            rc = AN_OK;
+        }
+    }
+    buf_ch(out, '{');
+    int f = 1;
+    buf_dec_field(out, "schema_version", 1, &f);
+    buf_hex_field(out, by_offset ? "file_offset" : "va", address, &f);
+    const char *kind = rc == AN_OK ? "file_backed" : rc == AN_ERR_ZERO_FILL ? "zero_fill"
+                     : rc == AN_ERR_AMBIGUOUS ? "ambiguous" : "unmapped";
+    buf_key(out, "kind", &f);
+    buf_json_cstr(out, kind, strlen(kind));
+    if (rc == AN_OK) {
+        buf_hex_field(out, by_offset ? "va" : "file_offset", mapped, &f);
+        buf_hex_field(out, "span_bytes", span, &f);
+    }
+    buf_ch(out, '}');
+}
+
+static int emit_image_disassembly(Buf *out, uint64_t va, uint64_t count)
+{
+    if (!count || count > 128)
+        return AN_ERR_ARGS;
+    uint64_t off = 0, span = 0;
+    int rc = lookup_va_kind(va, &off, &span);
+    if (rc != AN_OK)
+        return rc;
+    if (!scan_ensure_handle())
+        return AN_ERR_OOM;
+    const uint8_t *p = G.map + off;
+    size_t left = (size_t)(span < count * 15 ? span : count * 15);
+    uint64_t next = va, rows = 0;
+    buf_lit(out, "{\"schema_version\":1,\"va\":\"");
+    buf_hex(out, va);
+    buf_lit(out, "\",\"instructions\":[");
+    while (rows < count && left) {
+        uint64_t start = next;
+        const uint8_t *bytes = p;
+        if (!cs_disasm_iter(G.scan_handle, &p, &left, &next, G.scan_insn)) {
+            if (cs_errno(G.scan_handle) != CS_ERR_OK) {
+                scan_reset_handle();
+                return AN_ERR_FORMAT;
+            }
+            break;
+        }
+        if (rows++) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int f = 1;
+        buf_hex_field(out, "va", start, &f);
+        buf_hex_field(out, "file_offset", off + (start - va), &f);
+        buf_key(out, "bytes", &f);
+        buf_ch(out, '"');
+        for (uint16_t i = 0; i < G.scan_insn->size; ++i) {
+            static const char hex[] = "0123456789abcdef";
+            buf_ch(out, hex[bytes[i] >> 4]);
+            buf_ch(out, hex[bytes[i] & 15]);
+        }
+        buf_ch(out, '"');
+        buf_key(out, "mnemonic", &f);
+        buf_json_cstr(out, G.scan_insn->mnemonic, strlen(G.scan_insn->mnemonic));
+        buf_key(out, "operands", &f);
+        buf_json_cstr(out, G.scan_insn->op_str, strlen(G.scan_insn->op_str));
+        buf_ch(out, '}');
+    }
+    buf_lit(out, "],\"next_va\":\"");
+    buf_hex(out, next);
+    buf_lit(out, "\",\"stop_reason\":");
+    const char *stop = rows == count ? "count_limit"
+                     : left ? "undecodable_or_truncated" : "file_backed_limit";
+    buf_json_cstr(out, stop, strlen(stop));
+    buf_ch(out, '}');
+    return AN_OK;
 }
 
 static int emit_bytes_query(Buf *out, uint64_t addr, uint64_t length, uint64_t mode)
@@ -141,8 +257,6 @@ static int emit_bytes_query(Buf *out, uint64_t addr, uint64_t length, uint64_t m
     buf_hex_field(out, "file_offset", off, &first);
     buf_dec_field(out, "length", n, &first);
     buf_bool_field(out, "truncated", n < length, &first);
-    const RexSec *sec = section_for_va(mode == 1 ? 0 : addr);
-    (void)sec;
     buf_key(out, "hex", &first);
     buf_ch(out, '"');
     static const char hx[] = "0123456789abcdef";

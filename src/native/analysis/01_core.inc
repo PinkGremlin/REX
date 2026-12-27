@@ -37,6 +37,8 @@ enum {
     AN_ERR_STALE = -15,
     AN_ERR_EXISTS = -16,
     AN_ERR_PATCH = -17,
+    AN_ERR_FORMAT = -18,
+    AN_ERR_UNSUPPORTED_FORMAT = -19,
 };
 
 #define AN_MAX_PAGE 4096u
@@ -493,6 +495,19 @@ typedef struct {
     size_t name_len;
 } GotRel;
 
+typedef struct {
+    uint64_t va;
+    const uint8_t *name;
+    size_t name_len;
+} RexPeSym;
+
+enum {
+    IMAGE_FMT_NONE = 0,
+    IMAGE_FMT_ELF = 1,
+    IMAGE_FMT_PE = 2,
+    IMAGE_FMT_MACHO = 3,
+};
+
 enum {
     FUNC_SRC_SYMBOL = 1,
     FUNC_SRC_EH_FRAME = 2,
@@ -506,6 +521,8 @@ enum {
     FUNC_SRC_DATA = 512,
     FUNC_SRC_VTABLE = 1024,
     FUNC_SRC_GO = 2048,
+    FUNC_SRC_PDATA = 4096,
+    FUNC_SRC_FUNCSTARTS = 8192,
 };
 
 typedef struct {
@@ -528,6 +545,17 @@ typedef struct {
     int64_t identity_ctime_nsec;
     char path[4096];
     size_t path_len;
+    int image_format;
+    uint64_t pe_image_base;
+    uint64_t pe_image_size;
+    uint32_t pe_data_dir[16][2];
+    uint32_t pe_ndirs;
+    char pe_sec_names[512 * 17];
+    RexPeSym *pe_exports;
+    size_t npe_exports, cappe_exports;
+    int pe_exports_loaded;
+    uint64_t *macho_func_starts;
+    size_t nmacho_func_starts, capmacho_func_starts;
 
     uint16_t e_type;
     uint16_t e_machine;
@@ -771,6 +799,20 @@ static void analysis_reset_indexes(void)
     G.sec_loaded = 0;
     G.sec_valid = 0;
     G.exec_range_count = 0;
+    G.image_format = IMAGE_FMT_NONE;
+    free(G.pe_exports);
+    G.pe_exports = NULL;
+    G.npe_exports = 0;
+    G.cappe_exports = 0;
+    G.pe_exports_loaded = 0;
+    free(G.macho_func_starts);
+    G.macho_func_starts = NULL;
+    G.nmacho_func_starts = 0;
+    G.capmacho_func_starts = 0;
+    G.pe_image_base = 0;
+    G.pe_image_size = 0;
+    G.pe_ndirs = 0;
+    memset(G.pe_data_dir, 0, sizeof G.pe_data_dir);
 }
 
 static void analysis_close(void)
@@ -789,6 +831,9 @@ static int map_detail_error(int detail)
         return AN_ERR_NOT_REGULAR;
     return AN_ERR_IO;
 }
+
+static int pe_try_open_image(const uint8_t *map, uint64_t size);
+static int macho_try_open_image(const uint8_t *map, uint64_t size);
 
 static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_elf)
 {
@@ -843,6 +888,28 @@ static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_
             analysis_reset_indexes();
             int header = rex_validate_elf_header(map, size);
             if (header < 0) {
+                int pe_open = pe_try_open_image(map, size);
+                if (pe_open > 0) {
+                    G.image_format = IMAGE_FMT_PE;
+                    G.mapped = 1;
+                    return AN_OK;
+                }
+                if (pe_open < 0) {
+                    analysis_reset_indexes();
+                    G.mapped = 0;
+                    return pe_open;
+                }
+                int macho_open = macho_try_open_image(map, size);
+                if (macho_open > 0) {
+                    G.image_format = IMAGE_FMT_MACHO;
+                    G.mapped = 1;
+                    return AN_OK;
+                }
+                if (macho_open < 0) {
+                    analysis_reset_indexes();
+                    G.mapped = 0;
+                    return macho_open;
+                }
                 analysis_reset_indexes();
                 G.mapped = 0;
                 return header == -4 ? AN_ERR_TRUNCATED :
@@ -851,6 +918,7 @@ static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_
                        header == -7 ? AN_ERR_HEADER : AN_ERR_UNSUPPORTED;
             }
             const uint8_t *h = map;
+            G.image_format = IMAGE_FMT_ELF;
             G.e_type = rex_rd16(h + 16);
             G.e_machine = rex_rd16(h + 18);
             G.e_entry = rex_rd64(h + 24);
@@ -1466,6 +1534,145 @@ static int etrel_relocate_section_copy(const uint8_t *map, size_t map_size,
     return 1;
 }
 
+/* Resolve an x86-64 RIP-relative displacement in an ET_REL object. Linkers
+   patch these fields from .rela.text/.rel.text; the synthetic section map
+   otherwise sees only the placeholder zero. Kept bounded and invoked only
+   on ET_REL query paths. */
+static int etrel_rip_target(uint64_t insn_va, uint64_t field_va,
+                            uint64_t next_va, uint64_t *out)
+{
+    if (G.e_type != 1 || field_va > next_va)
+        return 0;
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return 0;
+    int target_idx = -1;
+    uint64_t roff_target = 0;
+    const RexSec *ts = NULL;
+    for (uint32_t i = 0; i < G.shnum; ++i) {
+        const RexSec *s = &G.secs[i];
+        if (!(s->flags & 2) || !(s->flags & 4) || s->type == 8 || s->size == 0)
+            continue;
+        if (insn_va >= s->addr && insn_va - s->addr < s->size
+            && field_va >= s->addr && field_va - s->addr < s->size) {
+            target_idx = (int)i;
+            roff_target = field_va - s->addr;
+            ts = s;
+            break;
+        }
+    }
+    if (!ts || target_idx < 0)
+        return 0;
+    for (uint32_t ri = 0; ri < G.shnum; ++ri) {
+        const RexSec *rs = &G.secs[ri];
+        if ((rs->type != 4 && rs->type != 9) || (int)rs->info != target_idx)
+            continue;
+        unsigned esz = rs->type == 4 ? 24 : 16;
+        if ((rs->entsize && rs->entsize != esz) || rs->off > G.size
+            || rs->size > G.size - rs->off)
+            continue;
+        uint64_t count = rs->size / esz;
+        if (count > 1000000) count = 1000000;
+        const RexSec *symsec = rs->link < G.shnum ? &G.secs[rs->link] : NULL;
+        if (!symsec || symsec->entsize != 24)
+            continue;
+        for (uint64_t k = 0; k < count; ++k) {
+            const uint8_t *ep = G.map + rs->off + k * esz;
+            if (rex_rd64(ep) != roff_target)
+                continue;
+            uint64_t rinfo = rex_rd64(ep + 8);
+            uint32_t rtype = (uint32_t)rinfo;
+            if (rtype != 2 && rtype != 4)
+                return 0; /* PC32 / PLT32 */
+            uint32_t sym = (uint32_t)(rinfo >> 32);
+            uint64_t S = 0;
+            if (!etrel_sym_value(G.map, G.size, G.secs, G.shnum, symsec, sym, &S))
+                return 0;
+            int64_t A = 0;
+            if (rs->type == 4) {
+                A = (int64_t)rex_rd64(ep + 16);
+            } else {
+                if (ts->off > G.size || ts->size > G.size - ts->off
+                    || roff_target > ts->size - 4)
+                    return 0;
+                A = etrel_load_signed(G.map + ts->off + roff_target, 4);
+            }
+            uint64_t value = S + (uint64_t)A + (next_va - field_va);
+            *out = value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Resolve a linker relocation covering an allocated data field in ET_REL.
+   Returns the relocated value (PC-relative result for PC32 fields). */
+static int etrel_resolve_field_value(uint64_t va, uint64_t *out)
+{
+    if (G.e_type != 1)
+        return 0;
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return 0;
+    for (uint32_t i = 0; i < G.shnum; ++i) {
+        const RexSec *ts = &G.secs[i];
+        if (!(ts->flags & 2) || ts->type == 8 || ts->size == 0
+            || va < ts->addr || va - ts->addr >= ts->size)
+            continue;
+        uint64_t roff_target = va - ts->addr;
+        for (uint32_t ri = 0; ri < G.shnum; ++ri) {
+            const RexSec *rs = &G.secs[ri];
+            if ((rs->type != 4 && rs->type != 9) || rs->info != i)
+                continue;
+            unsigned esz = rs->type == 4 ? 24 : 16;
+            if ((rs->entsize && rs->entsize != esz) || rs->off > G.size
+                || rs->size > G.size - rs->off)
+                continue;
+            uint64_t count = rs->size / esz;
+            if (count > 1000000) count = 1000000;
+            const RexSec *symsec = rs->link < G.shnum ? &G.secs[rs->link] : NULL;
+            if (!symsec || symsec->entsize != 24)
+                continue;
+            for (uint64_t k = 0; k < count; ++k) {
+                const uint8_t *ep = G.map + rs->off + k * esz;
+                if (rex_rd64(ep) != roff_target)
+                    continue;
+                uint64_t rinfo = rex_rd64(ep + 8);
+                uint32_t sym = (uint32_t)(rinfo >> 32);
+                uint32_t rtype = (uint32_t)rinfo;
+                uint64_t S = 0;
+                if (!etrel_sym_value(G.map, G.size, G.secs, G.shnum, symsec, sym, &S))
+                    return 0;
+                int64_t A = 0;
+                if (rs->type == 4) {
+                    A = (int64_t)rex_rd64(ep + 16);
+                } else {
+                    unsigned w = rtype == 1 ? 8 : (rtype == 14 || rtype == 15) ? 1
+                             : (rtype == 12 || rtype == 13) ? 2 : 4;
+                    if (ts->off > G.size || ts->size > G.size - ts->off
+                        || roff_target > ts->size - w)
+                        return 0;
+                    A = etrel_load_signed(G.map + ts->off + roff_target, w);
+                }
+                if (rtype == 2 || rtype == 4) {
+                    *out = S + (uint64_t)A - va;
+                    return 1;
+                }
+                if (rtype == 1) {
+                    *out = S + (uint64_t)A;
+                    return 1;
+                }
+                if (rtype == 10 || rtype == 11) {
+                    *out = (uint32_t)(S + (uint64_t)A);
+                    return 1;
+                }
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
 static RexDecompSec *dbg_decomp_find(const char *key)
 {
     for (size_t i = 0; i < G.ndecomp; ++i)
@@ -1937,6 +2144,8 @@ static int va_to_file_slow(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
     load_sections();
     if (!G.secs)
         return 0;
+    int found = 0;
+    uint64_t off = 0, span = 0;
     for (size_t i = 0; i < G.shnum; ++i) {
         const RexSec *s = &G.secs[i];
         if (!(s->flags & 2) || s->type == 8 || s->type == 0)
@@ -1946,13 +2155,19 @@ static int va_to_file_slow(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
         if (va < s->addr || va - s->addr >= s->size)
             continue;
         uint64_t rel = va - s->addr;
-        if (off_out)
-            *off_out = s->off + rel;
-        if (avail_out)
-            *avail_out = s->size - rel;
-        return 1;
+        uint64_t mapped = s->off + rel, available = s->size - rel;
+        if (found && mapped != off)
+            return 0;
+        off = mapped;
+        if (!found || available < span)
+            span = available;
+        found = 1;
     }
-    return 0;
+    if (found) {
+        if (off_out) *off_out = off;
+        if (avail_out) *avail_out = span;
+    }
+    return found;
 }
 
 static int off_to_va(uint64_t off, uint64_t *va_out)
@@ -1990,6 +2205,11 @@ static int read_u64_va(uint64_t va, uint64_t *out)
     if (!va_to_file(va, &off, &avail) || avail < 8)
         return 0;
     *out = rex_rd64(G.map + off);
+    if (G.e_type == 1) {
+        uint64_t resolved = 0;
+        if (etrel_resolve_field_value(va, &resolved))
+            *out = resolved;
+    }
     return 1;
 }
 
@@ -2007,4 +2227,3 @@ static void str_at(const uint8_t *base, size_t len, uint64_t off,
     *s = p;
     *n = l;
 }
-

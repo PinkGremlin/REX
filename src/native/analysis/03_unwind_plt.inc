@@ -1008,8 +1008,11 @@ static void load_plts(void)
     }
     qsort(rels, nrels, sizeof *rels, plt_rel_compare);
     /* Standard PLT entries are either `jmp [rip+disp32]` (ff 25) or
-       `endbr64; jmp [rip+disp32]` (f3 0f 1e fa ff 25). Scanning bytes avoids
-       Capstone setup and is sufficient for both .plt and .plt.sec/.plt.got. */
+       `endbr64; [bnd] jmp [rip+disp32]` (f3 0f 1e fa [f2] ff 25). The CET
+       BND prefix f2 emitted by modern binutils/lld sits between endbr64 and
+       the indirect jmp; skip it and record the entry start (endbr64), not
+       the jmp byte, so call targets resolve to the right stub name. Scanning
+       bytes avoids Capstone setup and covers .plt/.plt.sec/.plt.got. */
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *s = &G.secs[si];
         if (!(s->flags & 4) || s->size < 6 || s->off > G.size || s->size > G.size - s->off)
@@ -1019,13 +1022,19 @@ static void load_plts(void)
         const uint8_t *p = G.map + s->off;
         size_t n = (size_t)s->size;
         for (size_t i = 0; i + 6 <= n; ) {
-            size_t jmp = 0;
-            if (i + 10 <= n && p[i] == 0xf3 && p[i + 1] == 0x0f && p[i + 2] == 0x1e
-                && p[i + 3] == 0xfa && p[i + 4] == 0xff && p[i + 5] == 0x25)
-                jmp = i + 4;
-            else if (p[i] == 0xff && p[i + 1] == 0x25)
+            size_t jmp = n;
+            if (i + 9 <= n && p[i] == 0xf3 && p[i + 1] == 0x0f && p[i + 2] == 0x1e
+                && p[i + 3] == 0xfa) {
+                if (p[i + 4] == 0xf2 && p[i + 5] == 0xff && p[i + 6] == 0x25)
+                    jmp = i + 5;
+                else if (p[i + 4] == 0xff && p[i + 5] == 0x25)
+                    jmp = i + 4;
+            } else if (p[i] == 0xf2 && i + 7 <= n && p[i + 1] == 0xff && p[i + 2] == 0x25) {
+                jmp = i + 1;
+            } else if (p[i] == 0xff && p[i + 1] == 0x25) {
                 jmp = i;
-            if (!jmp) {
+            }
+            if (jmp > n - 6) {
                 i++;
                 continue;
             }
@@ -1034,8 +1043,7 @@ static void load_plts(void)
             uint64_t got = next_va + (uint64_t)(int64_t)disp;
             const PltRel *rel = plt_rel_find(rels, nrels, got);
             if (rel) {
-                uint64_t stub = (jmp == i) ? s->addr + i : s->addr + i;
-                plt_add(stub, got, rel->name, rel->name_len);
+                plt_add(s->addr + i, got, rel->name, rel->name_len);
                 i = jmp + 6;
             } else {
                 i++;
@@ -1077,6 +1085,8 @@ static void load_gots(void)
     if (G.gots_loaded)
         return;
     G.gots_loaded = 1;
+    if (G.image_format == IMAGE_FMT_PE)
+        pe_load_gots_unsorted();
     load_sections();
     if (!G.sec_valid || !G.secs)
         return;
@@ -1135,4 +1145,3 @@ static const GotRel *got_lookup(uint64_t got)
         return &G.gots[lo];
     return NULL;
 }
-

@@ -11,7 +11,7 @@ static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
     buf_dec_field(out, "functions", G.nfuncs, &first);
     uint64_t from_symbol = 0, from_eh = 0, from_other = 0;
     uint64_t from_call = 0, from_gap = 0, from_reloc = 0, from_data = 0;
-    uint64_t from_vtable = 0, from_go = 0, func_bytes = 0;
+    uint64_t from_vtable = 0, from_go = 0, from_pdata = 0, from_fnstarts = 0, func_bytes = 0;
     for (size_t i = 0; i < G.nfuncs; ++i) {
         const RexFunc *f = &G.funcs[i];
         if (f->source & FUNC_SRC_SYMBOL) from_symbol++;
@@ -24,6 +24,8 @@ static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
         if (f->source & FUNC_SRC_DATA) from_data++;
         if (f->source & FUNC_SRC_VTABLE) from_vtable++;
         if (f->source & FUNC_SRC_GO) from_go++;
+        if (f->source & FUNC_SRC_PDATA) from_pdata++;
+        if (f->source & FUNC_SRC_FUNCSTARTS) from_fnstarts++;
         if (f->end > f->addr)
             func_bytes += f->end - f->addr;
     }
@@ -36,6 +38,8 @@ static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
     buf_dec_field(out, "data_functions", from_data, &first);
     buf_dec_field(out, "vtable_functions", from_vtable, &first);
     buf_dec_field(out, "gopclntab_functions", from_go, &first);
+    buf_dec_field(out, "pdata_functions", from_pdata, &first);
+    buf_dec_field(out, "function_starts_functions", from_fnstarts, &first);
     buf_hex_field(out, "function_bytes", func_bytes, &first);
     buf_dec_field(out, "reloc_targets", G.disc_reloc_targets, &first);
     buf_dec_field(out, "data_targets", G.disc_data_targets, &first);
@@ -166,6 +170,36 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
+    /* Format metadata readers use their own bounded mappings. */
+    {
+        int fmt_rc = AN_ERR_QUERY;
+        int handled = 1;
+        buf_reset(&g_out);
+        if (op_len == 6 && memcmp(op, "detect", 6) == 0)
+            fmt_rc = emit_detect_query(&g_out, path, path_len);
+        else if (op_len == 2 && memcmp(op, "pe", 2) == 0)
+            fmt_rc = emit_pe_query(&g_out, path, path_len, a);
+        else if (op_len == 5 && memcmp(op, "macho", 5) == 0)
+            fmt_rc = emit_macho_query(&g_out, path, path_len, a, b);
+        else if (op_len == 5 && memcmp(op, "class", 5) == 0)
+            fmt_rc = emit_class_query(&g_out, path, path_len, a);
+        else if (op_len == 4 && memcmp(op, "wasm", 4) == 0)
+            fmt_rc = emit_wasm_query(&g_out, path, path_len, a, b);
+        else if (op_len == 3 && memcmp(op, "zip", 3) == 0)
+            fmt_rc = emit_zip_query(&g_out, path, path_len, a, b);
+        else if (op_len == 3 && memcmp(op, "apk", 3) == 0)
+            fmt_rc = emit_apk_query(&g_out, path, path_len, a, b);
+        else if (op_len == 3 && memcmp(op, "dex", 3) == 0)
+            fmt_rc = emit_dex_query(&g_out, path, path_len, a, b, name, name_len);
+        else
+            handled = 0;
+        if (handled) {
+            if (fmt_rc != AN_OK) return fmt_rc;
+            int32_t result = 0;
+            fmt_rc = finish_output(out, out_cap, &result);
+            return fmt_rc == AN_OK ? result : fmt_rc;
+        }
+    }
     int raw_ok = (op_len == 8 && memcmp(op, "wstrings", 8) == 0)
         || (op_len == 2 && memcmp(op, "ar", 2) == 0)
         || (op_len == 6 && memcmp(op, "search", 6) == 0 && (a == 0 || a == 2));
@@ -173,6 +207,50 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
                     : analysis_open(path, path_len);
     if (rc != AN_OK)
         return rc;
+    if ((op_len == 13 && !memcmp(op, "image-inspect", 13))
+        || (op_len == 9 && !memcmp(op, "image-map", 9))
+        || (op_len == 12 && !memcmp(op, "image-disasm", 12))) {
+        if (G.image_format != IMAGE_FMT_PE && G.image_format != IMAGE_FMT_MACHO)
+            return AN_ERR_UNSUPPORTED_FORMAT;
+        buf_reset(&g_out);
+        if (op_len == 13) {
+            int f = 1;
+            const char *format = G.image_format == IMAGE_FMT_PE ? "PE32+" : "Mach-O";
+            buf_ch(&g_out, '{');
+            buf_dec_field(&g_out, "schema_version", 1, &f);
+            buf_key(&g_out, "format", &f);
+            buf_json_cstr(&g_out, format, strlen(format));
+            buf_key(&g_out, "arch", &f);
+            buf_json_cstr(&g_out, "x86-64", 6);
+            buf_key(&g_out, "byte_order", &f);
+            buf_json_cstr(&g_out, "little", 6);
+            buf_hex_field(&g_out, "entry_va", G.e_entry, &f);
+            buf_dec_field(&g_out, "sections", G.shnum, &f);
+            buf_ch(&g_out, '}');
+        } else if (op_len == 9)
+            emit_image_mapping(&g_out, a, b != 0);
+        else if ((rc = emit_image_disassembly(&g_out, a, b)) != AN_OK)
+            return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO) {
+        /* These views rely on ELF metadata or Linux's executable loader.
+           An empty ELF-shaped answer would misrepresent foreign images. */
+        if ((op_len == 7 && (!memcmp(op, "summary", 7) || !memcmp(op, "dynamic", 7)))
+            || (op_len == 5 && (!memcmp(op, "notes", 5) || !memcmp(op, "dwarf", 5)))
+            || (op_len == 6 && (!memcmp(op, "relocs", 6) || !memcmp(op, "inline", 6)))
+            || (op_len == 8 && !memcmp(op, "segments", 8))
+            || (op_len == 4 && (!memcmp(op, "line", 4) || !memcmp(op, "deps", 4)
+                                || !memcmp(op, "core", 4)))
+            || (op_len == 3 && (!memcmp(op, "btf", 3) || !memcmp(op, "ctf", 3)
+                                || !memcmp(op, "emu", 3)))
+            || (op_len == 2 && !memcmp(op, "go", 2))
+            || (op_len == 7 && !memcmp(op, "resolve", 7))
+            || (op_len == 9 && !memcmp(op, "debuginfo", 9)))
+            return AN_ERR_UNSUPPORTED_FORMAT;
+    }
     buf_reset(&g_out);
     int32_t result = 0;
     if (op_len == 3 && memcmp(op, "sig", 3) == 0) {
