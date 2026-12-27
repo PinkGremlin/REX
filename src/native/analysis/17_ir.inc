@@ -1131,6 +1131,8 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
 {
     if (limit == 0 || limit > 4096)
         limit = 512;
+    if (G.arch != REX_ARCH_X86_64)
+        return emit_arch_ir_query(out, va, limit);
     RexFunc f;
     if (!fast_resolve_func(va, &f, 1))
         return AN_ERR_NOT_FOUND;

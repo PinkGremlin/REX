@@ -1898,3 +1898,257 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
     dec_nlocals = 0;
     return AN_OK;
 }
+
+
+/* Architecture-aware compact IR/dataflow view. */
+typedef struct {
+    size_t idx;
+    uint64_t va;
+} ArchIRSort;
+
+static const CFG *g_air_sort_cfg;
+static int arch_ir_sort_cmp(const void *a, const void *b)
+{
+    const ArchIRSort *x = a, *y = b;
+    return x->va < y->va ? -1 : x->va > y->va ? 1 : 0;
+}
+
+static void arch_ir_emit_mask(Buf *out, uint32_t mask)
+{
+    buf_ch(out, '[');
+    int first = 1;
+    for (int r = 0; r < 32; ++r) {
+        if (!(mask & (1u << r))) continue;
+        if (!first) buf_ch(out, ',');
+        first = 0;
+        const char *nm = arch_reg_name(r, G.arch == REX_ARCH_AARCH64 ? 64 : 32);
+        buf_json_cstr(out, nm, strlen(nm));
+    }
+    buf_ch(out, ']');
+}
+
+static int arch_rd_emit_insn(Buf *out, const CFG *cfg, size_t idx,
+                             uint32_t live_mask, uint32_t *uses_out,
+                             uint32_t *defs_out, uint64_t *call_tgt_out,
+                             int *is_call_out, uint8_t *width_out)
+{
+    const RInsn *ri = &cfg->insns[idx];
+    const uint8_t *cp = ri->bytes;
+    size_t cl = ri->size;
+    uint64_t a = ri->va;
+    if (!cs_disasm_iter(G.cfg_handle, &cp, &cl, &a, G.cfg_insn))
+        return 0;
+    const cs_insn *ci = G.cfg_insn;
+    cs_regs rr, rw;
+    uint8_t nr = 0, nw = 0;
+    uint32_t um = 0, dm = 0;
+    if (cs_regs_access(G.cfg_handle, ci, rr, &nr, rw, &nw) == CS_ERR_OK) {
+        for (uint8_t q = 0; q < nr; ++q) {
+            int w = 0;
+            int c = arch_reg_canon(rr[q], &w);
+            if (c >= 0 && c < 32) um |= 1u << c;
+        }
+        for (uint8_t q = 0; q < nw; ++q) {
+            int c = arch_reg_canon(rw[q], NULL);
+            if (c >= 0 && c < 32) dm |= 1u << c;
+        }
+    }
+    int is_call = arch_insn_is_call(ci);
+    if (is_call) {
+        if (G.arch == REX_ARCH_ARM) { um |= 0xfu; dm |= 0x1000f00fu; }
+        else if (G.arch == REX_ARCH_AARCH64) { um |= 0xffu; dm |= 0x4007ffffu; }
+        else { um |= 0x7u; dm |= 0x7u; }
+    }
+    uint64_t tgt = 0;
+    int has_tgt = is_call && arch_insn_imm_target(ci, &tgt);
+    if (uses_out) *uses_out = um;
+    if (defs_out) *defs_out = dm;
+    if (call_tgt_out) *call_tgt_out = has_tgt ? tgt : 0;
+    if (is_call_out) *is_call_out = is_call;
+    if (width_out) {
+        uint8_t w = 0;
+        if (G.arch == REX_ARCH_AARCH64) w = 64;
+        else w = 32;
+        ArchOp op;
+        if (arch_op_at(ci, 0, &op) && op.kind == 1 && op.width)
+            w = (uint8_t)op.width;
+        *width_out = w;
+    }
+    buf_ch(out, '{');
+    int f = 1;
+    buf_hex_field(out, "va", ri->va, &f);
+    buf_key(out, "mnemonic", &f);
+    buf_json_cstr(out, ri->mnemonic, strlen(ri->mnemonic));
+    buf_key(out, "operands", &f);
+    buf_json_cstr(out, ri->operands, strlen(ri->operands));
+    buf_key(out, "uses", &f);
+    arch_ir_emit_mask(out, um);
+    buf_key(out, "defs", &f);
+    arch_ir_emit_mask(out, dm);
+    if (is_call) {
+        buf_key(out, "call_confidence", &f);
+        buf_json_cstr(out, has_tgt ? "exact" : "unknown", has_tgt ? 5 : 7);
+        if (has_tgt) buf_hex_field(out, "call_target", tgt, &f);
+    }
+    uint8_t w = 0;
+    if (width_out) { w = *width_out; buf_dec_field(out, "width", w, &f); }
+    buf_key(out, "live_out", &f);
+    arch_ir_emit_mask(out, live_mask);
+    buf_ch(out, '}');
+    return 1;
+}
+
+static int emit_arch_ir_query(Buf *out, uint64_t va, uint64_t limit)
+{
+    if (limit == 0 || limit > 4096) limit = 512;
+    RexFunc f;
+    if (!fast_resolve_func(va, &f, 1))
+        return AN_ERR_NOT_FOUND;
+    CFG cfg;
+    if (!cfg_parse(f.addr, f.end, &cfg)) {
+        cfg_free(&cfg);
+        return AN_ERR_NOT_FOUND;
+    }
+    if (f.end == 0) f.end = cfg.computed_end;
+    if (cfg.nblocks > 1)
+        qsort(cfg.blocks, cfg.nblocks, sizeof *cfg.blocks, rblock_compare);
+    if (!cfg_ensure_handle()) { cfg_free(&cfg); return AN_ERR_OOM; }
+    size_t nb = cfg.nblocks;
+    size_t ni = cfg.ninsns;
+    uint32_t *uarr = calloc(ni ? ni : 1, sizeof *uarr);
+    uint32_t *darr = calloc(ni ? ni : 1, sizeof *darr);
+    uint32_t *live_out = calloc(ni ? ni : 1, sizeof *live_out);
+    uint32_t *buse = calloc(nb ? nb : 1, sizeof *buse);
+    uint32_t *bdef = calloc(nb ? nb : 1, sizeof *bdef);
+    uint32_t *lin = calloc(nb ? nb : 1, sizeof *lin);
+    uint32_t *lout = calloc(nb ? nb : 1, sizeof *lout);
+    if (!uarr || !darr || !live_out || !buse || !bdef || !lin || !lout) {
+        free(uarr); free(darr); free(live_out); free(buse); free(bdef);
+        free(lin); free(lout); cfg_free(&cfg); return AN_ERR_OOM;
+    }
+    for (size_t bi = 0; bi < nb; ++bi) {
+        const RBlock *b = &cfg.blocks[bi];
+        uint32_t use = 0, def = 0;
+        for (uint32_t k = 0; k < b->insn_count; ++k) {
+            size_t idx = b->first_insn + k;
+            uint32_t um = 0, dm = 0;
+            const RInsn *ri = &cfg.insns[idx];
+            const uint8_t *cp = ri->bytes; size_t cl = ri->size; uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &cl, &a, G.cfg_insn)) continue;
+            cs_regs rr, rw; uint8_t nr = 0, nw = 0;
+            if (cs_regs_access(G.cfg_handle, G.cfg_insn, rr, &nr, rw, &nw) == CS_ERR_OK) {
+                for (uint8_t q = 0; q < nr; ++q) {
+                    int c = arch_reg_canon(rr[q], NULL);
+                    if (c >= 0 && c < 32) um |= 1u << c;
+                }
+                for (uint8_t q = 0; q < nw; ++q) {
+                    int c = arch_reg_canon(rw[q], NULL);
+                    if (c >= 0 && c < 32) dm |= 1u << c;
+                }
+            }
+            if (arch_insn_is_call(G.cfg_insn)) {
+                if (G.arch == REX_ARCH_ARM) { um |= 0xfu; dm |= 0x1000f00fu; }
+                else if (G.arch == REX_ARCH_AARCH64) { um |= 0xffu; dm |= 0x4007ffffu; }
+                else { um |= 0x7u; dm |= 0x7u; }
+            }
+            uarr[idx] = um; darr[idx] = dm;
+            use = (use & ~dm) | um; def |= dm;
+        }
+        buse[bi] = use; bdef[bi] = def;
+    }
+    for (int round = 0; round < 64; ++round) {
+        int changed = 0;
+        for (size_t bi = nb; bi-- > 0;) {
+            const RBlock *b = &cfg.blocks[bi];
+            uint32_t o = 0;
+            for (uint8_t e = 0; e < b->succ_count; ++e) {
+                int si = arch_block_index(&cfg, b->succ_va[e]);
+                if (si >= 0) o |= lin[si];
+            }
+            uint32_t in = buse[bi] | (o & ~bdef[bi]);
+            if (o != lout[bi] || in != lin[bi]) { lout[bi] = o; lin[bi] = in; changed = 1; }
+        }
+        if (!changed) break;
+    }
+    for (size_t bi = 0; bi < nb; ++bi) {
+        const RBlock *b = &cfg.blocks[bi];
+        uint32_t live = lout[bi];
+        for (int k = (int)b->insn_count - 1; k >= 0; --k) {
+            size_t idx = b->first_insn + (uint32_t)k;
+            live_out[idx] = live;
+            live = (live & ~darr[idx]) | uarr[idx];
+        }
+    }
+    ArchDec *ad = calloc(1, sizeof *ad);
+    if (ad) {
+        ad->cfg = &cfg;
+        ad->func_addr = f.addr;
+        arch_infer_args(ad);
+    }
+    unsigned retw = ad ? arch_detect_ret_width(ad) : (G.arch == REX_ARCH_AARCH64 ? 64 : 32);
+    size_t nsort = ni ? ni : 1;
+    ArchIRSort *order = malloc(nsort * sizeof *order);
+    if (!order) {
+        free(ad); free(uarr); free(darr); free(live_out); free(buse);
+        free(bdef); free(lin); free(lout); cfg_free(&cfg); return AN_ERR_OOM;
+    }
+    for (size_t i = 0; i < ni; ++i) {
+        order[i].idx = i;
+        order[i].va = cfg.insns[i].va;
+    }
+    g_air_sort_cfg = &cfg;
+    if (ni > 1) qsort(order, ni, sizeof *order, arch_ir_sort_cmp);
+
+    buf_ch(out, '{');
+    int fld = 1;
+    buf_dec_field(out, "schema_version", 1, &fld);
+    buf_hex_field(out, "addr", f.addr, &fld);
+    buf_hex_field(out, "end", f.end > f.addr ? f.end : cfg.computed_end, &fld);
+    buf_key(out, "name", &fld);
+    emit_func_name(out, &f);
+    buf_dec_field(out, "blocks", cfg.nblocks, &fld);
+    buf_dec_field(out, "instructions", ni, &fld);
+    buf_dec_field(out, "return_width", retw, &fld);
+    buf_key(out, "pointer_args", &fld);
+    buf_ch(out, '[');
+    if (ad) {
+        int first = 1;
+        for (int i = 0; i < ad->arg_count && i < 8; ++i) {
+            if (!ad->arg_ptr[i]) continue;
+            if (!first) buf_ch(out, ',');
+            first = 0;
+            const char *nm = G.arch == REX_ARCH_X86_32
+                ? arch_arg_names[i] : arch_reg_name(i, G.arch == REX_ARCH_AARCH64 ? 64 : 32);
+            buf_json_cstr(out, nm, strlen(nm));
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "iterations", 1, &fld);
+    buf_key(out, "items", &fld);
+    buf_ch(out, '[');
+    size_t emitted = 0;
+    for (size_t oi = 0; oi < ni && emitted < limit; ++oi) {
+        if (emitted) buf_ch(out, ',');
+        uint32_t um = 0, dm = 0;
+        uint64_t tgt = 0;
+        int is_call = 0;
+        uint8_t w = 0;
+        if (!arch_rd_emit_insn(out, &cfg, order[oi].idx, live_out[order[oi].idx],
+                               &um, &dm, &tgt, &is_call, &w)) {
+            /* keep valid output even if isolated instruction decoding failed */
+        }
+        emitted++;
+    }
+    buf_ch(out, ']');
+    buf_key(out, "stop_reason", &fld);
+    buf_json_cstr(out, ni > limit ? "line_limit" : "complete",
+                  ni > limit ? 10 : 8);
+    buf_bool_field(out, "truncated", ni > limit, &fld);
+    buf_ch(out, '}');
+    free(order);
+    free(ad);
+    free(uarr); free(darr); free(live_out); free(buse); free(bdef);
+    free(lin); free(lout);
+    cfg_free(&cfg);
+    return AN_OK;
+}

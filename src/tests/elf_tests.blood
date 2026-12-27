@@ -3785,6 +3785,9 @@ test "ARM, AArch64 and x86-32 ELF code analysis and decompilation work" {
             assert di.status == .Code(0) && di.stdout.contains("\"instructions\"")
             let cfg = run_rex(["cfg", obj.clone(), "--va", va.clone()])?
             assert cfg.status == .Code(0) && cfg.stdout.contains("\"blocks_total\"")
+            let ir = run_rex(["ir", obj.clone(), "--va", va.clone()])?
+            assert ir.status == .Code(0) && ir.stdout.contains("\"items\"")
+            assert ir.stdout.contains("\"live_out\"") && ir.stdout.contains("\"uses\"")
             let dec = run_rex(["decompile", obj, "--va", va])?
             assert dec.status == .Code(0) && dec.stderr.is_empty()
             let j = std.json.Cursor.new(dec.stdout)

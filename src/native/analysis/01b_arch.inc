@@ -16,6 +16,8 @@ static int capstone_mode_for_arch(int arch, int thumb, int *ca, int *mode)
     }
 }
 
+static int emit_arch_ir_query(Buf *out, uint64_t va, uint64_t limit);
+
 static int arch_is_x86(void)
 {
     return G.arch == REX_ARCH_X86_64 || G.arch == REX_ARCH_X86_32;
