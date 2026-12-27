@@ -1,0 +1,161 @@
+namespace rex
+
+priv const DCL_TIMEOUT: u64 = 10_000_000_000
+
+priv fn dcl_run(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = DCL_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "decompiler clarity names call arguments generic structs and declarations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-decomp-clarity")?
+        defer dir.close_quiet()
+        let src = dir.join("clarity.c")?
+        let bin = dir.join("clarity")?
+        let source = r#"typedef struct { int x; long y; } P;
+__attribute__((noinline)) int pair_sum(P *p) { return p->x + (int)p->y; }
+__attribute__((noinline)) int add2(int a, int b) { return a + b; }
+__attribute__((noinline)) int call_both(int a, int b) { return add2(a, b) + add2(b, a); }
+__attribute__((noinline)) int loop_sum(int n) { int s = 0; for (int i = 0; i < n; ++i) { if (i % 3 == 0) continue; s += i; } return s; }
+int main(void) { P p = {1, 2}; return pair_sum(&p) + call_both(3, 4) + loop_sum(5); }
+"#
+        std.sys.write_text(src, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O1", "-fno-inline", "-no-pie", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = DCL_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        if built.status != .Code(0) { return () }
+
+        let pq = dcl_run(["funcs", bin.clone(), "--name", "pair_sum"])?
+        assert pq.status == .Code(0) && pq.stderr.is_empty()
+        let pva = std.json.Cursor.new(pq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let pdec = dcl_run(["decompile", bin.clone(), "--va", pva.clone()])?
+        assert pdec.status == .Code(0) && pdec.stderr.is_empty()
+        assert pdec.stdout.contains("typedef struct { u32 field_0; u32 field_8; }")
+        assert pdec.stdout.contains("rdi->field_0 + rdi->field_8")
+        assert !pdec.stdout.contains("*(u32*)")
+        assert !pdec.stdout.contains("reg_") && !pdec.stdout.contains("tmp_0x")
+        let pj = std.json.Cursor.new(pdec.stdout)
+        assert pj.field("variables")?.index(0)?.field("type")?.as_str()?.contains("_arg0*")
+        let pdec2 = dcl_run(["decompile", bin.clone(), "--va", pva])?
+        assert pdec2.status == .Code(0) && pdec2.stdout == pdec.stdout
+
+        let cq = dcl_run(["funcs", bin.clone(), "--name", "call_both"])?
+        assert cq.status == .Code(0) && cq.stderr.is_empty()
+        let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let cdec = dcl_run(["decompile", bin.clone(), "--va", cva.clone()])?
+        assert cdec.status == .Code(0) && cdec.stderr.is_empty()
+        assert cdec.stdout.contains("add2(rdi, rsi)") && cdec.stdout.contains("add2(rsi, rdi)")
+        assert !cdec.stdout.contains("add2()")
+        assert !cdec.stdout.contains("reg_") && !cdec.stdout.contains("tmp_0x")
+
+        let cpage = dcl_run(["decompile", bin.clone(), "--va", cva.clone(), "--line-limit", "2"])?
+        assert cpage.status == .Code(0) && cpage.stderr.is_empty()
+        let cpj = std.json.Cursor.new(cpage.stdout)
+        assert cpj.field("lines_emitted")?.as_u64()? == 2
+        assert cpj.field("truncated")?.as_bool()? == true
+        assert cpj.field("next_line")?.as_u64()? == 2
+        let cres = dcl_run(["decompile", bin.clone(), "--va", cva, "--line-start", "2", "--line-limit", "500"])?
+        assert cres.status == .Code(0) && cres.stderr.is_empty()
+        let crj = std.json.Cursor.new(cres.stdout)
+        assert crj.field("truncated")?.as_bool()? == false
+        assert crj.field("total_lines")?.as_u64()? > 2
+
+        let lq = dcl_run(["funcs", bin.clone(), "--name", "loop_sum"])?
+        assert lq.status == .Code(0) && lq.stderr.is_empty()
+        let lva = std.json.Cursor.new(lq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let ldec = dcl_run(["decompile", bin, "--va", lva])?
+        assert ldec.status == .Code(0) && ldec.stderr.is_empty()
+        assert ldec.stdout.contains("while (1)")
+        assert ldec.stdout.contains("u64 v0;")
+        assert !ldec.stdout.contains("reg_") && !ldec.stdout.contains("tmp_0x")
+        assert !ldec.stdout.contains("\"r8d\"")
+    }
+}
+
+@tag("integration")
+test "PE decompiler emits Win64 typedefs typed call results and deterministic output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-decomp-pe-clarity")?
+        defer dir.close_quiet()
+        let src = dir.join("clarity_pe.c")?
+        let exe = dir.join("clarity_pe.exe")?
+        let source = r#"#include <windows.h>
+
+LRESULT CALLBACK RexWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    PAINTSTRUCT ps;
+    RECT rc;
+    HDC hdc;
+    if (msg == WM_PAINT) {
+        hdc = BeginPaint(hwnd, &ps);
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
+    WNDCLASSEXW wc;
+    MSG msg;
+    (void)hPrev;
+    (void)cmd;
+    (void)show;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = RexWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"RexClarityClass";
+    RegisterClassExW(&wc);
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+"#
+        std.sys.write_text(src, source)?
+        let cc = std.sys.command("x86_64-w64-mingw32-gcc")
+        cc.args = ["-O2", "-o", exe.clone(), src.clone(), "-luser32", "-lgdi32"]
+        cc.timeout_ns = DCL_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        if built.status != .Code(0) { return () }
+
+        let all = dcl_run(["decompile-all", exe.clone(), "--limit", "64", "--line-limit", "128"])?
+        assert all.status == .Code(0) && all.stderr.is_empty()
+        assert all.stdout.contains("typedef unsigned char BYTE;")
+        assert all.stdout.contains("typedef int BOOL, LONG, HRESULT;")
+        assert all.stdout.contains("typedef void* HWND, HDC,")
+        assert all.stdout.contains("typedef struct { LONG left; LONG top; LONG right; LONG bottom; } RECT;")
+        assert all.stdout.contains("typedef struct { HDC hdc; BOOL fErase; RECT rcPaint;")
+        assert all.stdout.contains("typedef struct { HWND hwnd; UINT message; WPARAM wParam;")
+        assert all.stdout.contains("typedef struct { UINT cbSize; UINT style; WNDPROC lpfnWndProc;")
+        assert all.stdout.contains("HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)")
+        assert all.stdout.contains("HDC hdc;")
+        assert all.stdout.contains("HGDIOBJ hObject;")
+        assert all.stdout.contains("hdc = BeginPaint(hwnd, &local_")
+        assert all.stdout.contains("FillRect(hdc, &local_")
+        assert all.stdout.contains("EndPaint(hwnd, &local_")
+        assert all.stdout.contains(".cbSize = 0x50;")
+        assert all.stdout.contains(".lpfnWndProc = sub_")
+        assert all.stdout.contains(r#".lpszClassName = L\"RexClarityClass\""#)
+        assert !all.stdout.contains("reg_")
+
+        let all2 = dcl_run(["decompile-all", exe.clone(), "--limit", "64", "--line-limit", "128"])?
+        assert all2.status == .Code(0) && all2.stdout == all.stdout
+        let page = dcl_run(["decompile-all", exe, "--limit", "2", "--line-limit", "4"])?
+        assert page.status == .Code(0) && page.stderr.is_empty()
+        let pj = std.json.Cursor.new(page.stdout)
+        assert pj.field("count")?.as_u64()? == 2
+        assert pj.field("items")?.index(0)?.field("lines_emitted")?.as_u64()? <= 4
+    }
+}
