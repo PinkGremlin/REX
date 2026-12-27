@@ -338,6 +338,15 @@ static void pe_emit_summary_fields(Buf *out, const PeMeta *m, int *f)
     buf_ch(out, ']');
 }
 
+static void pe_emit_rich_header(Buf *out, const PeMeta *m, int *f);
+static void pe_emit_resources(Buf *out, const PeMeta *m, uint64_t limit, int *f);
+static void pe_emit_delay_imports(Buf *out, const PeMeta *m, uint64_t limit, int *f);
+static void pe_emit_load_config(Buf *out, const PeMeta *m, int *f);
+static void pe_emit_debug_items(Buf *out, const PeMeta *m, int *f);
+static void pe_emit_exception_items(Buf *out, const PeMeta *m, uint64_t limit, int *f);
+static void pe_emit_security(Buf *out, const PeMeta *m, int *f);
+static void pe_emit_tls_directory(Buf *out, const PeMeta *m, int *f);
+
 static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
                          uint64_t limit)
 {
@@ -358,6 +367,7 @@ static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
     buf_dec_field(out, "schema_version", 1, &f);
     buf_hex_field(out, "size", sz, &f);
     pe_emit_summary_fields(out, &m, &f);
+    pe_emit_rich_header(out, &m, &f);
 
     /* Sections. */
     buf_key(out, "section_items", &f);
@@ -473,16 +483,23 @@ static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
     buf_ch(out, ']');
     buf_dec_field(out, "imports_total", imp_total, &f);
     buf_bool_field(out, "imports_truncated", imp_trunc, &f);
+    pe_emit_delay_imports(out, &m, limit, &f);
 
-    /* Exports. */
-    uint64_t exp_total = 0, exp_emitted = 0;
+    /* Exports (named, ordinal-only and forwarded exports). */
+    uint64_t exp_total = 0, exp_emitted = 0, exp_named = 0;
     int exp_trunc = 0;
+    uint32_t exp_dir_rva = 0, exp_dir_sz = 0;
+    if (m.ndirs > 0 && m.dirs[0][0] && m.dirs[0][1]) {
+        exp_dir_rva = m.dirs[0][0];
+        exp_dir_sz = m.dirs[0][1];
+    }
     buf_key(out, "export_items", &f);
     buf_ch(out, '[');
     int efirst = 1;
-    if (m.ndirs > 0 && m.dirs[0][0] && m.dirs[0][1]) {
+    uint8_t *ord_named = NULL;
+    if (exp_dir_rva && exp_dir_sz) {
         uint64_t eoff = 0, eavail = 0;
-        if (pe_rva_to_offset_local(map, sz, m.secoff, m.nsecs, m.dirs[0][0],
+        if (pe_rva_to_offset_local(map, sz, m.secoff, m.nsecs, exp_dir_rva,
                                    &eoff, &eavail) && eavail >= 40) {
             const uint8_t *ed = map + eoff;
             uint32_t nfuncs = rex_rd32(ed + 20);
@@ -494,6 +511,8 @@ static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
             if (nfuncs > 65535) nfuncs = 65535;
             if (nnames > 65535) nnames = 65535;
             exp_total = nfuncs;
+            if (nfuncs) ord_named = calloc((nfuncs + 7) / 8, 1);
+            uint64_t emitted_named = 0;
             for (uint32_t i = 0; i < nnames; ++i) {
                 uint64_t noff = 0, navail = 0;
                 if (!pe_rva_to_offset_local(map, sz, m.secoff, m.nsecs,
@@ -512,32 +531,77 @@ static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
                 uint16_t ord = rex_rd16(map + ooff);
                 if (ord >= nfuncs)
                     continue;
+                if (ord_named) ord_named[ord >> 3] |= (uint8_t)(1u << (ord & 7));
                 uint64_t foff = 0, favail = 0;
                 if (!pe_rva_to_offset_local(map, sz, m.secoff, m.nsecs,
                                             funcs_rva + (uint32_t)ord * 4,
                                             &foff, &favail) || favail < 4)
                     continue;
                 uint32_t frva = rex_rd32(map + foff);
-                if (exp_emitted >= limit) {
-                    exp_trunc = 1;
-                    continue;
-                }
+                emitted_named++;
+                if (exp_emitted >= limit) { exp_trunc = 1; continue; }
                 if (!efirst) buf_ch(out, ',');
                 efirst = 0;
                 exp_emitted++;
+                exp_named++;
                 buf_ch(out, '{');
                 int e = 1;
                 buf_str_field(out, "name", nm, nl, &e);
                 buf_dec_field(out, "ordinal", (uint64_t)ord + base, &e);
                 buf_hex_field(out, "rva", frva, &e);
-                buf_hex_field(out, "va", m.image_base + frva, &e);
+                int fwd = frva >= exp_dir_rva && frva - exp_dir_rva < exp_dir_sz;
+                if (fwd) {
+                    const uint8_t *fs = NULL;
+                    size_t fl = 0;
+                    pe_meta_cstr(&m, frva, &fs, &fl);
+                    buf_str_field(out, "forwarded", fs, fl, &e);
+                } else {
+                    buf_hex_field(out, "va", m.image_base + frva, &e);
+                }
+                buf_ch(out, '}');
+            }
+            (void)emitted_named;
+            /* ordinal-only exports (no name) */
+            for (uint32_t ord = 0; ord < nfuncs; ++ord) {
+                if (ord_named && (ord_named[ord >> 3] & (1u << (ord & 7))))
+                    continue;
+                uint64_t foff = 0, favail = 0;
+                if (!pe_rva_to_offset_local(map, sz, m.secoff, m.nsecs,
+                                            funcs_rva + ord * 4, &foff, &favail)
+                    || favail < 4)
+                    continue;
+                uint32_t frva = rex_rd32(map + foff);
+                if (!frva) continue;
+                if (exp_emitted >= limit) { exp_trunc = 1; continue; }
+                if (!efirst) buf_ch(out, ',');
+                efirst = 0;
+                exp_emitted++;
+                buf_ch(out, '{');
+                int e = 1;
+                buf_dec_field(out, "ordinal", (uint64_t)ord + base, &e);
+                buf_hex_field(out, "rva", frva, &e);
+                int fwd = frva >= exp_dir_rva && frva - exp_dir_rva < exp_dir_sz;
+                if (fwd) {
+                    const uint8_t *fs = NULL;
+                    size_t fl = 0;
+                    pe_meta_cstr(&m, frva, &fs, &fl);
+                    buf_str_field(out, "forwarded", fs, fl, &e);
+                } else {
+                    buf_hex_field(out, "va", m.image_base + frva, &e);
+                }
                 buf_ch(out, '}');
             }
         }
     }
+    free(ord_named);
     buf_ch(out, ']');
     buf_dec_field(out, "exports_total", exp_total, &f);
+    buf_dec_field(out, "exports_named", exp_named, &f);
     buf_bool_field(out, "exports_truncated", exp_trunc, &f);
+    pe_emit_resources(out, &m, limit, &f);
+    pe_emit_load_config(out, &m, &f);
+    pe_emit_exception_items(out, &m, limit, &f);
+    pe_emit_security(out, &m, &f);
 
     /* Debug directory / PDB path. */
     const uint8_t *pdb = NULL;
@@ -550,7 +614,8 @@ static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
         uint64_t doff = 0, davail = 0;
         if (pe_rva_to_offset_local(map, sz, m.secoff, m.nsecs, m.dirs[6][0],
                                    &doff, &davail)) {
-            uint32_t entries = (uint32_t)(davail / 28);
+            uint64_t dbg_bytes = m.dirs[6][1] < davail ? m.dirs[6][1] : davail;
+            uint32_t entries = (uint32_t)(dbg_bytes / 28);
             if (entries > 64) entries = 64;
             debug_entries = entries;
             for (uint32_t i = 0; i < entries && !has_pdb; ++i) {
@@ -617,6 +682,8 @@ static int emit_pe_query(Buf *out, const uint8_t *path, size_t path_len,
                           strlen(guid), &dbgf);
     }
     buf_ch(out, '}');
+    pe_emit_debug_items(out, &m, &f);
+    pe_emit_tls_directory(out, &m, &f);
 
     /* TLS callbacks and signing/overlay indicators. */
     buf_key(out, "tls_callbacks", &f);

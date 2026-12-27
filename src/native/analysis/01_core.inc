@@ -557,6 +557,11 @@ typedef struct {
     RexPeSym *pe_exports;
     size_t npe_exports, cappe_exports;
     int pe_exports_loaded;
+    int coff_object;
+    uint64_t coff_secoff, coff_symoff;
+    uint32_t coff_nsyms;
+    char *coff_arena;
+    size_t coff_arena_len, coff_arena_cap;
     uint64_t *macho_func_starts;
     size_t nmacho_func_starts, capmacho_func_starts;
 
@@ -861,6 +866,14 @@ static void analysis_reset_indexes(void)
     G.npe_exports = 0;
     G.cappe_exports = 0;
     G.pe_exports_loaded = 0;
+    free(G.coff_arena);
+    G.coff_arena = NULL;
+    G.coff_arena_len = 0;
+    G.coff_arena_cap = 0;
+    G.coff_object = 0;
+    G.coff_secoff = 0;
+    G.coff_symoff = 0;
+    G.coff_nsyms = 0;
     free(G.macho_func_starts);
     G.macho_func_starts = NULL;
     G.nmacho_func_starts = 0;
@@ -890,6 +903,8 @@ static int map_detail_error(int detail)
 
 static int pe_try_open_image(const uint8_t *map, uint64_t size);
 static int macho_try_open_image(const uint8_t *map, uint64_t size);
+static int coff_try_open_image(const uint8_t *map, uint64_t size);
+static int coff_reloc_target(uint64_t insn_va, uint64_t field_va, uint64_t *out);
 
 static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_elf)
 {
@@ -965,6 +980,17 @@ static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_
                     analysis_reset_indexes();
                     G.mapped = 0;
                     return macho_open;
+                }
+                int coff_open = coff_try_open_image(map, size);
+                if (coff_open > 0) {
+                    G.image_format = IMAGE_FMT_PE;
+                    G.mapped = 1;
+                    return AN_OK;
+                }
+                if (coff_open < 0) {
+                    analysis_reset_indexes();
+                    G.mapped = 0;
+                    return coff_open;
                 }
                 analysis_reset_indexes();
                 G.mapped = 0;

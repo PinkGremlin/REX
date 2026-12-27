@@ -50,18 +50,36 @@ pub fn analysis_write_native() -> i32 needs { StaticAnalyzer } {
 }
 
 pub fn read_code_image(path: str, query: ElfQuery) -> ElfAnswer needs { std.sys.Fs, X86Decoder, StaticAnalyzer } {
-    let (op, a, b) = match query {
-        .InspectNative => ("image-inspect", 0u64, 0u64),
-        .Map { va } => ("image-map", va, 0u64),
-        .MapOffset { offset } => ("image-map", offset, 1u64),
-        .DisassembleNative { va, count } => ("image-disasm", va, count),
+    if query is .SectionsNative { cursor, limit, name } {
+        if !name.is_empty() {
+            return match analysis_native_len("image-sections", path, cursor, limit, 0, name) {
+                .Ok(len) => .NativeJson { len },
+                .Err(_) => read_elf(path, query),
+            }
+        }
+    }
+    let (op, a, b, qname) = match query {
+        .InspectNative => ("image-inspect", 0u64, 0u64, ""),
+        .Map { va } => ("image-map", va, 0u64, ""),
+        .MapOffset { offset } => ("image-map", offset, 1u64, ""),
+        .DisassembleNative { va, count } => ("image-disasm", va, count, ""),
+        .SectionsNative { cursor, limit, name } => ("image-sections", cursor, limit, name.clone()),
+        .SymbolsNative { view, cursor, limit, name } => {
+            let op = match view {
+                .Symbols => "image-symbols",
+                .Imports => "image-imports",
+                .Functions => "image-functions",
+                _ => return read_elf(path, query),
+            }
+            (op, cursor, limit, name.clone())
+        },
         _ => return read_elf(path, query),
     }
     let answer = read_elf(path, query)
     if answer is .Failed { error } {
         if error.code == "not_elf" || error.code == "truncated_header"
-            || (error.code == "unsupported_elf" && op == "image-map") {
-            return match analysis_native_len(op, path, a, b, 0, "") {
+            || (error.code == "unsupported_elf" && op != "image-inspect") {
+            return match analysis_native_len(op, path, a, b, 0, qname) {
                 .Ok(len) => .NativeJson { len },
                 .Err(err) => {
                     if err.code == "not_elf" || err.code == "truncated_header" {

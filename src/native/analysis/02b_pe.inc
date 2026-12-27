@@ -277,11 +277,17 @@ static int pe_export_compare(const void *a, const void *b)
     return 0;
 }
 
+static void coff_build_symbols(void);
+
 static void pe_build_exports(void)
 {
     if (G.pe_exports_loaded)
         return;
     G.pe_exports_loaded = 1;
+    if (G.coff_object) {
+        coff_build_symbols();
+        return;
+    }
     uint32_t er = 0, es = 0;
     if (!pe_dir(PE_DIR_EXPORT, &er, &es))
         return;

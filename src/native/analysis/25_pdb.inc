@@ -1,0 +1,917 @@
+/* Standalone PDB 7.0 (MSF) reader: stream directory, PDB info, DBI modules,
+   optional debug header section table, CodeView symbol records and TPI
+   aggregate type records. Read-only, bounded, streamed from the mmap. */
+
+#define PDB_MAX_DIR_BYTES (64u << 20)
+#define PDB_MAX_STREAMS 65536u
+#define PDB_MAX_RECORDS 2000000u
+
+typedef struct {
+    uint32_t size;
+    uint32_t blocks_off;
+    uint32_t nblocks;
+    int nil;
+} PdbStream;
+
+typedef struct {
+    const uint8_t *map;
+    size_t sz;
+    uint32_t block_size, fpm_block, num_blocks, num_directory_bytes;
+    uint32_t unknown1, block_map_addr;
+    uint8_t *dir;
+    size_t dir_len;
+    PdbStream *streams;
+    uint32_t nstreams;
+} PdbFile;
+
+typedef struct {
+    const PdbFile *p;
+    uint32_t stream;
+    uint64_t size;
+    uint64_t pos;
+    uint8_t buf[4096];
+    uint64_t buf_start;
+    size_t buf_len;
+    int failed;
+} PdbRd;
+
+typedef struct {
+    uint32_t virtual_size, virtual_address, raw_size, raw_offset;
+    uint32_t characteristics;
+    char name[9];
+} PdbSec;
+
+static const char PDB7_MAGIC[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS";
+
+static int pdb_block_size_ok(uint32_t bs)
+{
+    return bs == 512 || bs == 1024 || bs == 2048 || bs == 4096
+        || bs == 8192 || bs == 16384 || bs == 32768;
+}
+
+static int pdb_msf_open(const uint8_t *map, size_t sz, PdbFile *p)
+{
+    memset(p, 0, sizeof *p);
+    p->map = map;
+    p->sz = sz;
+    if (!map || sz < 56 || memcmp(map, PDB7_MAGIC, 32) != 0)
+        return 0;
+    uint32_t bs = rex_rd32(map + 32);
+    uint32_t fpm = rex_rd32(map + 36);
+    uint32_t nb = rex_rd32(map + 40);
+    uint32_t dirbytes = rex_rd32(map + 44);
+    uint32_t unk = rex_rd32(map + 48);
+    uint32_t bmap = rex_rd32(map + 52);
+    if (!pdb_block_size_ok(bs) || !nb || nb > (uint32_t)(sz / bs)
+        || dirbytes < 4 || dirbytes > PDB_MAX_DIR_BYTES || bmap >= nb)
+        return 0;
+    if ((uint64_t)nb * bs > sz) return 0;
+    p->block_size = bs;
+    p->fpm_block = fpm;
+    p->num_blocks = nb;
+    p->num_directory_bytes = dirbytes;
+    p->unknown1 = unk;
+    p->block_map_addr = bmap;
+    uint32_t ndirblocks = (dirbytes + bs - 1) / bs;
+    if ((uint64_t)ndirblocks * 4 > bs) return 0;
+    const uint8_t *bm = map + (uint64_t)bmap * bs;
+    uint8_t *dir = malloc(dirbytes);
+    if (!dir) return 0;
+    size_t copied = 0;
+    for (uint32_t i = 0; i < ndirblocks; ++i) {
+        uint32_t blk = rex_rd32(bm + i * 4);
+        if (blk >= nb) { free(dir); return 0; }
+        size_t take = dirbytes - copied;
+        if (take > bs) take = bs;
+        uint64_t foff = (uint64_t)blk * bs;
+        if (foff + take > sz) { free(dir); return 0; }
+        memcpy(dir + copied, map + foff, take);
+        copied += take;
+    }
+    p->dir = dir;
+    p->dir_len = dirbytes;
+    uint32_t nstreams = rex_rd32(dir);
+    if (nstreams > PDB_MAX_STREAMS || 4 + (uint64_t)nstreams * 4 > dirbytes) {
+        free(dir); p->dir = NULL; return 0;
+    }
+    PdbStream *st = calloc(nstreams ? nstreams : 1, sizeof *st);
+    if (!st) { free(dir); p->dir = NULL; return 0; }
+    size_t cur = 4 + (size_t)nstreams * 4;
+    for (uint32_t i = 0; i < nstreams; ++i) {
+        uint32_t ssize = rex_rd32(dir + 4 + (size_t)i * 4);
+        st[i].size = ssize;
+        if (ssize == 0xffffffffu) {
+            st[i].nil = 1;
+            st[i].nblocks = 0;
+            st[i].blocks_off = (uint32_t)cur;
+            continue;
+        }
+        uint32_t nblk = (uint32_t)(((uint64_t)ssize + bs - 1) / bs);
+        if ((uint64_t)cur + (uint64_t)nblk * 4 > dirbytes) {
+            free(st); free(dir); p->dir = NULL; return 0;
+        }
+        st[i].nblocks = nblk;
+        st[i].blocks_off = (uint32_t)cur;
+        cur += (size_t)nblk * 4;
+    }
+    p->streams = st;
+    p->nstreams = nstreams;
+    return 1;
+}
+
+static void pdb_msf_close(PdbFile *p)
+{
+    if (!p) return;
+    free(p->dir);
+    free(p->streams);
+    memset(p, 0, sizeof *p);
+}
+
+static int pdb_stream_read(const PdbFile *p, uint32_t stream, uint64_t off,
+                           uint8_t *dst, size_t len)
+{
+    if (!p || stream >= p->nstreams) return 0;
+    const PdbStream *s = &p->streams[stream];
+    if (s->nil) return len == 0;
+    if (off > s->size || len > s->size - off) return 0;
+    while (len) {
+        uint64_t bi = off / p->block_size;
+        uint32_t bo = (uint32_t)(off % p->block_size);
+        if (bi >= s->nblocks) return 0;
+        uint32_t blk = rex_rd32(p->dir + s->blocks_off + bi * 4);
+        if (blk >= p->num_blocks) return 0;
+        size_t take = p->block_size - bo;
+        if (take > len) take = len;
+        uint64_t foff = (uint64_t)blk * p->block_size + bo;
+        if (foff + take > p->sz) return 0;
+        memcpy(dst, p->map + foff, take);
+        dst += take;
+        off += take;
+        len -= take;
+    }
+    return 1;
+}
+
+static int pdb_rd_init(PdbRd *r, const PdbFile *p, uint32_t stream)
+{
+    memset(r, 0, sizeof *r);
+    r->p = p;
+    r->stream = stream;
+    if (!p || stream >= p->nstreams) { r->failed = 1; return 0; }
+    if (p->streams[stream].nil) { r->size = 0; return 1; }
+    r->size = p->streams[stream].size;
+    return 1;
+}
+
+static int pdb_rd_ensure(PdbRd *r, size_t *avail)
+{
+    if (r->failed) { *avail = 0; return 0; }
+    if (r->pos >= r->size) { *avail = 0; return 0; }
+    if (r->buf_len && r->pos >= r->buf_start
+        && r->pos < r->buf_start + r->buf_len) {
+        *avail = (size_t)(r->buf_start + r->buf_len - r->pos);
+        return 1;
+    }
+    size_t want = r->size - r->pos > sizeof r->buf
+                ? sizeof r->buf : (size_t)(r->size - r->pos);
+    if (!pdb_stream_read(r->p, r->stream, r->pos, r->buf, want)) {
+        r->failed = 1;
+        *avail = 0;
+        return 0;
+    }
+    r->buf_start = r->pos;
+    r->buf_len = want;
+    *avail = want;
+    return 1;
+}
+
+static int pdb_rd_read(PdbRd *r, uint8_t *dst, size_t n)
+{
+    while (n) {
+        size_t avail = 0;
+        if (!pdb_rd_ensure(r, &avail) || !avail) {
+            r->failed = 1;
+            return 0;
+        }
+        const uint8_t *src = r->buf + (size_t)(r->pos - r->buf_start);
+        size_t take = avail < n ? avail : n;
+        if (dst) { memcpy(dst, src, take); dst += take; }
+        r->pos += take;
+        n -= take;
+    }
+    return 1;
+}
+
+static int pdb_rd_skip(PdbRd *r, uint64_t n)
+{
+    if (r->failed || n > r->size - r->pos) {
+        r->failed = 1;
+        return 0;
+    }
+    r->pos += n;
+    return 1;
+}
+
+static int pdb_rd_seek(PdbRd *r, uint64_t off)
+{
+    if (r->failed || off > r->size) {
+        r->failed = 1;
+        return 0;
+    }
+    r->pos = off;
+    return 1;
+}
+
+static int pdb_rd_u8(PdbRd *r, uint8_t *v)
+{
+    return pdb_rd_read(r, v, 1);
+}
+
+static int pdb_rd_u16(PdbRd *r, uint16_t *v)
+{
+    uint8_t b[2];
+    if (!pdb_rd_read(r, b, 2)) return 0;
+    *v = rex_rd16(b);
+    return 1;
+}
+
+static int pdb_rd_u32(PdbRd *r, uint32_t *v)
+{
+    uint8_t b[4];
+    if (!pdb_rd_read(r, b, 4)) return 0;
+    *v = rex_rd32(b);
+    return 1;
+}
+
+static int pdb_rd_cstr(PdbRd *r, char *out, size_t cap, int *truncated)
+{
+    size_t n = 0;
+    if (truncated) *truncated = 0;
+    if (!cap) return 0;
+    while (r->pos < r->size) {
+        size_t avail = 0;
+        if (!pdb_rd_ensure(r, &avail) || !avail) return 0;
+        const uint8_t *src = r->buf + (size_t)(r->pos - r->buf_start);
+        size_t i = 0;
+        while (i < avail && src[i]) i++;
+        if (i) {
+            size_t cp = i;
+            if (n + cp > cap - 1) {
+                cp = cap - 1 - n;
+                if (truncated) *truncated = 1;
+            }
+            if (cp && out) memcpy(out + n, src, cp);
+            n += cp;
+            r->pos += i;
+        }
+        if (i < avail && src[i] == 0) {
+            r->pos++;
+            out[n] = 0;
+            return 1;
+        }
+    }
+    if (out) out[n < cap ? n : cap - 1] = 0;
+    r->failed = 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------ PDB sections */
+
+static int pdb_parse_sections(const PdbFile *p, uint32_t stream, PdbSec *secs,
+                              size_t max_secs, size_t *nsec_out)
+{
+    *nsec_out = 0;
+    if (!p || stream >= p->nstreams) return 0;
+    const PdbStream *s = &p->streams[stream];
+    if (s->nil) return 0;
+    uint64_t n = s->size / 40;
+    if (n > max_secs) n = max_secs;
+    PdbRd r;
+    if (!pdb_rd_init(&r, p, stream)) return 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        uint8_t h[40];
+        if (!pdb_rd_read(&r, h, 40)) break;
+        PdbSec *sc = &secs[i];
+        size_t nl = 0;
+        while (nl < 8 && h[nl]) nl++;
+        memcpy(sc->name, h, nl);
+        sc->name[nl] = 0;
+        sc->virtual_size = rex_rd32(h + 8);
+        sc->virtual_address = rex_rd32(h + 12);
+        sc->raw_size = rex_rd32(h + 16);
+        sc->raw_offset = rex_rd32(h + 20);
+        sc->characteristics = rex_rd32(h + 36);
+        (*nsec_out)++;
+    }
+    return 1;
+}
+
+static int pdb_rva_for(const PdbSec *secs, size_t nsecs, uint16_t segment,
+                       uint32_t off, uint64_t *rva)
+{
+    if (!segment || segment > nsecs) return 0;
+    const PdbSec *s = &secs[segment - 1];
+    *rva = (uint64_t)s->virtual_address + off;
+    return 1;
+}
+
+static const char *pdb_public_flag_name(uint32_t f)
+{
+    switch (f & 3u) {
+    case 1: return "code";
+    case 2: return "function";
+    case 3: return "code_function";
+    default: return "none";
+    }
+}
+
+static void pdb_emit_sec_flags(Buf *out, uint32_t fl, int *f)
+{
+    char perms[4];
+    perms[0] = (fl & 0x40000000u) ? 'r' : '-';
+    perms[1] = (fl & 0x80000000u) ? 'w' : '-';
+    perms[2] = (fl & 0x20000000u) ? 'x' : '-';
+    perms[3] = 0;
+    buf_key(out, "permissions", f);
+    buf_json_cstr(out, perms, 3);
+    buf_hex_field(out, "characteristics", fl, f);
+}
+
+static void pdb_emit_info(Buf *out, const PdbFile *p, int *f)
+{
+    buf_key(out, "pdb_info", f);
+    if (p->nstreams <= 1) { buf_lit(out, "null"); return; }
+    uint8_t h[28];
+    if (!pdb_stream_read(p, 1, 0, h, 28)) { buf_lit(out, "null"); return; }
+    char guid[40];
+    clr_guid_str(h + 12, guid);
+    buf_ch(out, '{');
+    int xf = 1;
+    buf_hex_field(out, "version", rex_rd32(h), &xf);
+    buf_hex_field(out, "signature", rex_rd32(h + 4), &xf);
+    buf_dec_field(out, "age", rex_rd32(h + 8), &xf);
+    buf_str_field(out, "guid", (const uint8_t *)guid, 36, &xf);
+    buf_ch(out, '}');
+}
+
+static void pdb_emit_modules(Buf *out, const PdbFile *p, uint64_t modi_size,
+                             uint64_t modi_off, int *f)
+{
+    buf_key(out, "module_items", f);
+    buf_ch(out, '[');
+    uint64_t total = 0, emitted = 0, consumed = 0;
+    int trunc = 0, more = 0, first = 1;
+    PdbRd r;
+    if (pdb_rd_init(&r, p, 3) && pdb_rd_seek(&r, modi_off)) {
+        while (consumed + 64 <= modi_size) {
+            uint8_t h[64];
+            if (!pdb_rd_read(&r, h, 64)) { trunc = 1; break; }
+            consumed += 64;
+            if (total >= 65536) { more = 1; break; }
+            total++;
+            char name[512], obj[512];
+            int t1 = 0, t2 = 0;
+            if (!pdb_rd_cstr(&r, name, sizeof name, &t1)
+                || !pdb_rd_cstr(&r, obj, sizeof obj, &t2)) {
+                trunc = 1;
+                break;
+            }
+            consumed = r.pos - modi_off;
+            if (t1 || t2) trunc = 1;
+            if (consumed + 64 <= modi_size) {
+                uint64_t pad = (4 - (consumed & 3)) & 3;
+                if (pad && consumed + pad + 64 <= modi_size) {
+                    if (!pdb_rd_skip(&r, pad)) { trunc = 1; break; }
+                    consumed += pad;
+                }
+            }
+            if (emitted >= 512) continue;
+            if (!first) buf_ch(out, ',');
+            first = 0;
+            emitted++;
+            buf_ch(out, '{');
+            int mf = 1;
+            buf_dec_field(out, "index", total - 1, &mf);
+            buf_str_field(out, "name", (const uint8_t *)name, strlen(name), &mf);
+            buf_str_field(out, "obj_file", (const uint8_t *)obj, strlen(obj), &mf);
+            uint16_t flags = rex_rd16(h + 32);
+            uint16_t stream = rex_rd16(h + 34);
+            uint16_t numfiles = rex_rd16(h + 48);
+            buf_dec_field(out, "stream_index", stream, &mf);
+            buf_hex_field(out, "flags", flags, &mf);
+            buf_bool_field(out, "ec_enabled", (flags & 0x2u) != 0, &mf);
+            buf_dec_field(out, "type_server_index", flags >> 8, &mf);
+            buf_hex_field(out, "sym_bytes", rex_rd32(h + 36), &mf);
+            buf_hex_field(out, "c11_bytes", rex_rd32(h + 40), &mf);
+            buf_hex_field(out, "c13_bytes", rex_rd32(h + 44), &mf);
+            buf_dec_field(out, "source_files", numfiles, &mf);
+            buf_key(out, "name_truncated", &mf);
+            buf_lit(out, t1 ? "true" : "false");
+            buf_ch(out, '}');
+        }
+    } else {
+        trunc = 1;
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "modules_total", total, f);
+    buf_dec_field(out, "modules_emitted", emitted, f);
+    buf_bool_field(out, "modules_truncated", more || trunc, f);
+}
+
+static void pdb_emit_sections(Buf *out, const PdbSec *secs, size_t nsecs, int *f)
+{
+    buf_key(out, "section_items", f);
+    buf_ch(out, '[');
+    for (size_t i = 0; i < nsecs; ++i) {
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int sf = 1;
+        buf_dec_field(out, "index", i, &sf);
+        buf_str_field(out, "name", (const uint8_t *)secs[i].name,
+                      strlen(secs[i].name), &sf);
+        buf_hex_field(out, "virtual_address", secs[i].virtual_address, &sf);
+        buf_hex_field(out, "virtual_size", secs[i].virtual_size, &sf);
+        buf_hex_field(out, "raw_offset", secs[i].raw_offset, &sf);
+        buf_hex_field(out, "raw_size", secs[i].raw_size, &sf);
+        pdb_emit_sec_flags(out, secs[i].characteristics, &sf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "sections_total", nsecs, f);
+}
+
+static int pdb_emit_symbols(Buf *out, const PdbFile *p, uint32_t sym_stream,
+                            const PdbSec *secs, size_t nsecs,
+                            uint64_t cursor, uint64_t limit,
+                            const uint8_t *filter, size_t filter_len, int *f)
+{
+    buf_key(out, "symbol_items", f);
+    buf_ch(out, '[');
+    uint64_t supported = 0, matched = 0, emitted = 0, next = 0;
+    uint64_t records = 0;
+    int more = 0, scan_trunc = 0, parse_err = 0, first = 1;
+    PdbRd r;
+    if (!pdb_rd_init(&r, p, sym_stream)) {
+        parse_err = 1;
+    } else {
+        uint64_t rec_cap = 65536;
+        uint8_t *rec = malloc(rec_cap);
+        if (!rec) {
+            parse_err = 1;
+        } else {
+            while (r.pos + 4 <= r.size) {
+                if (records >= PDB_MAX_RECORDS) { scan_trunc = 1; break; }
+                uint16_t rlen = 0, kind = 0;
+                if (!pdb_rd_u16(&r, &rlen) || !pdb_rd_u16(&r, &kind)) {
+                    parse_err = 1;
+                    break;
+                }
+                if (rlen < 2) { parse_err = 1; break; }
+                size_t payload_len = rlen - 2;
+                if (payload_len > r.size - r.pos) { parse_err = 1; break; }
+                if (payload_len > rec_cap) {
+                    if (!pdb_rd_skip(&r, payload_len)) { parse_err = 1; break; }
+                    records++;
+                    continue;
+                }
+                if (!pdb_rd_read(&r, rec, payload_len)) { parse_err = 1; break; }
+                records++;
+                const uint8_t *nm = NULL;
+                size_t nml = 0;
+                const char *kname = NULL;
+                uint32_t pflags = 0, type_index = 0, data_off = 0;
+                uint16_t seg = 0, module = 0;
+                uint32_t sym_off = 0;
+                int is_sym = 1;
+                switch (kind) {
+                case 0x110e: /* S_PUB32 */
+                    if (payload_len < 10) { is_sym = 0; break; }
+                    pflags = rex_rd32(rec);
+                    data_off = rex_rd32(rec + 4);
+                    seg = rex_rd16(rec + 8);
+                    nm = rec + 10; nml = payload_len - 10;
+                    kname = "public";
+                    break;
+                case 0x110d: /* S_GDATA32 */
+                case 0x110c: /* S_LDATA32 */
+                case 0x1112: /* S_GTHREAD32 */
+                case 0x1111: /* S_LTHREAD32 */
+                    if (payload_len < 10) { is_sym = 0; break; }
+                    type_index = rex_rd32(rec);
+                    data_off = rex_rd32(rec + 4);
+                    seg = rex_rd16(rec + 8);
+                    nm = rec + 10; nml = payload_len - 10;
+                    kname = kind == 0x110c ? "local_data"
+                          : kind == 0x1112 || kind == 0x1111 ? "thread_data"
+                          : "global_data";
+                    break;
+                case 0x1125: /* S_PROCREF */
+                case 0x1127: /* S_LPROCREF */
+                    if (payload_len < 10) { is_sym = 0; break; }
+                    sym_off = rex_rd32(rec + 4);
+                    module = rex_rd16(rec + 8);
+                    nm = rec + 10; nml = payload_len - 10;
+                    kname = kind == 0x1125 ? "proc_ref" : "local_proc_ref";
+                    break;
+                case 0x1108: /* S_UDT */
+                    if (payload_len < 4) { is_sym = 0; break; }
+                    type_index = rex_rd32(rec);
+                    nm = rec + 4; nml = payload_len - 4;
+                    kname = "udt";
+                    break;
+                default:
+                    is_sym = 0;
+                    break;
+                }
+                if (!is_sym) continue;
+                size_t nl = 0;
+                while (nl < nml && nm[nl]) nl++;
+                if (nl == 0 || nl >= nml) continue;
+                supported++;
+                if (filter_len && !clr_compare_substr(nm, nl, filter, filter_len))
+                    continue;
+                uint64_t mi = matched++;
+                if (mi < cursor) continue;
+                if (emitted >= limit) {
+                    if (!more) next = mi;
+                    more = 1;
+                    continue;
+                }
+                if (!first) buf_ch(out, ',');
+                first = 0;
+                emitted++;
+                buf_ch(out, '{');
+                int sf = 1;
+                buf_dec_field(out, "index", mi, &sf);
+                buf_str_field(out, "name", nm, nl, &sf);
+                buf_key(out, "kind", &sf);
+                buf_json_cstr(out, kname, strlen(kname));
+                buf_hex_field(out, "record_kind", kind, &sf);
+                buf_hex_field(out, "record_offset", records - 1, &sf);
+                if (kind == 0x110e) {
+                    buf_hex_field(out, "flags", pflags, &sf);
+                    buf_key(out, "flag_name", &sf);
+                    const char *pfn = pdb_public_flag_name(pflags);
+                    buf_json_cstr(out, pfn, strlen(pfn));
+                    buf_bool_field(out, "code", (pflags & 1u) != 0, &sf);
+                    buf_bool_field(out, "function", (pflags & 2u) != 0, &sf);
+                    buf_bool_field(out, "managed", (pflags & 4u) != 0, &sf);
+                    buf_bool_field(out, "msil", (pflags & 8u) != 0, &sf);
+                }
+                if (type_index) buf_hex_field(out, "type_index", type_index, &sf);
+                if (kind == 0x1125 || kind == 0x1127) {
+                    buf_hex_field(out, "sym_offset", sym_off, &sf);
+                    buf_dec_field(out, "module", module, &sf);
+                } else {
+                    buf_dec_field(out, "segment", seg, &sf);
+                    buf_hex_field(out, "offset", data_off, &sf);
+                    uint64_t rva = 0;
+                    if (pdb_rva_for(secs, nsecs, seg, data_off, &rva))
+                        buf_hex_field(out, "rva", rva, &sf);
+                }
+                buf_ch(out, '}');
+            }
+            free(rec);
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "symbols_offset", cursor, f);
+    buf_dec_field(out, "symbols_emitted", emitted, f);
+    buf_dec_field(out, "symbols_total", supported, f);
+    buf_dec_field(out, "symbols_matched", matched, f);
+    buf_dec_field(out, "symbol_records_total", records, f);
+    buf_bool_field(out, "symbols_truncated", more, f);
+    if (more) buf_dec_field(out, "next_cursor", next, f);
+    if (scan_trunc) buf_bool_field(out, "symbols_scan_truncated", 1, f);
+    if (parse_err) buf_bool_field(out, "symbols_parse_error", 1, f);
+    return more;
+}
+
+static int pdb_cv_numeric(const uint8_t *p, size_t n, size_t *pos, uint64_t *out)
+{
+    if (*pos + 2 > n) return 0;
+    uint16_t leaf = rex_rd16(p + *pos);
+    *pos += 2;
+    if (leaf < 0x8000u) { *out = leaf; return 1; }
+    switch (leaf) {
+    case 0x8000: if (*pos + 1 > n) return 0; *out = p[(*pos)++]; return 1;
+    case 0x8001: if (*pos + 2 > n) return 0; *out = (uint64_t)(int64_t)(int16_t)rex_rd16(p + *pos); *pos += 2; return 1;
+    case 0x8002: if (*pos + 2 > n) return 0; *out = rex_rd16(p + *pos); *pos += 2; return 1;
+    case 0x8003: if (*pos + 4 > n) return 0; *out = (uint64_t)(int64_t)(int32_t)rex_rd32(p + *pos); *pos += 4; return 1;
+    case 0x8004: if (*pos + 4 > n) return 0; *out = rex_rd32(p + *pos); *pos += 4; return 1;
+    case 0x8009: case 0x800a:
+        if (*pos + 8 > n) return 0;
+        *out = rex_rd64(p + *pos);
+        *pos += 8;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static const char *pdb_type_kind_name(uint16_t k)
+{
+    switch (k) {
+    case 0x1504: return "class";
+    case 0x1505: return "struct";
+    case 0x1506: return "union";
+    case 0x1507: return "enum";
+    case 0x1519: return "interface";
+    default: return NULL;
+    }
+}
+
+static void pdb_emit_types(Buf *out, const PdbFile *p, uint32_t tpi_stream, int *f)
+{
+    buf_key(out, "type_items", f);
+    buf_ch(out, '[');
+    uint64_t total = 0, emitted = 0, rec_index = 0, all_records = 0;
+    int trunc = 0, parse_err = 0, first = 1;
+    uint8_t h[56];
+    if (tpi_stream == 0xffffu || !pdb_stream_read(p, tpi_stream, 0, h, 56)) {
+        buf_ch(out, ']');
+        buf_lit(out, ",\"types_present\":false");
+        buf_dec_field(out, "types_total", 0, f);
+        buf_dec_field(out, "types_emitted", 0, f);
+        buf_bool_field(out, "types_truncated", 0, f);
+        return;
+    }
+    uint32_t hdr_size = rex_rd32(h + 4);
+    uint32_t idx_begin = rex_rd32(h + 8);
+    uint32_t idx_end = rex_rd32(h + 12);
+    uint32_t rec_bytes = rex_rd32(h + 16);
+    if (hdr_size < 56 || hdr_size > p->streams[tpi_stream].size) {
+        buf_ch(out, ']');
+        buf_lit(out, ",\"types_present\":false");
+        buf_dec_field(out, "types_total", 0, f);
+        buf_dec_field(out, "types_emitted", 0, f);
+        buf_bool_field(out, "types_truncated", 0, f);
+        return;
+    }
+    if ((uint64_t)hdr_size + rec_bytes > p->streams[tpi_stream].size)
+        rec_bytes = (uint32_t)(p->streams[tpi_stream].size - hdr_size);
+    uint8_t *rec = malloc(65536);
+    PdbRd r;
+    if (!rec || !pdb_rd_init(&r, p, tpi_stream) || !pdb_rd_seek(&r, hdr_size)) {
+        parse_err = 1;
+    } else {
+        uint64_t end = (uint64_t)hdr_size + rec_bytes;
+        while (r.pos + 4 <= end && r.pos + 4 <= r.size) {
+            uint16_t rlen = 0, kind = 0;
+            if (!pdb_rd_u16(&r, &rlen) || !pdb_rd_u16(&r, &kind)) {
+                parse_err = 1;
+                break;
+            }
+            if (rlen < 2) { parse_err = 1; break; }
+            size_t plen = rlen - 2;
+            if (plen > end - r.pos || plen > r.size - r.pos) {
+                parse_err = 1;
+                break;
+            }
+            if (plen > 65536) {
+                if (!pdb_rd_skip(&r, plen)) { parse_err = 1; break; }
+                rec_index++;
+                continue;
+            }
+            if (!pdb_rd_read(&r, rec, plen)) { parse_err = 1; break; }
+            uint64_t this_idx = rec_index++;
+            all_records++;
+            const char *kname = pdb_type_kind_name(kind);
+            if (!kname) continue;
+            total++;
+            if (emitted >= 256) continue;
+            size_t pos = 0;
+            uint64_t size_val = 0;
+            uint16_t count = 0, opts = 0;
+            if (kind == 0x1507) {
+                if (plen < 4) { parse_err = 1; continue; }
+                count = rex_rd16(rec);
+                opts = rex_rd16(rec + 2);
+                if (plen < 12) { parse_err = 1; continue; }
+                pos = 12;
+            } else if (kind == 0x1506) {
+                if (plen < 4) { parse_err = 1; continue; }
+                count = rex_rd16(rec);
+                opts = rex_rd16(rec + 2);
+                if (plen < 8) { parse_err = 1; continue; }
+                pos = 8;
+                if (!pdb_cv_numeric(rec, plen, &pos, &size_val)) { parse_err = 1; continue; }
+            } else {
+                if (plen < 4) { parse_err = 1; continue; }
+                count = rex_rd16(rec);
+                opts = rex_rd16(rec + 2);
+                if (plen < 16) { parse_err = 1; continue; }
+                pos = 16;
+                if (!pdb_cv_numeric(rec, plen, &pos, &size_val)) { parse_err = 1; continue; }
+            }
+            size_t nl = 0;
+            while (pos + nl < plen && rec[pos + nl]) nl++;
+            if (pos + nl >= plen) { parse_err = 1; continue; }
+            const uint8_t *nm = rec + pos;
+            if (!first) buf_ch(out, ',');
+            first = 0;
+            emitted++;
+            buf_ch(out, '{');
+            int tf = 1;
+            buf_hex_field(out, "type_index", idx_begin + (uint32_t)this_idx, &tf);
+            buf_dec_field(out, "record_index", this_idx, &tf);
+            buf_key(out, "kind", &tf);
+            buf_json_cstr(out, kname, strlen(kname));
+            buf_hex_field(out, "record_kind", kind, &tf);
+            buf_str_field(out, "name", nm, nl, &tf);
+            buf_dec_field(out, "members", count, &tf);
+            buf_hex_field(out, "properties", opts, &tf);
+            if (kind != 0x1507)
+                buf_hex_field(out, "size", size_val, &tf);
+            buf_ch(out, '}');
+        }
+    }
+    free(rec);
+    buf_ch(out, ']');
+    buf_bool_field(out, "types_present", 1, f);
+    buf_dec_field(out, "types_total", total, f);
+    buf_dec_field(out, "types_emitted", emitted, f);
+    buf_dec_field(out, "type_records_total", all_records, f);
+    buf_bool_field(out, "types_truncated", total > emitted || trunc, f);
+    if (parse_err) buf_bool_field(out, "types_parse_error", 1, f);
+    buf_hex_field(out, "type_index_begin", idx_begin, f);
+    buf_hex_field(out, "type_index_end", idx_end, f);
+    buf_dec_field(out, "type_record_bytes", rec_bytes, f);
+}
+
+static int emit_pdb_query(Buf *out, const uint8_t *path, size_t path_len,
+                          uint64_t cursor, uint64_t limit,
+                          const uint8_t *filter, size_t filter_len)
+{
+    if (limit == 0) limit = 64;
+    if (limit > 512) limit = 512;
+    const uint8_t *map = NULL;
+    size_t sz = 0;
+    int rc = fmt_open_map(path, path_len, &map, &sz);
+    if (rc != AN_OK) return rc;
+    PdbFile p;
+    if (!pdb_msf_open(map, sz, &p)) {
+        fmt_close_map(map, sz);
+        return AN_ERR_FORMAT;
+    }
+    buf_ch(out, '{');
+    int f = 1;
+    buf_dec_field(out, "schema_version", 1, &f);
+    buf_hex_field(out, "size", sz, &f);
+    buf_key(out, "format", &f);
+    buf_json_cstr(out, "PDB", 3);
+    buf_dec_field(out, "msf_version", 7, &f);
+    buf_dec_field(out, "block_size", p.block_size, &f);
+    buf_dec_field(out, "num_blocks", p.num_blocks, &f);
+    buf_hex_field(out, "num_directory_bytes", p.num_directory_bytes, &f);
+    buf_dec_field(out, "streams_total", p.nstreams, &f);
+    buf_key(out, "stream_items", &f);
+    buf_ch(out, '[');
+    uint64_t slim = p.nstreams < 256 ? p.nstreams : 256;
+    for (uint64_t i = 0; i < slim; ++i) {
+        if (i) buf_ch(out, ',');
+        buf_ch(out, '{');
+        int sf = 1;
+        buf_dec_field(out, "index", i, &sf);
+        if (p.streams[i].nil) {
+            buf_bool_field(out, "nil", 1, &sf);
+        } else {
+            buf_hex_field(out, "size", p.streams[i].size, &sf);
+            buf_dec_field(out, "blocks", p.streams[i].nblocks, &sf);
+        }
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_bool_field(out, "streams_truncated", p.nstreams > slim, &f);
+
+    pdb_emit_info(out, &p, &f);
+
+    /* DBI stream. */
+    uint32_t sym_stream = 0xffffu, tpi_stream = 0xffffu, sec_stream = 0xffffu;
+    uint64_t modi_off = 64, modi_size = 0;
+    int have_dbi = 0;
+    buf_key(out, "dbi", &f);
+    uint8_t dh[64];
+    if (p.nstreams > 3 && pdb_stream_read(&p, 3, 0, dh, 64)
+        && (int32_t)rex_rd32(dh) == -1) {
+        have_dbi = 1;
+        buf_ch(out, '{');
+        int df = 1;
+        buf_hex_field(out, "version_signature", rex_rd32(dh), &df);
+        buf_hex_field(out, "version_header", rex_rd32(dh + 4), &df);
+        buf_dec_field(out, "age", rex_rd32(dh + 8), &df);
+        buf_dec_field(out, "global_stream_index", rex_rd16(dh + 12), &df);
+        uint16_t build = rex_rd16(dh + 14);
+        buf_hex_field(out, "build_number", build, &df);
+        buf_dec_field(out, "build_major", (build >> 8) & 0x7f, &df);
+        buf_dec_field(out, "build_minor", build & 0xff, &df);
+        buf_bool_field(out, "new_version_format", (build & 0x8000u) != 0, &df);
+        uint16_t pub_stream = rex_rd16(dh + 16);
+        buf_dec_field(out, "public_stream_index", pub_stream, &df);
+        buf_hex_field(out, "pdb_dll_version", rex_rd16(dh + 18), &df);
+        sym_stream = rex_rd16(dh + 20);
+        buf_dec_field(out, "sym_record_stream_index", sym_stream, &df);
+        buf_dec_field(out, "pdb_dll_rbld", rex_rd16(dh + 22), &df);
+        uint32_t ms = rex_rd32(dh + 24), scs = rex_rd32(dh + 28);
+        uint32_t sms = rex_rd32(dh + 32), fis = rex_rd32(dh + 36);
+        uint32_t tss = rex_rd32(dh + 40), optsz = rex_rd32(dh + 48);
+        uint32_t ecs = rex_rd32(dh + 52);
+        uint16_t dflags = rex_rd16(dh + 56);
+        uint16_t machine = rex_rd16(dh + 58);
+        buf_hex_field(out, "flags_raw", dflags, &df);
+        buf_key(out, "flags", &df);
+        buf_ch(out, '[');
+        int fl_first = 1;
+        if (dflags & 1u) { buf_json_cstr(out, "incremental_linking", 19); fl_first = 0; }
+        if (dflags & 2u) { if (!fl_first) buf_ch(out, ','); buf_json_cstr(out, "stripped", 8); fl_first = 0; }
+        if (dflags & 4u) { if (!fl_first) buf_ch(out, ','); buf_json_cstr(out, "has_ctypes", 10); fl_first = 0; }
+        buf_ch(out, ']');
+        buf_key(out, "machine", &df);
+        const char *mn = coff_machine_name(machine);
+        buf_json_cstr(out, mn, strlen(mn));
+        buf_dec_field(out, "machine_id", machine, &df);
+        buf_hex_field(out, "module_substream_size", ms, &df);
+        buf_hex_field(out, "section_contrib_size", scs, &df);
+        buf_hex_field(out, "section_map_size", sms, &df);
+        buf_hex_field(out, "file_info_size", fis, &df);
+        buf_hex_field(out, "type_server_size", tss, &df);
+        buf_hex_field(out, "optional_debug_header_size", optsz, &df);
+        buf_hex_field(out, "ec_substream_size", ecs, &df);
+        uint64_t dbi_sz = p.streams[3].size;
+        if (ms && (uint64_t)64 + ms <= dbi_sz && ms < (16u << 20)) {
+            modi_off = 64;
+            modi_size = ms;
+        }
+        if (optsz && (uint64_t)optsz <= dbi_sz
+            && (dbi_sz - optsz) >= 64 && (optsz % 2) == 0) {
+            uint64_t ooff = dbi_sz - optsz;
+            uint32_t nopt = optsz / 2;
+            if (nopt > 32) nopt = 32;
+            uint8_t optb[64];
+            if (pdb_stream_read(&p, 3, ooff, optb, nopt * 2)) {
+                if (nopt > 5) {
+                    sec_stream = rex_rd16(optb + 5 * 2);
+                }
+                buf_dec_field(out, "section_header_stream_index", sec_stream, &df);
+            }
+        }
+        buf_ch(out, '}');
+    } else {
+        buf_lit(out, "null");
+    }
+    (void)have_dbi;
+    if (have_dbi) {
+        uint32_t pub_stream = 0, pub_off = 0;
+        uint8_t dh2[64];
+        if (pdb_stream_read(&p, 3, 0, dh2, 64)) {
+            pub_stream = rex_rd16(dh2 + 16);
+            if (pub_stream != 0xffffu) {
+                uint8_t ph[28];
+                if (pdb_stream_read(&p, pub_stream, 0, ph, 28)) {
+                    buf_key(out, "publics", &f);
+                    buf_ch(out, '{');
+                    int pf = 1;
+                    buf_hex_field(out, "sym_hash", rex_rd32(ph), &pf);
+                    buf_hex_field(out, "addr_map", rex_rd32(ph + 4), &pf);
+                    buf_dec_field(out, "num_thunks", rex_rd32(ph + 8), &pf);
+                    buf_dec_field(out, "size_of_thunk", rex_rd32(ph + 12), &pf);
+                    buf_dec_field(out, "num_sections", rex_rd32(ph + 24), &pf);
+                    buf_ch(out, '}');
+                }
+                pub_off = 0;
+            }
+        }
+        (void)pub_off;
+    }
+    pdb_emit_modules(out, &p, modi_size, modi_off, &f);
+
+    PdbSec secs[256];
+    size_t nsecs = 0;
+    if (sec_stream != 0xffffu)
+        pdb_parse_sections(&p, sec_stream, secs, 256, &nsecs);
+    pdb_emit_sections(out, secs, nsecs, &f);
+
+    int sym_more = 0;
+    if (sym_stream != 0xffffu) {
+        sym_more = pdb_emit_symbols(out, &p, sym_stream, secs, nsecs, cursor, limit,
+                                    filter, filter_len, &f);
+    } else {
+        buf_key(out, "symbol_items", &f);
+        buf_lit(out, "[]");
+        buf_dec_field(out, "symbols_offset", cursor, &f);
+        buf_dec_field(out, "symbols_emitted", 0, &f);
+        buf_dec_field(out, "symbols_total", 0, &f);
+        buf_dec_field(out, "symbols_matched", 0, &f);
+        buf_bool_field(out, "symbols_truncated", 0, &f);
+    }
+
+    tpi_stream = p.nstreams > 2 ? 2 : 0xffffu;
+    pdb_emit_types(out, &p, tpi_stream, &f);
+
+    buf_key(out, "stop_reason", &f);
+    buf_json_cstr(out, sym_more ? "page_limit" : "end", sym_more ? 10 : 3);
+    buf_ch(out, '}');
+    pdb_msf_close(&p);
+    fmt_close_map(map, sz);
+    return AN_OK;
+}

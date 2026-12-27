@@ -1639,6 +1639,8 @@ static const char *fmt_elf_machine_name(uint16_t m)
     }
 }
 
+static int clr_pe_runtime_present(const uint8_t *map, size_t sz);
+
 static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
 {
     const uint8_t *map = NULL;
@@ -1698,6 +1700,8 @@ static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
                             || (!pm.plus && pm.machine == 0x14c))
                            && pe_code_layout(map, sz, pm.secoff, pm.nsecs, pm.image_base), &f);
             pe_emit_summary_fields(out, &pm, &f);
+            if (clr_pe_runtime_present(map, sz))
+                buf_bool_field(out, "clr_runtime", 1, &f);
         }
     } else if (sz >= 24 && map[0] == 0xca && map[1] == 0xfe && map[2] == 0xba
                && map[3] == 0xbe && fmt_rd16be(map + 6) >= 45 && fmt_rd16be(map + 6) <= 100) {
@@ -1763,6 +1767,32 @@ static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
                 f = f2;
             }
         }
+    } else if (sz >= 20 && map[0] != 'M' && map[0] != 0x7f
+               && (rex_rd16(map) == 0x14c || rex_rd16(map) == 0x8664
+                   || rex_rd16(map) == 0x1c0 || rex_rd16(map) == 0x1c4
+                   || rex_rd16(map) == 0xaa64)) {
+        CoffInfo ci;
+        if (coff_open(map, sz, &ci)) {
+            matched = 1;
+            buf_key(out, "format", &f);
+            buf_json_cstr(out, "COFF", 4);
+            buf_key(out, "kind", &f);
+            buf_json_cstr(out, "coff", 4);
+            buf_key(out, "arch", &f);
+            const char *an = coff_machine_name(ci.machine);
+            buf_json_cstr(out, an, strlen(an));
+            buf_dec_field(out, "bits", ci.machine == 0x8664 || ci.machine == 0xaa64 ? 64 : 32, &f);
+            buf_hex_field(out, "timestamp", ci.timestamp, &f);
+            buf_dec_field(out, "sections", ci.nsecs, &f);
+            int exec = 0;
+            for (uint16_t si = 0; si < ci.nsecs; ++si) {
+                uint32_t ch = rex_rd32(map + ci.secoff + (uint64_t)si * 40 + 36);
+                if (ch & 0x20000000u) exec = 1;
+            }
+            buf_bool_field(out, "engine_supported",
+                           (ci.machine == 0x14c || ci.machine == 0x8664)
+                           && ci.optsz == 0 && exec, &f);
+        }
     } else if (sz >= 22 && map[0] == 'P' && map[1] == 'K') {
         ZipDir zd;
         if (zip_find_eocd(map, sz, &zd)) {
@@ -1795,13 +1825,24 @@ static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
         buf_json_cstr(out, "wasm", 4);
         buf_dec_field(out, "version", rex_rd32(map + 4), &f);
         buf_bool_field(out, "engine_supported", 0, &f);
+    } else if (sz >= 56 && memcmp(map, "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS", 29) == 0) {
+        matched = 1;
+        buf_key(out, "format", &f);
+        buf_json_cstr(out, "PDB", 3);
+        buf_key(out, "kind", &f);
+        buf_json_cstr(out, "pdb", 3);
+        buf_dec_field(out, "msf_version", 7, &f);
+        buf_dec_field(out, "block_size", rex_rd32(map + 32), &f);
+        buf_dec_field(out, "num_blocks", rex_rd32(map + 40), &f);
+        buf_hex_field(out, "num_directory_bytes", rex_rd32(map + 44), &f);
+        buf_bool_field(out, "engine_supported", 1, &f);
     } else if (sz >= 8 && memcmp(map, "!<arch>\n", 8) == 0) {
         matched = 1;
         buf_key(out, "format", &f);
         buf_json_cstr(out, "ar", 2);
         buf_key(out, "kind", &f);
         buf_json_cstr(out, "archive", 7);
-        buf_bool_field(out, "engine_supported", 0, &f);
+        buf_bool_field(out, "engine_supported", 1, &f);
     }
     if (!matched) {
         buf_key(out, "format", &f);

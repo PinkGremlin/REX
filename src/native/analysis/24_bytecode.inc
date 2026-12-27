@@ -11,6 +11,7 @@ enum {
     BC_FMT_JVM = 1,
     BC_FMT_DEX = 2,
     BC_FMT_WASM = 3,
+    BC_FMT_CLR = 4,
 };
 
 enum {
@@ -51,6 +52,7 @@ typedef struct {
 typedef struct {
     uint32_t start, end, handler;
     int32_t type;
+    uint32_t catch_token;
     uint8_t catch_all;
 } BcHandler;
 
@@ -69,6 +71,7 @@ typedef struct {
     const char *stop_reason;
     uint32_t max_stack;
     uint32_t max_locals;
+    const ClrMeta *clr;
 } BcCode;
 
 typedef struct {
@@ -173,6 +176,7 @@ static int bc_add_handler(BcCode *bc, uint32_t start, uint32_t end,
     h->end = end;
     h->handler = handler;
     h->type = type;
+    h->catch_token = 0;
     h->catch_all = (uint8_t)(catch_all != 0);
     return 1;
 }
@@ -588,6 +592,12 @@ static void bc_emit_handlers(Buf *out, int *f, const BcCode *bc)
         buf_hex_field(out, "start", h->start, &hf);
         buf_hex_field(out, "end", h->end, &hf);
         buf_hex_field(out, "handler", h->handler, &hf);
+        if (h->catch_token) {
+            char ct[16];
+            snprintf(ct, sizeof ct, "0x%08x", h->catch_token);
+            buf_key(out, "catch_type_token", &hf);
+            buf_json_cstr(out, ct, strlen(ct));
+        }
         if (h->catch_all) buf_bool_field(out, "catch_all", 1, &hf);
         else if (h->type >= 0) buf_dec_field(out, "type_index", (uint64_t)h->type, &hf);
         buf_ch(out, '}');
@@ -628,6 +638,10 @@ static int bc_detect_format(const uint8_t *map, size_t sz, int *fmt)
     }
     DexInfo dx;
     if (dex_open(map, sz, &dx)) { *fmt = BC_FMT_DEX; return 1; }
+    if (sz >= 64 && map[0] == 'M' && map[1] == 'Z' && clr_pe_runtime_present(map, sz)) {
+        *fmt = BC_FMT_CLR;
+        return 1;
+    }
     return 0;
 }
 
@@ -647,6 +661,11 @@ static int bc_wasm_list(Buf *out, const uint8_t *map, size_t sz, uint64_t cursor
 static int bc_wasm_detail(Buf *out, const uint8_t *map, size_t sz, uint64_t cursor,
                           uint64_t limit, uint64_t line_limit,
                           const uint8_t *selector, size_t selector_len);
+static int bc_clr_list(Buf *out, const uint8_t *map, size_t sz, uint64_t cursor,
+                       uint64_t limit, const uint8_t *filter, size_t filter_len);
+static int bc_clr_detail(Buf *out, const uint8_t *map, size_t sz, uint64_t cursor,
+                         uint64_t limit, uint64_t line_limit,
+                         const uint8_t *selector, size_t selector_len);
 
 static int bc_selector_index(const uint8_t *sel, size_t len, uint64_t *out)
 {
@@ -711,6 +730,8 @@ static int emit_bytecode_query(Buf *out, const uint8_t *path, size_t path_len,
         r = bc_jvm_list(out, map, sz, cursor, limit, filter, filter_len);
     else if (fmt == BC_FMT_DEX)
         r = bc_dex_list(out, map, sz, cursor, limit, filter, filter_len);
+    else if (fmt == BC_FMT_CLR)
+        r = bc_clr_list(out, map, sz, cursor, limit, filter, filter_len);
     else
         r = bc_wasm_list(out, map, sz, cursor, limit, filter, filter_len);
     fmt_close_map(map, sz);
@@ -740,6 +761,9 @@ static int emit_bytecodemethod_query(Buf *out, const uint8_t *path, size_t path_
                           selector, selector_len);
     else if (fmt == BC_FMT_DEX)
         r = bc_dex_detail(out, map, sz, cursor, limit, line_limit,
+                          selector, selector_len);
+    else if (fmt == BC_FMT_CLR)
+        r = bc_clr_detail(out, map, sz, cursor, limit, line_limit,
                           selector, selector_len);
     else
         r = bc_wasm_detail(out, map, sz, cursor, limit, line_limit,

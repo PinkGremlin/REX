@@ -1560,7 +1560,10 @@ static int x86_direct_call_target(const cs_insn *ci, uint64_t *target)
                             | ((uint32_t)b[k + 3] << 16) | ((uint32_t)b[k + 4] << 24));
     uint64_t resolved = 0;
     uint64_t next = ci->address + ci->size;
-    if (etrel_rip_target(ci->address, ci->address + k + 1, next, &resolved)) {
+    if (G.coff_object
+        && coff_reloc_target(ci->address, ci->address + k + 1, &resolved)) {
+        *target = resolved;
+    } else if (etrel_rip_target(ci->address, ci->address + k + 1, next, &resolved)) {
         *target = resolved;
     } else if (rel == 0 && G.e_type == 1) {
         return 0; /* PIC thunk call to the next instruction */

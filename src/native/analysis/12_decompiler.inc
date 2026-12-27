@@ -2259,6 +2259,160 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "writev", 3, 0 },
 };
 
+static int dec_str_compare(const char *a, size_t alen, const char *b);
+
+/* Windows API arities used for import/IAT call recovery. */
+static const DecKnownArity dec_win_arity_table[] = {
+    { "CloseHandle", 1, 0 },
+    { "CoInitialize", 1, 0 },
+    { "CoTaskMemFree", 1, 0 },
+    { "CoUninitialize", 0, 0 },
+    { "CopyMemory", 3, 0 },
+    { "CreateEventA", 4, 0 },
+    { "CreateEventW", 4, 0 },
+    { "CreateFileA", 7, 0 },
+    { "CreateFileMappingA", 6, 0 },
+    { "CreateFileMappingW", 6, 0 },
+    { "CreateFileW", 7, 0 },
+    { "CreateMutexA", 3, 0 },
+    { "CreateMutexW", 3, 0 },
+    { "CreateProcessA", 10, 0 },
+    { "CreateProcessW", 10, 0 },
+    { "CreateThread", 6, 0 },
+    { "ExitProcess", 1, 0 },
+    { "ExitThread", 1, 0 },
+    { "FlushInstructionCache", 3, 0 },
+    { "FreeLibrary", 1, 0 },
+    { "GetCommandLineA", 0, 0 },
+    { "GetCommandLineW", 0, 0 },
+    { "GetCurrentProcess", 0, 0 },
+    { "GetCurrentProcessId", 0, 0 },
+    { "GetCurrentThreadId", 0, 0 },
+    { "GetDlgItemTextA", 4, 0 },
+    { "GetDlgItemTextW", 4, 0 },
+    { "GetEnvironmentVariableA", 3, 0 },
+    { "GetEnvironmentVariableW", 3, 0 },
+    { "GetLastError", 0, 0 },
+    { "GetModuleFileNameA", 3, 0 },
+    { "GetModuleFileNameW", 3, 0 },
+    { "GetModuleHandleA", 1, 0 },
+    { "GetModuleHandleW", 1, 0 },
+    { "GetProcAddress", 2, 0 },
+    { "GetProcessHeap", 0, 0 },
+    { "GetSystemTimeAsFileTime", 1, 0 },
+    { "GetTickCount", 0, 0 },
+    { "GetTickCount64", 0, 0 },
+    { "GetVersion", 0, 0 },
+    { "GetVersionExA", 1, 0 },
+    { "GetVersionExW", 1, 0 },
+    { "GetWindowTextA", 3, 0 },
+    { "GetWindowTextW", 3, 0 },
+    { "GlobalAlloc", 2, 0 },
+    { "GlobalFree", 1, 0 },
+    { "HeapAlloc", 3, 0 },
+    { "HeapFree", 3, 0 },
+    { "HeapReAlloc", 4, 0 },
+    { "IsDebuggerPresent", 0, 0 },
+    { "LdrLoadDll", 4, 0 },
+    { "LoadLibraryA", 1, 0 },
+    { "LoadLibraryExA", 3, 0 },
+    { "LoadLibraryExW", 3, 0 },
+    { "LoadLibraryW", 1, 0 },
+    { "LoadStringA", 4, 0 },
+    { "LoadStringW", 4, 0 },
+    { "LocalAlloc", 2, 0 },
+    { "LocalFree", 1, 0 },
+    { "MapViewOfFile", 5, 0 },
+    { "MessageBoxA", 4, 0 },
+    { "MessageBoxW", 4, 0 },
+    { "MultiByteToWideChar", 6, 0 },
+    { "NtAllocateVirtualMemory", 6, 0 },
+    { "NtProtectVirtualMemory", 5, 0 },
+    { "NtQueryVirtualMemory", 6, 0 },
+    { "PostMessageA", 4, 0 },
+    { "PostMessageW", 4, 0 },
+    { "QueryPerformanceCounter", 1, 0 },
+    { "QueryPerformanceFrequency", 1, 0 },
+    { "ReadFile", 5, 0 },
+    { "RegCloseKey", 1, 0 },
+    { "RegOpenKeyExA", 5, 0 },
+    { "RegOpenKeyExW", 5, 0 },
+    { "RegQueryValueExA", 6, 0 },
+    { "RegQueryValueExW", 6, 0 },
+    { "RegSetValueExA", 6, 0 },
+    { "RegSetValueExW", 6, 0 },
+    { "ResetEvent", 1, 0 },
+    { "RtlAdjustPrivilege", 4, 0 },
+    { "RtlAllocateHeap", 3, 0 },
+    { "RtlCaptureContext", 1, 0 },
+    { "RtlCompareMemory", 3, 0 },
+    { "RtlEqualMemory", 3, 0 },
+    { "RtlFillMemory", 3, 0 },
+    { "RtlFreeHeap", 3, 0 },
+    { "RtlGetVersion", 1, 0 },
+    { "RtlInitUnicodeString", 2, 0 },
+    { "RtlLookupFunctionEntry", 3, 0 },
+    { "RtlMoveMemory", 3, 0 },
+    { "RtlZeroMemory", 2, 0 },
+    { "SHGetFolderPathA", 5, 0 },
+    { "SHGetFolderPathW", 5, 0 },
+    { "SendMessageA", 4, 0 },
+    { "SendMessageW", 4, 0 },
+    { "SetConsoleCtrlHandler", 2, 0 },
+    { "SetEvent", 1, 0 },
+    { "SetLastError", 1, 0 },
+    { "Sleep", 1, 0 },
+    { "SysAllocString", 1, 0 },
+    { "SysFreeString", 1, 0 },
+    { "TerminateProcess", 2, 0 },
+    { "UnmapViewOfFile", 1, 0 },
+    { "VirtualAlloc", 4, 0 },
+    { "VirtualFree", 3, 0 },
+    { "VirtualProtect", 4, 0 },
+    { "VirtualQuery", 3, 0 },
+    { "WSACleanup", 0, 0 },
+    { "WSAStartup", 2, 0 },
+    { "WaitForMultipleObjects", 4, 0 },
+    { "WaitForSingleObject", 2, 0 },
+    { "WideCharToMultiByte", 8, 0 },
+    { "WriteFile", 5, 0 },
+    { "_snprintf", 3, 1 },
+    { "_snwprintf", 3, 1 },
+    { "accept", 3, 0 },
+    { "bind", 3, 0 },
+    { "closesocket", 1, 0 },
+    { "connect", 3, 0 },
+    { "freeaddrinfo", 1, 0 },
+    { "getaddrinfo", 4, 0 },
+    { "gethostbyname", 1, 0 },
+    { "htonl", 1, 0 },
+    { "htons", 1, 0 },
+    { "inet_addr", 1, 0 },
+    { "listen", 2, 0 },
+    { "ntohl", 1, 0 },
+    { "ntohs", 1, 0 },
+    { "recv", 4, 0 },
+    { "send", 4, 0 },
+    { "socket", 3, 0 },
+    { "sprintf_s", 3, 1 },
+    { "wsprintfA", 2, 1 },
+    { "wsprintfW", 2, 1 },
+    { "wvsprintfA", 3, 0 },
+    { "wvsprintfW", 3, 0 },
+};
+
+static const DecKnownArity *dec_win_arity_bsearch(const char *name, size_t len)
+{
+    size_t lo = 0, hi = sizeof dec_win_arity_table / sizeof dec_win_arity_table[0];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = dec_str_compare(name, len, dec_win_arity_table[mid].name);
+        if (c == 0) return &dec_win_arity_table[mid];
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return NULL;
+}
+
 static int dec_str_compare(const char *a, size_t alen, const char *b)
 {
     size_t n = strlen(b);
@@ -2288,6 +2442,7 @@ static int dec_known_arity(const uint8_t *name, size_t len, int *max_only)
         return -1;
     const char *nm = (const char *)name;
     const DecKnownArity *e = dec_known_bsearch(nm, len);
+    if (!e) e = dec_win_arity_bsearch(nm, len);
     if (!e) {
         /* glibc emits ABI-tagged aliases such as __isoc99_sscanf and
            __isoc23_strtoul; the underlying prototype is unchanged. */
@@ -2344,9 +2499,13 @@ static int dec_wrapper_arity(uint64_t target, int *variadic, int depth)
                 res = dec_wrapper_arity(t, variadic, depth + 1);
         } else if (x && x->op_count >= 1
                    && x->operands[0].type == X86_OP_MEM
-                   && x->operands[0].mem.base == X86_REG_RIP) {
-            uint64_t got = (uint64_t)(insns[0].address + insns[0].size
-                                      + (uint64_t)x->operands[0].mem.disp);
+                   && (x->operands[0].mem.base == X86_REG_RIP
+                       || (x->operands[0].mem.base == X86_REG_INVALID
+                           && x->operands[0].mem.index == X86_REG_INVALID))) {
+            uint64_t got = x->operands[0].mem.base == X86_REG_RIP
+                ? (uint64_t)(insns[0].address + insns[0].size
+                             + (uint64_t)x->operands[0].mem.disp)
+                : (uint64_t)x->operands[0].mem.disp;
             const GotRel *gr = got_lookup(got);
             if (gr && gr->name && gr->name_len) {
                 int a = dec_known_arity(gr->name, gr->name_len, &var);
@@ -2356,6 +2515,55 @@ static int dec_wrapper_arity(uint64_t target, int *variadic, int depth)
     }
     if (insns)
         cs_free(insns, cnt);
+    return res;
+}
+
+static int dec_thunk_import_name(uint64_t target, const uint8_t **nm, size_t *nl)
+{
+    if (!target || !is_exec_va(target) || !cfg_ensure_handle())
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(target, &off, &avail) || avail < 2)
+        return 0;
+    uint8_t buf[32];
+    size_t len = avail < sizeof buf ? (size_t)avail : sizeof buf;
+    memcpy(buf, G.map + off, len);
+    cs_insn *insns = NULL;
+    size_t cnt = cs_disasm(G.cfg_handle, buf, len, target, 2, &insns);
+    int res = 0;
+    if (insns && cnt >= 1) {
+        const cs_insn *ci = &insns[0];
+        if (cnt >= 2 && (!strcmp(ci->mnemonic, "endbr64")
+                         || !strcmp(ci->mnemonic, "endbr32")
+                         || !strcmp(ci->mnemonic, "nop")))
+            ci = &insns[1];
+        if (!strcmp(ci->mnemonic, "jmp") && ci->detail) {
+            const cs_x86 *x = &ci->detail->x86;
+            uint64_t got = 0;
+            int have_got = 0;
+            if (x->op_count >= 1 && x->operands[0].type == X86_OP_MEM) {
+                if (x->operands[0].mem.base == X86_REG_RIP) {
+                    got = (uint64_t)(ci->address + ci->size
+                                     + (uint64_t)x->operands[0].mem.disp);
+                    have_got = 1;
+                } else if ((x->operands[0].mem.base == X86_REG_INVALID
+                            || x->operands[0].mem.base == X86_REG_INVALID)
+                           && x->operands[0].mem.index == X86_REG_INVALID) {
+                    got = (uint64_t)x->operands[0].mem.disp;
+                    have_got = 1;
+                }
+            }
+            if (have_got) {
+                const GotRel *gr = got_lookup(got);
+                if (gr && gr->name && gr->name_len) {
+                    if (nm) *nm = gr->name;
+                    if (nl) *nl = gr->name_len;
+                    res = 1;
+                }
+            }
+        }
+    }
+    if (insns) cs_free(insns, cnt);
     return res;
 }
 
@@ -2529,8 +2737,14 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
         if (!x86_direct_call_target(ci, &target))
             target = (uint64_t)op->imm;
         direct = 1;
-    } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
-        uint64_t got = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+    } else if (op->type == X86_OP_MEM
+               && (op->mem.base == X86_REG_RIP
+                   || (G.image_format == IMAGE_FMT_PE
+                       && op->mem.base == X86_REG_INVALID
+                       && op->mem.index == X86_REG_INVALID))) {
+        uint64_t got = op->mem.base == X86_REG_RIP
+            ? (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp)
+            : (uint64_t)op->mem.disp;
         const GotRel *gr = got_lookup(got);
         if (gr) {
             iname = gr->name;
@@ -2546,6 +2760,13 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
         if (!find_name_for_target(target, &nm, &nl)) {
             nm = NULL;
             nl = 0;
+        }
+        const uint8_t *tn = NULL;
+        size_t tl = 0;
+        if (dec_thunk_import_name(target, &tn, &tl)) {
+            iname = tn;
+            iname_len = tl;
+            if (!nm) { nm = tn; nl = tl; }
         }
     }
     /* A local function can share a libc name without sharing its prototype. */
@@ -3890,6 +4111,146 @@ static const DecKnownSig dec_known_sig_table[] = {
     { "write", 3, 0, DTY_U64, { DTY_U32, DTY_VOIDP, DTY_U64 } },
 };
 
+/* Typed signatures for common Windows APIs (A/W variants). */
+static const DecKnownSig dec_win_sig_table[] = {
+    { "CloseHandle", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "CoInitialize", 1, 0, DTY_I32, { DTY_VOIDP } },
+    { "CoTaskMemFree", 1, 0, DTY_NONE, { DTY_VOIDP } },
+    { "CoUninitialize", 0, 0, DTY_NONE, { DTY_NONE } },
+    { "CopyMemory", 3, 0, DTY_NONE, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
+    { "CreateEventA", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U32, DTY_U8P } },
+    { "CreateEventW", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U32, DTY_U16P } },
+    { "CreateFileA", 6, 0, DTY_VOIDP, { DTY_U8P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32, DTY_U32 } },
+    { "CreateFileMappingA", 6, 0, DTY_VOIDP, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32, DTY_U32, DTY_U8P } },
+    { "CreateFileMappingW", 6, 0, DTY_VOIDP, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32, DTY_U32, DTY_U16P } },
+    { "CreateFileW", 6, 0, DTY_VOIDP, { DTY_U16P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32, DTY_U32 } },
+    { "CreateMutexA", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U8P } },
+    { "CreateMutexW", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U16P } },
+    { "CreateProcessA", 6, 0, DTY_U32, { DTY_U8P, DTY_U8P, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32 } },
+    { "CreateProcessW", 6, 0, DTY_U32, { DTY_U16P, DTY_U16P, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32 } },
+    { "CreateThread", 6, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U64, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P } },
+    { "ExitProcess", 1, 0, DTY_NONE, { DTY_U32 } },
+    { "ExitThread", 1, 0, DTY_NONE, { DTY_U32 } },
+    { "FlushInstructionCache", 3, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
+    { "FreeLibrary", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "GetCommandLineA", 0, 0, DTY_U8P, { DTY_NONE } },
+    { "GetCommandLineW", 0, 0, DTY_U16P, { DTY_NONE } },
+    { "GetCurrentProcess", 0, 0, DTY_VOIDP, { DTY_NONE } },
+    { "GetCurrentProcessId", 0, 0, DTY_U32, { DTY_NONE } },
+    { "GetCurrentThreadId", 0, 0, DTY_U32, { DTY_NONE } },
+    { "GetDlgItemTextA", 4, 0, DTY_U32, { DTY_VOIDP, DTY_I32, DTY_U8P, DTY_I32 } },
+    { "GetDlgItemTextW", 4, 0, DTY_U32, { DTY_VOIDP, DTY_I32, DTY_U16P, DTY_I32 } },
+    { "GetEnvironmentVariableA", 3, 0, DTY_U32, { DTY_U8P, DTY_U8P, DTY_U32 } },
+    { "GetEnvironmentVariableW", 3, 0, DTY_U32, { DTY_U16P, DTY_U16P, DTY_U32 } },
+    { "GetLastError", 0, 0, DTY_U32, { DTY_NONE } },
+    { "GetModuleFileNameA", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U8P, DTY_U32 } },
+    { "GetModuleFileNameW", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U16P, DTY_U32 } },
+    { "GetModuleHandleA", 1, 0, DTY_VOIDP, { DTY_U8P } },
+    { "GetModuleHandleW", 1, 0, DTY_VOIDP, { DTY_U16P } },
+    { "GetProcAddress", 2, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U8P } },
+    { "GetProcessHeap", 0, 0, DTY_VOIDP, { DTY_NONE } },
+    { "GetSystemTimeAsFileTime", 1, 0, DTY_NONE, { DTY_VOIDP } },
+    { "GetTickCount", 0, 0, DTY_U32, { DTY_NONE } },
+    { "GetTickCount64", 0, 0, DTY_U64, { DTY_NONE } },
+    { "GetVersion", 0, 0, DTY_U32, { DTY_NONE } },
+    { "GetVersionExA", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "GetVersionExW", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "GetWindowTextA", 3, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_I32 } },
+    { "GetWindowTextW", 3, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_I32 } },
+    { "GlobalAlloc", 2, 0, DTY_VOIDP, { DTY_U32, DTY_U64 } },
+    { "GlobalFree", 1, 0, DTY_VOIDP, { DTY_VOIDP } },
+    { "HeapAlloc", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U64 } },
+    { "HeapFree", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_VOIDP } },
+    { "HeapReAlloc", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_VOIDP, DTY_U64 } },
+    { "IsDebuggerPresent", 0, 0, DTY_U32, { DTY_NONE } },
+    { "LdrLoadDll", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_VOIDP, DTY_VOIDP } },
+    { "LoadLibraryA", 1, 0, DTY_VOIDP, { DTY_U8P } },
+    { "LoadLibraryExA", 3, 0, DTY_VOIDP, { DTY_U8P, DTY_VOIDP, DTY_U32 } },
+    { "LoadLibraryExW", 3, 0, DTY_VOIDP, { DTY_U16P, DTY_VOIDP, DTY_U32 } },
+    { "LoadLibraryW", 1, 0, DTY_VOIDP, { DTY_U16P } },
+    { "LoadStringA", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U32, DTY_U8P, DTY_I32 } },
+    { "LoadStringW", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U32, DTY_U16P, DTY_I32 } },
+    { "LocalAlloc", 2, 0, DTY_VOIDP, { DTY_U32, DTY_U64 } },
+    { "LocalFree", 1, 0, DTY_VOIDP, { DTY_VOIDP } },
+    { "MapViewOfFile", 5, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U32, DTY_U32, DTY_U64 } },
+    { "MessageBoxA", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U8P, DTY_U32 } },
+    { "MessageBoxW", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U16P, DTY_U32 } },
+    { "MultiByteToWideChar", 6, 0, DTY_I32, { DTY_U32, DTY_U32, DTY_U8P, DTY_I32, DTY_U16P, DTY_I32 } },
+    { "NtAllocateVirtualMemory", 6, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U64, DTY_VOIDP, DTY_U64, DTY_U32 } },
+    { "NtProtectVirtualMemory", 5, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P } },
+    { "NtQueryVirtualMemory", 6, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_VOIDP, DTY_U64, DTY_U64P } },
+    { "PostMessageA", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
+    { "PostMessageW", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
+    { "QueryPerformanceCounter", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "QueryPerformanceFrequency", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "ReadFile", 5, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P, DTY_VOIDP } },
+    { "RegCloseKey", 1, 0, DTY_I32, { DTY_VOIDP } },
+    { "RegOpenKeyExA", 5, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U32, DTY_U32, DTY_U32P } },
+    { "RegOpenKeyExW", 5, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U32, DTY_U32, DTY_U32P } },
+    { "RegQueryValueExA", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U32P, DTY_U32P, DTY_VOIDP, DTY_U32P } },
+    { "RegQueryValueExW", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U32P, DTY_U32P, DTY_VOIDP, DTY_U32P } },
+    { "RegSetValueExA", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32 } },
+    { "RegSetValueExW", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32 } },
+    { "ResetEvent", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "RtlAdjustPrivilege", 4, 0, DTY_U32, { DTY_U32, DTY_U32, DTY_U32, DTY_U32P } },
+    { "RtlAllocateHeap", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U64 } },
+    { "RtlCaptureContext", 1, 0, DTY_NONE, { DTY_VOIDP } },
+    { "RtlCompareMemory", 3, 0, DTY_U64, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
+    { "RtlEqualMemory", 3, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
+    { "RtlFillMemory", 3, 0, DTY_NONE, { DTY_VOIDP, DTY_U64, DTY_U32 } },
+    { "RtlFreeHeap", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_VOIDP } },
+    { "RtlGetVersion", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "RtlInitUnicodeString", 2, 0, DTY_NONE, { DTY_VOIDP, DTY_U16P } },
+    { "RtlLookupFunctionEntry", 3, 0, DTY_VOIDP, { DTY_U64, DTY_U64, DTY_VOIDP } },
+    { "RtlMoveMemory", 3, 0, DTY_NONE, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
+    { "RtlZeroMemory", 2, 0, DTY_NONE, { DTY_VOIDP, DTY_U64 } },
+    { "SHGetFolderPathA", 5, 0, DTY_I32, { DTY_VOIDP, DTY_I32, DTY_VOIDP, DTY_U32, DTY_U8P } },
+    { "SHGetFolderPathW", 5, 0, DTY_I32, { DTY_VOIDP, DTY_I32, DTY_VOIDP, DTY_U32, DTY_U16P } },
+    { "SendMessageA", 4, 0, DTY_I64, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
+    { "SendMessageW", 4, 0, DTY_I64, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
+    { "SetConsoleCtrlHandler", 2, 0, DTY_U32, { DTY_VOIDP, DTY_U32 } },
+    { "SetEvent", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "SetLastError", 1, 0, DTY_NONE, { DTY_U32 } },
+    { "Sleep", 1, 0, DTY_NONE, { DTY_U32 } },
+    { "SysAllocString", 1, 0, DTY_VOIDP, { DTY_U16P } },
+    { "SysFreeString", 1, 0, DTY_NONE, { DTY_VOIDP } },
+    { "TerminateProcess", 2, 0, DTY_U32, { DTY_VOIDP, DTY_U32 } },
+    { "UnmapViewOfFile", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "VirtualAlloc", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U64, DTY_U32, DTY_U32 } },
+    { "VirtualFree", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U64, DTY_U32 } },
+    { "VirtualProtect", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U64, DTY_U32, DTY_U32P } },
+    { "VirtualQuery", 3, 0, DTY_U64, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
+    { "WSACleanup", 0, 0, DTY_I32, { DTY_NONE } },
+    { "WSAStartup", 2, 0, DTY_I32, { DTY_U32, DTY_VOIDP } },
+    { "WaitForMultipleObjects", 4, 0, DTY_U32, { DTY_U32, DTY_VOIDP, DTY_U32, DTY_U32 } },
+    { "WaitForSingleObject", 2, 0, DTY_U32, { DTY_VOIDP, DTY_U32 } },
+    { "WideCharToMultiByte", 6, 0, DTY_I32, { DTY_U32, DTY_U32, DTY_U16P, DTY_I32, DTY_U8P, DTY_I32 } },
+    { "WriteFile", 5, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P, DTY_VOIDP } },
+    { "_snprintf", 3, 1, DTY_U32, { DTY_U8P, DTY_U64, DTY_U8P }, 3 },
+    { "_snwprintf", 3, 1, DTY_U32, { DTY_U16P, DTY_U64, DTY_U16P } },
+    { "accept", 3, 0, DTY_U64, { DTY_U64, DTY_VOIDP, DTY_VOIDP } },
+    { "bind", 3, 0, DTY_I32, { DTY_U64, DTY_VOIDP, DTY_I32 } },
+    { "closesocket", 1, 0, DTY_I32, { DTY_U64 } },
+    { "connect", 3, 0, DTY_I32, { DTY_U64, DTY_VOIDP, DTY_I32 } },
+    { "freeaddrinfo", 1, 0, DTY_NONE, { DTY_VOIDP } },
+    { "getaddrinfo", 4, 0, DTY_I32, { DTY_U8P, DTY_U8P, DTY_VOIDP, DTY_VOIDP } },
+    { "gethostbyname", 1, 0, DTY_VOIDP, { DTY_U8P } },
+    { "htonl", 1, 0, DTY_U32, { DTY_U32 } },
+    { "htons", 1, 0, DTY_U32, { DTY_U32 } },
+    { "inet_addr", 1, 0, DTY_U32, { DTY_U8P } },
+    { "listen", 2, 0, DTY_I32, { DTY_U64, DTY_I32 } },
+    { "ntohl", 1, 0, DTY_U32, { DTY_U32 } },
+    { "ntohs", 1, 0, DTY_U32, { DTY_U32 } },
+    { "recv", 4, 0, DTY_I32, { DTY_U64, DTY_U8P, DTY_I32, DTY_I32 } },
+    { "send", 4, 0, DTY_I32, { DTY_U64, DTY_U8P, DTY_I32, DTY_I32 } },
+    { "socket", 3, 0, DTY_U64, { DTY_U32, DTY_U32, DTY_U32 } },
+    { "sprintf_s", 3, 1, DTY_U32, { DTY_U8P, DTY_U64, DTY_U8P }, 3 },
+    { "wsprintfA", 2, 1, DTY_U32, { DTY_U8P, DTY_U8P }, 2 },
+    { "wsprintfW", 2, 1, DTY_U32, { DTY_U16P, DTY_U16P } },
+    { "wvsprintfA", 3, 0, DTY_U32, { DTY_U8P, DTY_U8P, DTY_VOIDP } },
+    { "wvsprintfW", 3, 0, DTY_U32, { DTY_U16P, DTY_U16P, DTY_VOIDP } },
+};
+
 static const DecKnownSig *dec_known_sig(const uint8_t *name, size_t len)
 {
     size_t lo = 0, hi = sizeof dec_known_sig_table / sizeof dec_known_sig_table[0];
@@ -3898,6 +4259,16 @@ static const DecKnownSig *dec_known_sig(const uint8_t *name, size_t len)
         int c = dec_str_compare((const char *)name, len, dec_known_sig_table[mid].name);
         if (c == 0)
             return &dec_known_sig_table[mid];
+        if (c < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    lo = 0;
+    hi = sizeof dec_win_sig_table / sizeof dec_win_sig_table[0];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = dec_str_compare((const char *)name, len, dec_win_sig_table[mid].name);
+        if (c == 0)
+            return &dec_win_sig_table[mid];
         if (c < 0) hi = mid;
         else lo = mid + 1;
     }

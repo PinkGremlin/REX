@@ -4250,3 +4250,583 @@ eocd=struct.pack('<IHHHHIIH',0x06054b50,0,0,65535,65535,len(central),0,0)
         assert bad.stderr.contains("\"code\":\"invalid_format\"")
     }
 }
+
+
+@tag("integration")
+test "Windows PE deep metadata, COFF archives, CLR/IL and PDB analysis" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-windows")?
+        defer dir.close_quiet()
+        let script = r#"import sys, struct, pathlib, os
+out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
+
+# ---------------- native PE with deep metadata ----------------
+buf = bytearray(0x1600)
+def put(off, data): buf[off:off+len(data)] = data
+put(0, b'MZ')
+struct.pack_into('<I', buf, 0x3c, 0x100)
+key = 0x12345678
+plain = b'DanS' + b'\0'*12 + struct.pack('<II', (0x101<<16)|0x7ea4, 3) + struct.pack('<II', (0x102<<16)|0x7ea4, 5)
+rich = bytearray()
+for i in range(0, len(plain), 4):
+    rich += struct.pack('<I', struct.unpack_from('<I', plain, i)[0] ^ key)
+rich += b'Rich' + struct.pack('<I', key)
+put(0x80, bytes(rich))
+peoff = 0x100
+put(peoff, b'PE\0\0')
+struct.pack_into('<HHIIIHH', buf, peoff+4, 0x8664, 4, 0x646827e4, 0, 0, 0xF0, 0x22)
+opt = peoff + 24
+struct.pack_into('<H', buf, opt, 0x20b)
+struct.pack_into('<I', buf, opt+16, 0x1000)
+struct.pack_into('<Q', buf, opt+24, 0x140000000)
+struct.pack_into('<I', buf, opt+32, 0x1000)
+struct.pack_into('<I', buf, opt+36, 0x200)
+struct.pack_into('<I', buf, opt+56, 0x5000)
+struct.pack_into('<I', buf, opt+60, 0x400)
+struct.pack_into('<H', buf, opt+68, 3)
+struct.pack_into('<H', buf, opt+70, 0x160)
+struct.pack_into('<Q', buf, opt+72, 0x100000)
+struct.pack_into('<Q', buf, opt+80, 0x1000)
+struct.pack_into('<Q', buf, opt+88, 0x100000)
+struct.pack_into('<Q', buf, opt+96, 0x1000)
+struct.pack_into('<I', buf, opt+108, 16)
+def setdir(i, rva, size): struct.pack_into('<II', buf, opt+112+i*8, rva, size)
+setdir(0, 0x2500, 0x100)   # export
+setdir(1, 0x2400, 40)      # import
+setdir(2, 0x4000, 0x200)   # resource
+setdir(3, 0x2140, 24)      # exception
+# security (file offset) set later
+setdir(6, 0x2200, 28)      # debug
+setdir(9, 0x2280, 40)      # tls
+setdir(10, 0x2000, 320)    # load config
+setdir(12, 0x3000, 16)     # IAT
+setdir(13, 0x2300, 64)     # delay import
+sec = opt + 0xF0
+def section(idx, name, vsize, rva, rawsz, rawoff, chars):
+    o = sec + idx*40
+    put(o, name.ljust(8, b'\0')[:8])
+    struct.pack_into('<IIIIIIHHI', buf, o+8, vsize, rva, rawsz, rawoff, 0, 0, 0, 0, chars)
+section(0, b'.text', 0x200, 0x1000, 0x200, 0x400, 0x60000020)
+section(1, b'.rdata', 0x600, 0x2000, 0x600, 0x600, 0x40000040)
+section(2, b'.data', 0x200, 0x3000, 0x200, 0xc00, 0xc0000040)
+section(3, b'.rsrc', 0x800, 0x4000, 0x800, 0xe00, 0x40000040)
+# code: sub rsp,0x28; mov rcx,0x10; call [rip+disp -> IAT 0x3000]; add rsp,0x28; ret
+code = bytes([0x48,0x83,0xec,0x28, 0x48,0xc7,0xc1,0x10,0,0,0, 0xff,0x15,0xef,0x1f,0,0, 0x48,0x83,0xc4,0x28, 0xc3])
+put(0x400, code)
+# load config
+lc = bytearray(320)
+struct.pack_into('<I', lc, 0, 320); struct.pack_into('<I', lc, 4, 0x11223344)
+struct.pack_into('<HH', lc, 8, 1, 2); struct.pack_into('<I', lc, 12, 0x111); struct.pack_into('<I', lc, 16, 0x222)
+struct.pack_into('<Q', lc, 88, 0x140004000); struct.pack_into('<Q', lc, 112, 0x140003050)
+struct.pack_into('<Q', lc, 120, 0x140003060); struct.pack_into('<Q', lc, 128, 0x140003100)
+struct.pack_into('<Q', lc, 136, 4); struct.pack_into('<I', lc, 144, 0x540)
+struct.pack_into('<Q', lc, 160, 0x140003200); struct.pack_into('<Q', lc, 168, 2)
+struct.pack_into('<Q', lc, 176, 0x140003300); struct.pack_into('<Q', lc, 184, 1)
+struct.pack_into('<Q', lc, 192, 0x140003400); struct.pack_into('<I', lc, 224, 0x18)
+put(0x600, lc)
+# exception + unwind
+struct.pack_into('<III', buf, 0x740, 0x1000, 0x1015, 0x2180)
+struct.pack_into('<III', buf, 0x74c, 0x1020, 0x1030, 0x2180)
+put(0x780, bytes([0x01, 0x04, 0x01, 0x00, 0x00, 0x00]))
+# debug
+struct.pack_into('<IIHHIIII', buf, 0x800, 0, 0x646827e4, 0, 0, 2, 40, 0, 0x840)
+cv = b'RSDS' + bytes(range(16)) + struct.pack('<I', 7) + b'test.pdb\0'
+put(0x840, cv)
+# normal import
+struct.pack_into('<IIIII', buf, 0xa00, 0x2470, 0, 0, 0x2440, 0x3000)
+put(0xa00+20, b'\0'*20)
+put(0xa40, b'KERNEL32.dll\0')
+put(0xa70, struct.pack('<Q', 0x2480) + b'\0'*8)
+put(0xa80, struct.pack('<H', 0) + b'VirtualAlloc\0')
+put(0xc00, struct.pack('<Q', 0x2480))
+# delay import
+struct.pack_into('<IIIIIIII', buf, 0x900, 1, 0x2320, 0, 0x3020, 0x2340, 0, 0, 0)
+put(0x920, b'KERNEL32.dll\0')
+put(0x940, struct.pack('<Q', 0x2360))
+put(0x960, struct.pack('<H', 0) + b'DelayTestFn\0')
+put(0xc20, struct.pack('<Q', 0x2360))
+# TLS directory at RVA 0x2280 (file 0x880 = 0x600 + 0x280)
+put(0x880, struct.pack('<QQQQII', 0x140003000, 0x140003010, 0x140003020, 0x1400022c0, 0, 0))
+put(0x8c0, struct.pack('<QQ', 0x140001000, 0))
+# exports at RVA 0x2500 (file 0xb00)
+struct.pack_into('<IIHHIIIIIII', buf, 0xb00, 0, 0, 0, 0, 0x25b0, 5, 2, 1, 0x2528, 0x2530, 0x2534)
+struct.pack_into('<II', buf, 0xb28, 0x25a0, 0x1000)
+struct.pack_into('<I', buf, 0xb30, 0x25c0)
+struct.pack_into('<H', buf, 0xb34, 0)
+put(0xba0, b'KERNEL32.Sleep\0')
+put(0xbb0, b'winrich.dll\0')
+put(0xbc0, b'ForwardedFn\0')
+# resources at RVA 0x4000 file 0xe00
+rb = 0xe00
+struct.pack_into('<IIHHHH', buf, rb, 0, 0, 0, 0, 0, 2)
+struct.pack_into('<II', buf, rb+16, 16, 0x80000040)
+struct.pack_into('<II', buf, rb+24, 24, 0x80000080)
+struct.pack_into('<IIHHHH', buf, rb+0x40, 0, 0, 0, 0, 0, 1)
+struct.pack_into('<II', buf, rb+0x50, 1, 0x800000c0)
+struct.pack_into('<IIHHHH', buf, rb+0x80, 0, 0, 0, 0, 0, 1)
+struct.pack_into('<II', buf, rb+0x90, 1, 0x80000100)
+struct.pack_into('<IIHHHH', buf, rb+0xc0, 0, 0, 0, 0, 0, 1)
+struct.pack_into('<II', buf, rb+0xd0, 0x409, 0x140)
+struct.pack_into('<IIHHHH', buf, rb+0x100, 0, 0, 0, 0, 0, 1)
+struct.pack_into('<II', buf, rb+0x110, 0x409, 0x150)
+manifest = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
+  b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+  b'<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>'
+  b'<requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>'
+  b'<assemblyIdentity type="win32" name="Test.App" version="1.2.3.4"/></assembly>')
+put(0xe00+0x400, manifest)
+def wstr(s): return (s+'\0').encode('utf-16le')
+def pad4(b):
+    b = bytes(b)
+    return b + b'\0' * ((4 - len(b) % 4) % 4)
+def vnode(k, val, children=(), typ=0, wvlen=None):
+    kb = wstr(k)
+    if wvlen is None: wvlen = len(val)//2 if typ == 1 else len(val)
+    hdr = struct.pack('<HHH', 0, wvlen, typ) + kb
+    pad = b'\0' * ((4 - len(hdr) % 4) % 4)
+    body = bytes(hdr) + pad + bytes(val)
+    childbytes = b''.join(pad4(c) for c in children)
+    total = bytearray(body + childbytes)
+    struct.pack_into('<H', total, 0, len(total))
+    return bytes(total)
+fixed = struct.pack('<IIIIIIIIIIIII', 0xFEEF04BD, 0x10000, 0x00010002, 0x00030004, 0x00050006, 0x00070008, 0x3f, 0x1, 0x40004, 1, 0, 0, 0)
+strtab = vnode('040904b0', b'', [
+    vnode('CompanyName', wstr('Acme Corp'), typ=1),
+    vnode('FileDescription', wstr('Test Description'), typ=1),
+    vnode('FileVersion', wstr('1.2.3.4'), typ=1),
+])
+sfi = vnode('StringFileInfo', b'', [strtab], typ=1, wvlen=0)
+trans = vnode('Translation', struct.pack('<HH', 0x409, 0x4b0), typ=0)
+vfi = vnode('VarFileInfo', b'', [trans], typ=1, wvlen=0)
+ver = vnode('VS_VERSION_INFO', fixed, [sfi, vfi], typ=0)
+put(0xe00+0x200, ver)
+struct.pack_into('<IIII', buf, rb+0x140, 0x4200, len(ver), 0, 0)
+struct.pack_into('<IIII', buf, rb+0x150, 0x4400, len(manifest), 0, 0)
+# certificate table in overlay at 0x1400
+cert_payload = bytes([0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x02]) + b'\x00\x00Test Signer\x00\x00'
+cert_len = 8 + len(cert_payload)
+cert = struct.pack('<IHH', cert_len, 0x0200, 2) + cert_payload
+while (8 + len(cert)) % 8: cert += b'\0'
+buf += cert
+setdir(4, 0x1600, len(cert))
+(out/'winrich.exe').write_bytes(bytes(buf))
+
+# ---------------- CLR/IL fixture ----------------
+def cu(n):
+    if n < 0x80: return bytes([n])
+    if n < 0x4000: return bytes([0x80 | (n>>8), n & 0xff])
+    return bytes([0xc0 | (n>>24), (n>>16)&0xff, (n>>8)&0xff, n&0xff])
+class Heap:
+    def __init__(self): self.b = bytearray(b'\0'); self.map = {}
+    def add(self, data):
+        if not data: return 0
+        if data in self.map: return self.map[data]
+        off = len(self.b); self.b += data + b'\0'; self.map[data] = off; return off
+strs = Heap(); blobs = Heap()
+def s(x): return strs.add(x.encode() if isinstance(x, str) else x)
+def blob(data):
+    if not data: return 0
+    if data in blobs.map: return blobs.map[data]
+    off = len(blobs.b); blobs.b += cu(len(data)) + data; blobs.map[data] = off; return off
+us = bytearray(b'\0')
+def user_string(text):
+    off = len(us); payload = text.encode('utf-16le') + b'\x01'; us.extend(cu(len(payload))); us.extend(payload); return 0x70000000 | off
+us_tok = user_string('Hello .NET')
+sig_add = blob(bytes([0x00, 2, 0x08, 0x08, 0x08]))
+sig_main = blob(bytes([0x00, 1, 0x01, 0x1d, 0x0e]))
+sig_sleep = blob(bytes([0x00, 1, 0x01, 0x09]))
+sig_field = blob(bytes([0x06, 0x08]))
+sig_writeline = blob(bytes([0x20, 1, 0x01, 0x0e]))
+n = {k: s(v) for k, v in {
+ 'module':'TestApp.dll','object':'Object','system':'System','console':'Console','program':'Program','helper':'Helper','ns':'TestApp',
+ 'seed':'Seed','add':'Add','main':'Main','sleep':'Sleep','args':'args','ms':'ms','writeline':'WriteLine','kernel32':'KERNEL32.dll',
+ 'assembly':'TestApp','mscorlib':'mscorlib','res':'TestApp.resources'}.items()}
+rows = {}; counts = {}
+rows[0] = struct.pack('<HHHHH', 0, n['module'], 1, 0, 0); counts[0] = 1
+rows[1] = b''.join([struct.pack('<HHH', (1<<2)|2, n['object'], n['system']), struct.pack('<HHH', (1<<2)|2, n['console'], n['system'])]); counts[1] = 2
+rows[2] = b''.join([struct.pack('<IHHHHH', 0x100001, n['program'], n['ns'], (1<<2)|1, 1, 1), struct.pack('<IHHHHH', 0x100081, n['helper'], n['ns'], (1<<2)|1, 2, 3)]); counts[2] = 2
+rows[4] = struct.pack('<HHH', 0x16, n['seed'], sig_field); counts[4] = 1
+rows[6] = b''.join([struct.pack('<IHHHHH', 0x1000, 0, 0x0096, n['add'], sig_add, 1), struct.pack('<IHHHHH', 0x1010, 0, 0x0096, n['main'], sig_main, 2), struct.pack('<IHHHHH', 0, 0x1000, 0x2016, n['sleep'], sig_sleep, 3)]); counts[6] = 3
+rows[8] = b''.join([struct.pack('<HHH', 0, 0, 0), struct.pack('<HHH', 0, 1, n['args']), struct.pack('<HHH', 0, 0, 0), struct.pack('<HHH', 0, 1, n['ms'])]); counts[8] = 4
+rows[10] = struct.pack('<HHH', (2<<3)|1, n['writeline'], sig_writeline); counts[10] = 1
+rows[26] = struct.pack('<H', n['kernel32']); counts[26] = 1
+rows[28] = struct.pack('<HHHH', 0x0100, (3<<1)|1, n['sleep'], 1); counts[28] = 1
+pubkey = bytes([0,0x24,0,0,4,0x80,0,0]) + bytes(range(32)) + struct.pack('<I', 0)
+rows[32] = struct.pack('<IHHHHIHHH', 0x8004, 1,2,3,4, 0, blob(pubkey), n['assembly'], 0); counts[32] = 1
+rows[35] = struct.pack('<HHHHIHHHH', 4,0,0,0, 0, blob(bytes.fromhex('b77a5c561934e089')), n['mscorlib'], 0, 0); counts[35] = 1
+rows[40] = struct.pack('<IIHH', 0, 1, n['res'], 0); counts[40] = 1
+rows[41] = struct.pack('<HH', 2, 1); counts[41] = 1
+valid = 0
+for t in counts: valid |= 1 << t
+tbl = bytearray(struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, valid, 0))
+for t in sorted(counts): tbl += struct.pack('<I', counts[t])
+for t in sorted(counts): tbl += rows[t]
+guid = bytes.fromhex('11223344556677889900aabbccddeeff')
+streams = [(b'#~', bytes(tbl)), (b'#Strings', bytes(strs.b)), (b'#US', bytes(us)), (b'#GUID', guid), (b'#Blob', bytes(blobs.b))]
+vstr = b'v4.0.30319\0\0'
+meta = bytearray()
+meta += struct.pack('<IHHII', 0x424a5342, 1, 1, 0, len(vstr)) + vstr
+meta += struct.pack('<HH', 0, len(streams))
+hdr_size = len(meta)
+pads = []
+for name, data in streams:
+    pn = name + b'\0'
+    while len(pn) % 4: pn += b'\0'
+    pads.append(pn); hdr_size += 8 + len(pn)
+pos = hdr_size; offs = []
+for name, data in streams:
+    offs.append(pos); pos += len(data)
+    while pos % 4: pos += 1
+for (name, data), pn, off in zip(streams, pads, offs):
+    meta += struct.pack('<II', off, len(data)) + pn
+assert len(meta) == hdr_size
+for (name, data), off in zip(streams, offs):
+    meta += bytes(off - len(meta)) + data
+    while len(meta) % 4: meta += b'\0'
+meta_bytes = bytes(meta)
+clr = bytearray(72); md_rva = 0x2048
+struct.pack_into('<IHHII', clr, 0, 72, 2, 5, md_rva, len(meta_bytes))
+struct.pack_into('<II', clr, 16, 1, 0x06000002)
+struct.pack_into('<II', clr, 24, 0x2400, 4)
+struct.pack_into('<II', clr, 32, 0x2404, 8)
+text = bytearray(0x400)
+text[0:5] = bytes([0x12, 0x02, 0x03, 0x58, 0x2a])
+il = bytes([0x72]) + struct.pack('<I', us_tok) + bytes([0x28]) + struct.pack('<I', 0x0a000001) + bytes([0x02, 0x17, 0x58, 0x2a])
+text[0x10] = (len(il) << 2) | 2; text[0x11:0x11+len(il)] = il
+dbuf = bytearray(0x1800)
+dbuf[0:2] = b'MZ'; struct.pack_into('<I', dbuf, 0x3c, 0x100)
+dbuf[0x100:0x104] = b'PE\0\0'
+struct.pack_into('<HHIIIHH', dbuf, 0x104, 0x8664, 2, 0x646827e4, 0, 0, 0xF0, 0x22)
+do = 0x118
+struct.pack_into('<H', dbuf, do, 0x20b); struct.pack_into('<I', dbuf, do+16, 0)
+struct.pack_into('<Q', dbuf, do+24, 0x140000000); struct.pack_into('<I', dbuf, do+32, 0x1000)
+struct.pack_into('<I', dbuf, do+36, 0x200); struct.pack_into('<I', dbuf, do+56, 0x3000)
+struct.pack_into('<I', dbuf, do+60, 0x400); struct.pack_into('<H', dbuf, do+68, 3)
+struct.pack_into('<H', dbuf, do+70, 0x160); struct.pack_into('<Q', dbuf, do+72, 0x100000)
+struct.pack_into('<Q', dbuf, do+80, 0x1000); struct.pack_into('<Q', dbuf, do+88, 0x100000)
+struct.pack_into('<Q', dbuf, do+96, 0x1000); struct.pack_into('<I', dbuf, do+108, 16)
+struct.pack_into('<II', dbuf, do+112+14*8, 0x2000, 0x48)
+dsec = do + 0xF0
+def dsection(idx, name, vsize, rva, rawsz, rawoff, chars):
+    o = dsec + idx*40; dbuf[o:o+8] = name.ljust(8, b'\0')[:8]
+    struct.pack_into('<IIIIIIHHI', dbuf, o+8, vsize, rva, rawsz, rawoff, 0, 0, 0, 0, chars)
+dsection(0, b'.text', 0x400, 0x1000, 0x400, 0x400, 0x60000020)
+dsection(1, b'.rdata', 0x1000, 0x2000, 0x1000, 0x800, 0x40000040)
+dbuf[0x400:0x400+len(text)] = text
+dbuf[0x800:0x800+len(clr)] = clr
+dbuf[0x848:0x848+len(meta_bytes)] = meta_bytes
+dbuf[0x800+0x400:0x800+0x404] = b'RES1'
+dbuf[0x800+0x404:0x800+0x40c] = bytes(range(8))
+(out/'testdotnet.exe').write_bytes(bytes(dbuf))
+(out/'badclr.exe').write_bytes(bytes(dbuf[:0x100]))
+
+# ---------------- PDB fixture ----------------
+bs = 512
+pstreams = [bytearray() for _ in range(7)]
+pstreams[1] += struct.pack('<III', 20000404, 0x12345678, 1) + bytes.fromhex('00112233445566778899aabbccddeeff')
+tpi_records = bytearray()
+payload = struct.pack('<HHIII', 2, 0, 0x1001, 0, 0) + struct.pack('<H', 8) + b'Vec\0'
+tpi_records += struct.pack('<HH', len(payload)+2, 0x1505) + payload
+payload = struct.pack('<HHIII', 3, 0, 0x1002, 0, 0) + struct.pack('<HI', 0x8004, 16) + b'Big\0'
+tpi_records += struct.pack('<HH', len(payload)+2, 0x1504) + payload
+tpi_hdr = struct.pack('<IIIIIHHII', 20040203, 56, 0x1000, 0x1002, len(tpi_records), 0xffff, 0xffff, 4, 0x1000) + struct.pack('<iI', 0, 0)*3
+assert len(tpi_hdr) == 56
+pstreams[2] += tpi_hdr + tpi_records
+sh = bytearray(40); sh[0:6] = b'.text\0'
+struct.pack_into('<IIIIIIHHI', sh, 8, 0x800, 0x1000, 0x800, 0x400, 0, 0, 0, 0, 0x60000020)
+pstreams[5] += sh
+def psym(kind, payload): return struct.pack('<HH', len(payload)+2, kind) + payload
+pstreams[6] += psym(0x110e, struct.pack('<IIH', 2, 0x20, 1) + b'main\0')
+pstreams[6] += psym(0x110d, struct.pack('<IIH', 0x74, 0x100, 1) + b'g_count\0')
+pstreams[6] += psym(0x1108, struct.pack('<I', 0x1000) + b'Vec\0')
+modinfo = bytearray(64)
+struct.pack_into('<H', modinfo, 4, 1); struct.pack_into('<I', modinfo, 12, 0x100)
+struct.pack_into('<I', modinfo, 16, 0x60000020); struct.pack_into('<H', modinfo, 34, 0xffff)
+struct.pack_into('<H', modinfo, 48, 1)
+modinfo += b'main.obj\0' + b'C:\\src\\main.obj\0'
+optdbg = b''.join(struct.pack('<H', x) for x in [0xffff,0xffff,0xffff,0xffff,0xffff,5,0xffff,0xffff,0xffff,0xffff,0xffff])
+dbi = bytearray(64)
+struct.pack_into('<iIIHHHHHH', dbi, 0, -1, 19990903, 1, 0xffff, 0x8a00, 0xffff, 0, 6, 0)
+struct.pack_into('<iiiiiiii', dbi, 24, len(modinfo), 0, 0, 0, 0, 0, len(optdbg), 0)
+struct.pack_into('<HH', dbi, 56, 0, 0x8664)
+pstreams[3] += dbi + modinfo + optdbg
+psizes = [len(x) for x in pstreams]
+pdir = bytearray(struct.pack('<I', len(pstreams)))
+for x in psizes: pdir += struct.pack('<I', x)
+pblocks = {}; nxt = 4
+for i, x in enumerate(pstreams):
+    n = (len(x)+bs-1)//bs; bl = list(range(nxt, nxt+n)); nxt += n
+    pblocks[i] = bl
+    for b in bl: pdir += struct.pack('<I', b)
+pnum = nxt; pfile = max(pnum, 10)*bs
+pbuf = bytearray(pfile)
+pmagic = b'Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0'
+pbuf[0:32] = pmagic
+struct.pack_into('<IIIIII', pbuf, 32, bs, 1, max(pnum, 10), len(pdir), 0, 2)
+struct.pack_into('<I', pbuf, 2*bs, 3)
+pbuf[3*bs:3*bs+len(pdir)] = pdir
+for i, x in enumerate(pstreams):
+    for k, blk in enumerate(pblocks[i]):
+        ch = x[k*bs:(k+1)*bs]; pbuf[blk*bs:blk*bs+len(ch)] = ch
+(out/'test.pdb').write_bytes(bytes(pbuf))
+(out/'bad.pdb').write_bytes(bytes(pbuf[:40]))
+
+# ---------------- COFF object + archive (.lib) ----------------
+text = bytearray(0x20)
+text[0:5] = bytes([0x89, 0xc8, 0x01, 0xd0, 0xc3])       # mov eax,ecx; add eax,edx; ret
+text[8:10] = bytes([0xe8, 0x00])                          # call rel32
+text[10:14] = struct.pack('<I', 0)
+text[14:17] = bytes([0x83, 0xc0, 0x01, 0xc3])[:3]         # add eax,1; (ret at 17)
+# keep call_add: call at 8 (5 bytes), add eax,1 at 13 (3), ret at 16
+text = bytearray(0x20)
+text[0:5] = bytes([0x89,0xc8,0x01,0xd0,0xc3])
+text[8:13] = bytes([0xe8,0,0,0,0])
+text[13:16] = bytes([0x83,0xc0,0x01])
+text[16] = 0xc3
+symtab = bytearray()
+def coff_sym(name8, value, secnum, typ, cls, aux=0):
+    rec = bytearray(18)
+    rec[0:8] = name8.ljust(8, b'\0')[:8]
+    struct.pack_into('<IhHBB', rec, 8, value, secnum, typ, cls, aux)
+    symtab.extend(rec)
+coff_sym(b'.text', 0, 1, 0, 3, 1); symtab += b'\0'*18
+coff_sym(b'.data', 0, 2, 0, 3, 1); symtab += b'\0'*18
+coff_sym(b'add', 0, 1, 0x20, 2)
+coff_sym(b'call_add', 8, 1, 0x20, 2)
+coff_sym(b'extfn', 0, 0, 0x20, 2)
+nsyms = len(symtab)//18
+symptr = 0x90
+reloff = 0x84
+coff = bytearray(0x120)
+struct.pack_into('<HHIIIHH', coff, 0, 0x8664, 2, 0x12345678, symptr, nsyms, 0, 0)
+def csection(idx, name, vsize, rva, rawsz, rawoff, relptr, nrel, chars):
+    o = 20 + idx*40
+    coff[o:o+8] = name.ljust(8, b'\0')[:8]
+    struct.pack_into('<IIIIIIHHI', coff, o+8, vsize, rva, rawsz, rawoff, relptr, 0, nrel, 0, chars)
+csection(0, b'.text', 0, 0, 0x20, 0x64, reloff, 1, 0x60500020)
+csection(1, b'.data', 0, 0, 0x0, 0, 0, 0, 0xc0300080)
+coff[0x64:0x84] = text
+struct.pack_into('<IIH', coff, reloff, 9, 4, 4)  # offset 9, symbol index 4 (add), REL32
+coff[symptr:symptr+len(symtab)] = symtab
+struct.pack_into('<I', coff, symptr+len(symtab), 4)
+(out/'coff.obj').write_bytes(bytes(coff))
+# archive with coff member and import object
+def ar_member(name, data):
+    h = bytearray(60)
+    h[0:len(name)] = name.encode()
+    h[48:58] = str(len(data)).encode().ljust(10)
+    h[58:60] = b'`\n'
+    return bytes(h) + data + (b'\n' if len(data) % 2 else b'')
+impheader = struct.pack('<HHHHIIHH', 0, 0xffff, 0, 0x8664, 0, len(b'ExitProcess\0KERNEL32.dll\0'), 7, 4)
+imp = impheader + b'ExitProcess\0KERNEL32.dll\0'
+lib = b'!<arch>\n' + ar_member('coff.obj/', bytes(coff)) + ar_member('imp.obj/', imp)
+(out/'coff.lib').write_bytes(lib)
+(out/'raw.bin').write_bytes(b'not a binary')
+print('generated in', out)
+"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+
+        let wr = dir.join("winrich.exe")?
+        let ped = run_rex(["detect", wr.clone()])?
+        assert ped.status == .Code(0) && ped.stderr.is_empty()
+        assert ped.stdout.contains("\"format\":\"PE32+\"") && ped.stdout.contains("\"engine_supported\":true")
+        let pe = run_rex(["pe", wr.clone(), "--limit", "8"])?
+        assert pe.status == .Code(0) && pe.stderr.is_empty()
+        assert pe.stdout.contains("\"format\":\"PE32+\"")
+        assert pe.stdout.contains("\"rich_header\":{\"present\":true")
+        assert pe.stdout.contains("\"CompanyName\"") && pe.stdout.contains("\"Acme Corp\"")
+        assert pe.stdout.contains("\"translations\":[{\"language\":\"0x409\",\"codepage\":\"0x4b0\"}]")
+        assert pe.stdout.contains("\"requested_execution_level\":\"asInvoker\"")
+        assert pe.stdout.contains("\"ui_access\":\"false\"")
+        assert pe.stdout.contains("\"assembly_name\":\"Test.App\"")
+        assert pe.stdout.contains("\"assembly_version\":\"1.2.3.4\"")
+        assert pe.stdout.contains("\"security_cookie\":\"0x140004000\"")
+        assert pe.stdout.contains("\"cf_instrumented\"") && pe.stdout.contains("\"cf_function_table_present\"")
+        assert pe.stdout.contains("\"pdb\":\"test.pdb\"") && pe.stdout.contains("\"pdb_age\":7")
+        assert pe.stdout.contains("\"unwind_version\":1") && pe.stdout.contains("\"exceptions_total\":2")
+        assert pe.stdout.contains("\"DelayTestFn\"") && pe.stdout.contains("\"delay_imports_total\":1")
+        assert pe.stdout.contains("\"tls_callbacks\":[\"0x140001000\"]")
+        assert pe.stdout.contains("\"certificate_count\":1") && pe.stdout.contains("\"Test Signer\"")
+        assert pe.stdout.contains("\"forwarded\":\"KERNEL32.Sleep\"") && pe.stdout.contains("\"ordinal\":6")
+        let psec = run_rex(["sections", wr.clone(), "--limit", "2"])?
+        assert psec.status == .Code(0) && psec.stdout.contains("\"name\":\".text\"")
+        assert psec.stdout.contains("\"next_cursor\":\"0x2\"") && psec.stdout.contains("\"stop_reason\":\"page_limit\"")
+        let psecn = run_rex(["sections", wr.clone(), "--name", ".rsrc"])?
+        assert psecn.status == .Code(0) && psecn.stdout.contains("\"name\":\".rsrc\"")
+        assert psecn.stdout.contains("\"stop_reason\":\"end\"")
+        let pimp = run_rex(["imports", wr.clone()])?
+        assert pimp.status == .Code(0) && pimp.stdout.contains("\"name\":\"VirtualAlloc\"")
+        assert pimp.stdout.contains("\"dll\":\"KERNEL32.dll\"")
+        let pfun = run_rex(["functions", wr.clone(), "--limit", "3"])?
+        assert pfun.status == .Code(0) && pfun.stdout.contains("\"value\":\"0x140001000\"")
+        let pdec = run_rex(["decompile", wr.clone(), "--va", "0x140001000"])?
+        assert pdec.status == .Code(0) && pdec.stdout.contains("VirtualAlloc(")
+
+        let co = dir.join("coff.obj")?
+        let cod = run_rex(["detect", co.clone()])?
+        assert cod.status == .Code(0) && cod.stdout.contains("\"format\":\"COFF\"")
+        assert cod.stdout.contains("\"engine_supported\":true")
+        let coffq = run_rex(["coff", co.clone(), "--limit", "10"])?
+        assert coffq.status == .Code(0) && coffq.stderr.is_empty()
+        assert coffq.stdout.contains("\"sections_total\":2") && coffq.stdout.contains("\"symbols_total\":5")
+        assert coffq.stdout.contains("\"relocations_total\":1") && coffq.stdout.contains("\"symbol\":\"add\"")
+        assert coffq.stdout.contains("\"type_name\":\"REL32\"") && coffq.stdout.contains("\"name\":\".text\"")
+        let coin = run_rex(["inspect", co.clone()])?
+        assert coin.status == .Code(0) && coin.stdout.contains("\"format\":\"COFF\"")
+        let cos = run_rex(["sections", co.clone(), "--limit", "4"])?
+        assert cos.status == .Code(0) && cos.stdout.contains("\"name\":\".text\"")
+        assert cos.stdout.contains("\"va\":\"0x10000000\"")
+        let cosym = run_rex(["symbols", co.clone(), "--limit", "10"])?
+        assert cosym.status == .Code(0) && cosym.stdout.contains("\"name\":\"add\"")
+        assert cosym.stdout.contains("\"name\":\"extfn\"") && cosym.stdout.contains("\"table\":\"undefined\"")
+        let cofun = run_rex(["functions", co.clone(), "--limit", "10"])?
+        assert cofun.status == .Code(0) && cofun.stdout.contains("\"name\":\"add\"")
+        assert cofun.stdout.contains("\"name\":\"call_add\"") && cofun.stdout.contains("\"table\":\"symbol\"")
+        let cofunc = run_rex(["funcs", co.clone(), "--limit", "10"])?
+        assert cofunc.status == .Code(0) && cofunc.stdout.contains("\"name\":\"add\"")
+        assert cofunc.stdout.contains("\"name\":\"call_add\"")
+        let codec = run_rex(["decompile", co.clone(), "--va", "0x10000008"])?
+        assert codec.status == .Code(0) && codec.stdout.contains("add(")
+        assert codec.stdout.contains("0x1") && codec.stdout.contains("\"name\":\"call_add\"")
+
+        let lib = dir.join("coff.lib")?
+        let libar = run_rex(["ar", lib.clone(), "--limit", "10"])?
+        assert libar.status == .Code(0) && libar.stderr.is_empty()
+        assert libar.stdout.contains("\"archive_kind\":\"coff\"")
+        assert libar.stdout.contains("\"coff_members\":2") && libar.stdout.contains("\"import_library_members\":1")
+        assert libar.stdout.contains("\"import_symbol\":\"ExitProcess\"")
+        assert libar.stdout.contains("\"import_dll\":\"KERNEL32.dll\"")
+        assert libar.stdout.contains("\"functions\":2") && libar.stdout.contains("\"coff\":true")
+        let libd = run_rex(["detect", lib.clone()])?
+        assert libd.status == .Code(0) && libd.stdout.contains("\"format\":\"ar\"")
+        assert libd.stdout.contains("\"engine_supported\":true")
+
+        let dn = dir.join("testdotnet.exe")?
+        let dnd = run_rex(["detect", dn.clone()])?
+        assert dnd.status == .Code(0) && dnd.stdout.contains("\"clr_runtime\":true")
+        let clr1 = run_rex(["clr", dn.clone(), "--limit", "1"])?
+        assert clr1.status == .Code(0) && clr1.stderr.is_empty()
+        assert clr1.stdout.contains("\"format\":\"CLR\"") && clr1.stdout.contains("\"runtime_version\":\"v4.0.30319\"")
+        assert clr1.stdout.contains("\"entry_point_method\":\"TestApp.Program::Main\"")
+        assert clr1.stdout.contains("\"name\":\"TestApp\"") && clr1.stdout.contains("\"version\":\"1.2.3.4\"")
+        assert clr1.stdout.contains("\"public_key_token\":\"f67862560e58bbfd\"")
+        assert clr1.stdout.contains("\"name\":\"mscorlib\"") && clr1.stdout.contains("\"public_key_or_token\":\"b77a5c561934e089\"")
+        assert clr1.stdout.contains("\"import_name\":\"Sleep\"") && clr1.stdout.contains("\"module\":\"KERNEL32.dll\"")
+        assert clr1.stdout.contains("\"types_emitted\":1") && clr1.stdout.contains("\"next_cursor\":1")
+        assert clr1.stdout.contains("\"stop_reason\":\"page_limit\"")
+        let clr2 = run_rex(["clr", dn.clone(), "--cursor", "1", "--limit", "1"])?
+        assert clr2.status == .Code(0) && clr2.stdout.contains("\"name\":\"Helper\"")
+        assert clr2.stdout.contains("\"enclosing_type\":\"TestApp.Program\"")
+        assert clr2.stdout.contains("\"name\":\"Sleep\"") && clr2.stdout.contains("\"param_names\":[\"ms\"]")
+        assert clr2.stdout.contains("\"stop_reason\":\"end\"")
+        let clrf = run_rex(["clr", dn.clone(), "--name", "Helper", "--limit", "5"])?
+        assert clrf.status == .Code(0) && clrf.stdout.contains("\"types_emitted\":1")
+        assert clrf.stdout.contains("\"full_name\":\"TestApp.Helper\"") && clrf.stdout.contains("\"stop_reason\":\"end\"")
+        let clrbad = run_rex(["clr", dn.clone(), "--cursor", "99"])?
+        assert clrbad.status == .Code(1) && clrbad.stderr.contains("\"code\":\"invalid_cursor\"")
+        let bcl = run_rex(["bytecode", dn.clone(), "--limit", "10"])?
+        assert bcl.status == .Code(0) && bcl.stdout.contains("\"format\":\"CLR\"")
+        assert bcl.stdout.contains("\"methods_total\":3") && bcl.stdout.contains("\"name\":\"Add\"")
+        assert bcl.stdout.contains("\"name\":\"Main\"") && bcl.stdout.contains("\"name\":\"Sleep\"")
+        assert bcl.stdout.contains("\"has_code\":false")
+        let iladd = run_rex(["bytecode", dn.clone(), "--method", "Add"])?
+        assert iladd.status == .Code(0) && iladd.stdout.contains("\"mnemonic\":\"ldarg.0\"")
+        assert iladd.stdout.contains("\"mnemonic\":\"add\"") && iladd.stdout.contains("\"mnemonic\":\"ret\"")
+        assert iladd.stdout.contains("return (arg0+arg1);") && iladd.stdout.contains("\"blocks_total\":1")
+        let ilmain = run_rex(["bytecode", dn.clone(), "--method", "Main"])?
+        assert ilmain.status == .Code(0) && ilmain.stdout.contains("\"mnemonic\":\"ldstr\"")
+        assert ilmain.stdout.contains("\"operands\":\"\\\"Hello .NET\\\"\"")
+        assert ilmain.stdout.contains("System.Console::WriteLine(\\\"Hello .NET\\\");")
+        assert ilmain.stdout.contains("return (arg0+1);")
+        let ilsleep = run_rex(["bytecode", dn.clone(), "--method", "Sleep"])?
+        assert ilsleep.status == .Code(0) && ilsleep.stdout.contains("\"has_code\":false")
+        assert ilsleep.stdout.contains("\"stop_reason\":\"pinvoke\"")
+        let ilidx = run_rex(["bytecode", dn.clone(), "--index", "1"])?
+        assert ilidx.status == .Code(0) && ilidx.stdout.contains("\"name\":\"Main\"")
+        let badclr = run_rex(["clr", dir.join("badclr.exe")?])?
+        assert badclr.status == .Code(1) && badclr.stderr.contains("\"code\":\"invalid_format\"")
+        let badbc = run_rex(["bytecode", dir.join("badclr.exe")?])?
+        assert badbc.status == .Code(1) && badbc.stderr.contains("\"code\":\"invalid_format\"")
+
+        let pdbp = dir.join("test.pdb")?
+        let pd = run_rex(["detect", pdbp.clone()])?
+        assert pd.status == .Code(0) && pd.stdout.contains("\"format\":\"PDB\"")
+        assert pd.stdout.contains("\"kind\":\"pdb\"") && pd.stdout.contains("\"msf_version\":7")
+        assert pd.stdout.contains("\"engine_supported\":true")
+        let pdbq = run_rex(["pdb", pdbp.clone(), "--limit", "10"])?
+        assert pdbq.status == .Code(0) && pdbq.stderr.is_empty()
+        assert pdbq.stdout.contains("\"format\":\"PDB\"") && pdbq.stdout.contains("\"block_size\":512")
+        assert pdbq.stdout.contains("\"guid\":\"33221100-5544-7766-8899-aabbccddeeff\"")
+        assert pdbq.stdout.contains("\"machine\":\"x86-64\"") && pdbq.stdout.contains("\"age\":1")
+        assert pdbq.stdout.contains("\"section_header_stream_index\":5")
+        assert pdbq.stdout.contains("\"name\":\"main.obj\"") && pdbq.stdout.contains("\"obj_file\":\"C:\\\\src\\\\main.obj\"")
+        assert pdbq.stdout.contains("\"name\":\".text\"") && pdbq.stdout.contains("\"virtual_address\":\"0x1000\"")
+        assert pdbq.stdout.contains("\"name\":\"main\"") && pdbq.stdout.contains("\"rva\":\"0x1020\"")
+        assert pdbq.stdout.contains("\"name\":\"g_count\"") && pdbq.stdout.contains("\"rva\":\"0x1100\"")
+        assert pdbq.stdout.contains("\"name\":\"Vec\"") && pdbq.stdout.contains("\"size\":\"0x8\"")
+        assert pdbq.stdout.contains("\"name\":\"Big\"") && pdbq.stdout.contains("\"size\":\"0x10\"")
+        assert pdbq.stdout.contains("\"symbols_total\":3") && pdbq.stdout.contains("\"types_emitted\":2")
+        let pdbf = run_rex(["pdb", pdbp.clone(), "--name", "g_", "--limit", "5"])?
+        assert pdbf.status == .Code(0) && pdbf.stdout.contains("\"symbols_matched\":1")
+        assert pdbf.stdout.contains("\"name\":\"g_count\"")
+        let pdbpage = run_rex(["pdb", pdbp.clone(), "--cursor", "1", "--limit", "1"])?
+        assert pdbpage.status == .Code(0) && pdbpage.stdout.contains("\"symbols_emitted\":1")
+        assert pdbpage.stdout.contains("\"name\":\"g_count\"") && pdbpage.stdout.contains("\"next_cursor\":2")
+        assert pdbpage.stdout.contains("\"stop_reason\":\"page_limit\"")
+        let badpdb = run_rex(["pdb", dir.join("bad.pdb")?])?
+        assert badpdb.status == .Code(1) && badpdb.stderr.contains("\"code\":\"invalid_format\"")
+        let badcoff = run_rex(["coff", dir.join("raw.bin")?])?
+        assert badcoff.status == .Code(1) && badcoff.stderr.contains("\"code\":\"invalid_format\"")
+
+        let encwr = std.json.encode(wr)
+        let encdn = std.json.encode(dn)
+        let encpdb = std.json.encode(pdbp)
+        let encco = std.json.encode(co)
+        let enclib = std.json.encode(lib)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/list", "", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"pe_info\",\"arguments\":{\"path\":$encwr,\"limit\":8}", true))
+        wire.push(frame(4, "tools/call", "\"name\":\"clr_info\",\"arguments\":{\"path\":$encdn,\"limit\":1}", true))
+        wire.push(frame(5, "tools/call", "\"name\":\"pdb_info\",\"arguments\":{\"path\":$encpdb,\"limit\":10}", true))
+        wire.push(frame(6, "tools/call", "\"name\":\"coff_info\",\"arguments\":{\"path\":$encco,\"limit\":10}", true))
+        wire.push(frame(7, "tools/call", "\"name\":\"bytecode\",\"arguments\":{\"path\":$encdn,\"method\":\"Main\"}", true))
+        wire.push(frame(8, "tools/call", "\"name\":\"archive_members\",\"arguments\":{\"path\":$enclib,\"limit\":10}", true))
+        let mcp = mcp_exchange(wire)?
+        assert mcp.status == .Code(0) && mcp.stderr.is_empty()
+        let got_list = false
+        let replies: u64 = 0
+        for line in mcp.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id == 2 {
+                let tools = reply.field("result")?.field("tools")?
+                let names = std.bytes.Bytes.new()
+                while tools.next_elem()? is .Some(tool) {
+                    names.push_str(tool.field("name")?.as_str()?)
+                    names.push_byte(' ')
+                }
+                let list = names.into_str() ?? ""
+                assert list.contains("clr_info") && list.contains("pdb_info")
+                assert list.contains("coff_info") && list.contains("bytecode")
+                got_list = true
+            } else if id >= 3 && id <= 8 {
+                let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+                let expected = match id {
+                    3 => pe.stdout.trim(),
+                    4 => clr1.stdout.trim(),
+                    5 => pdbq.stdout.trim(),
+                    6 => coffq.stdout.trim(),
+                    7 => ilmain.stdout.trim(),
+                    _ => libar.stdout.trim(),
+                }
+                assert payload == expected
+                replies += 1
+            }
+        }
+        assert got_list && replies == 6
+    }
+}

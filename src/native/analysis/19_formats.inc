@@ -99,6 +99,27 @@ static void ar_scan_elf_blob(const uint8_t *m, size_t sz, ArElfInfo *ei)
 }
 
 typedef struct {
+    int coff;
+    int valid;
+    int import_object;
+    int import_descriptor;
+    uint16_t machine;
+    uint32_t sections;
+    uint32_t symbols;
+    uint32_t functions;
+    uint32_t undefined_symbols;
+    uint64_t relocations;
+    uint16_t import_machine;
+    uint32_t import_ordinal;
+    uint32_t import_type;
+    uint32_t import_name_type;
+    int import_has_name;
+    int import_has_dll;
+    char import_name[256];
+    char import_dll[256];
+} ArCoffInfo;
+
+typedef struct {
     char name[512];
     char path[1024];
     uint64_t header_off;
@@ -107,6 +128,7 @@ typedef struct {
     int external;
     int found;
     ArElfInfo elf;
+    ArCoffInfo coff;
 } ArMember;
 
 static int ar_field_dec(const uint8_t *p, size_t n, uint64_t *out)
@@ -144,6 +166,93 @@ static void ar_member_name_trim(const uint8_t *raw, size_t raw_len, char *out,
     out[n] = 0;
 }
 
+static void ar_copy_cstr(const uint8_t *p, size_t n, size_t off,
+                         char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!p || off >= n || !cap) return;
+    size_t i = 0;
+    while (off + i < n && p[off + i] && i + 1 < cap) {
+        out[i] = (char)p[off + i];
+        i++;
+    }
+    out[i] = 0;
+}
+
+static void ar_scan_coff_blob(const uint8_t *m, size_t sz, ArCoffInfo *ci)
+{
+    memset(ci, 0, sizeof *ci);
+    if (!m || sz < 20) return;
+    /* Short import library member (not a full COFF object). */
+    if (rex_rd16(m) == 0 && rex_rd16(m + 2) == 0xffffu) {
+        ci->import_object = 1;
+        ci->import_machine = rex_rd16(m + 6);
+        uint32_t data_sz = rex_rd32(m + 12);
+        ci->import_ordinal = rex_rd16(m + 16);
+        uint16_t nt = rex_rd16(m + 18);
+        ci->import_type = nt & 3u;
+        ci->import_name_type = (nt >> 2) & 7u;
+        uint64_t pos = 20;
+        uint64_t end = 20 + (uint64_t)data_sz;
+        if (end > sz) end = sz;
+        if (ci->import_name_type != 0 && pos < end) {
+            size_t n = 0;
+            while (pos + n < end && m[pos + n] && n + 1 < sizeof ci->import_name) n++;
+            if (n && pos + n < end && !m[pos + n]) {
+                ar_copy_cstr(m, (size_t)end, (size_t)pos, ci->import_name,
+                             sizeof ci->import_name);
+                ci->import_has_name = 1;
+                pos += n + 1;
+            } else if (n) {
+                ar_copy_cstr(m, (size_t)end, (size_t)pos, ci->import_name,
+                             sizeof ci->import_name);
+                ci->import_has_name = 1;
+                pos += n;
+            }
+        }
+        if (pos < end) {
+            ar_copy_cstr(m, (size_t)end, (size_t)pos, ci->import_dll,
+                         sizeof ci->import_dll);
+            ci->import_has_dll = ci->import_dll[0] != 0;
+        }
+        ci->valid = 1;
+        return;
+    }
+    CoffInfo c;
+    if (!coff_open(m, sz, &c)) return;
+    ci->coff = ci->valid = 1;
+    ci->machine = c.machine;
+    ci->sections = c.nsecs;
+    for (uint16_t i = 0; i < c.nsecs; ++i) {
+        const uint8_t *sh = m + c.secoff + (uint64_t)i * 40;
+        ci->relocations += rex_rd16(sh + 32);
+    }
+    if (!c.symptr || !c.nsyms) return;
+    for (uint32_t i = 0; i < c.nsyms; ) {
+        const uint8_t *sym = m + c.symptr + (uint64_t)i * 18;
+        uint8_t aux = sym[17];
+        uint16_t secnum = rex_rd16(sym + 12);
+        uint16_t ty = rex_rd16(sym + 14);
+        uint8_t cls = sym[16];
+        if (cls != 3 && cls != 103) {
+            const uint8_t *nm = NULL;
+            size_t nl = 0;
+            char tmp[16];
+            if (coff_sym_name(&c, sym, &nm, &nl, tmp, sizeof tmp) && nm) {
+                if (nl >= 17 && memcmp(nm, "__IMPORT_DESCRIPTOR", 19) == 0)
+                    ci->import_descriptor = 1;
+                if (nl >= 6 && memcmp(nm, "__imp_", 6) == 0)
+                    ci->import_descriptor = 1;
+            }
+            ci->symbols++;
+            if (secnum == 0 && cls == 2) ci->undefined_symbols++;
+            if (secnum > 0 && secnum <= c.nsecs && (ty & 0x20)) ci->functions++;
+        }
+        i += 1u + aux;
+    }
+    (void)ci->coff;
+}
+
 static int ar_scan_member(ArMember *mem, const char *dir, size_t dir_len,
                           int thin)
 {
@@ -151,6 +260,7 @@ static int ar_scan_member(ArMember *mem, const char *dir, size_t dir_len,
         if (mem->data_off > G.size || mem->size > G.size - mem->data_off)
             return 0;
         ar_scan_elf_blob(G.map + mem->data_off, (size_t)mem->size, &mem->elf);
+        ar_scan_coff_blob(G.map + mem->data_off, (size_t)mem->size, &mem->coff);
         mem->found = 1;
         return 1;
     }
@@ -178,6 +288,7 @@ static int ar_scan_member(ArMember *mem, const char *dir, size_t dir_len,
     if (m == MAP_FAILED)
         return 0;
     ar_scan_elf_blob(m, fsz, &mem->elf);
+    ar_scan_coff_blob(m, fsz, &mem->coff);
     munmap((void *)m, fsz);
     mem->found = 1;
     return 1;
@@ -296,8 +407,24 @@ static int emit_ar_query(Buf *out, uint64_t cursor, uint64_t limit)
     uint64_t end = start + limit;
     if (end > total) end = total;
     int has_more = end < total;
+    uint64_t elf_members = 0, coff_members = 0, import_members = 0;
+    for (uint64_t i = 0; i < total; ++i) {
+        if (members[i].elf.elf) elf_members++;
+        if (members[i].coff.valid) coff_members++;
+        if (members[i].coff.import_object || members[i].coff.import_descriptor)
+            import_members++;
+    }
     buf_lit(out, "{\"schema_version\":1,\"format\":");
     buf_lit(out, thin ? "\"thin\"" : "\"ar\"");
+    buf_lit(out, ",\"archive_kind\":");
+    if (elf_members && (coff_members || import_members))
+        buf_lit(out, "\"mixed\"");
+    else if (coff_members || import_members)
+        buf_lit(out, "\"coff\"");
+    else if (elf_members)
+        buf_lit(out, "\"elf\"");
+    else
+        buf_lit(out, "\"unknown\"");
     buf_lit(out, ",\"items\":[");
     for (uint64_t i = start; i < end; ++i) {
         const ArMember *m = &members[i];
@@ -315,6 +442,51 @@ static int emit_ar_query(Buf *out, uint64_t cursor, uint64_t limit)
             buf_json_cstr(out, m->path, strlen(m->path));
         }
         buf_bool_field(out, "elf", m->elf.elf, &f);
+        if (m->coff.valid) {
+            if (m->coff.import_object) {
+                buf_bool_field(out, "import_object", 1, &f);
+                buf_key(out, "machine", &f);
+                const char *cm = coff_machine_name(m->coff.import_machine);
+                buf_json_cstr(out, cm, strlen(cm));
+                buf_dec_field(out, "bits",
+                              m->coff.import_machine == 0x8664
+                              || m->coff.import_machine == 0xaa64 ? 64 : 32, &f);
+                buf_dec_field(out, "import_ordinal", m->coff.import_ordinal, &f);
+                static const char *const itypes[4] = {"code", "data", "const", "unknown"};
+                static const char *const inames[4] = {
+                    "ordinal", "name", "name_noprefix", "name_undecorate"
+                };
+                buf_key(out, "import_type", &f);
+                const char *it = itypes[m->coff.import_type < 3 ? m->coff.import_type : 3];
+                buf_json_cstr(out, it, strlen(it));
+                buf_key(out, "import_name_type", &f);
+                const char *intn = inames[m->coff.import_name_type < 4 ? m->coff.import_name_type : 0];
+                buf_json_cstr(out, intn, strlen(intn));
+                if (m->coff.import_has_name)
+                    buf_str_field(out, "import_symbol",
+                                  (const uint8_t *)m->coff.import_name,
+                                  strlen(m->coff.import_name), &f);
+                if (m->coff.import_has_dll)
+                    buf_str_field(out, "import_dll",
+                                  (const uint8_t *)m->coff.import_dll,
+                                  strlen(m->coff.import_dll), &f);
+            } else if (m->coff.coff) {
+                buf_bool_field(out, "coff", 1, &f);
+                buf_key(out, "machine", &f);
+                const char *cm = coff_machine_name(m->coff.machine);
+                buf_json_cstr(out, cm, strlen(cm));
+                buf_dec_field(out, "bits",
+                              m->coff.machine == 0x8664 || m->coff.machine == 0xaa64
+                              ? 64 : 32, &f);
+                buf_dec_field(out, "sections", m->coff.sections, &f);
+                buf_dec_field(out, "symbols", m->coff.symbols, &f);
+                buf_dec_field(out, "functions", m->coff.functions, &f);
+                buf_dec_field(out, "undefined_symbols", m->coff.undefined_symbols, &f);
+                buf_dec_field(out, "relocations", m->coff.relocations, &f);
+                if (m->coff.import_descriptor)
+                    buf_bool_field(out, "import_descriptor", 1, &f);
+            }
+        }
         if (m->elf.elf) {
             buf_bool_field(out, "valid", m->elf.valid, &f);
             if (m->elf.valid) {
@@ -336,6 +508,12 @@ static int emit_ar_query(Buf *out, uint64_t cursor, uint64_t limit)
     }
     buf_lit(out, "],\"count\":");
     buf_dec(out, total);
+    buf_lit(out, ",\"elf_members\":");
+    buf_dec(out, elf_members);
+    buf_lit(out, ",\"coff_members\":");
+    buf_dec(out, coff_members);
+    buf_lit(out, ",\"import_library_members\":");
+    buf_dec(out, import_members);
     buf_lit(out, ",\"stop_reason\":");
     buf_lit(out, has_more ? "\"page_limit\"" : malformed ? "\"malformed\"" : "\"end\"");
     if (has_more) {

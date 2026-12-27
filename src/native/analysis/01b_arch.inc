@@ -257,7 +257,9 @@ static int arch_insn_imm_target(const cs_insn *ci, uint64_t *target)
         uint64_t field = off && off + 4 <= ci->size
             ? ci->address + off : ci->size >= 4 ? next - 4 : next;
         uint64_t resolved = 0;
-        if (etrel_rip_target(ci->address, field, next, &resolved)) {
+        if (G.coff_object && coff_reloc_target(ci->address, field, &resolved)) {
+            *target = resolved;
+        } else if (etrel_rip_target(ci->address, field, next, &resolved)) {
             *target = resolved;
         } else if (G.e_type == 1 && arch_insn_is_call(ci) && *target == next) {
             return 0; /* PIC thunk call to the next instruction */

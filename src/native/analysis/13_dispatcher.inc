@@ -195,6 +195,20 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
             fmt_rc = emit_bytecode_query(&g_out, path, path_len, a, b, name, name_len);
         else if (op_len == 14 && memcmp(op, "bytecodemethod", 14) == 0)
             fmt_rc = emit_bytecodemethod_query(&g_out, path, path_len, a, b, c, name, name_len);
+        else if (op_len == 14 && memcmp(op, "image-sections", 14) == 0)
+            fmt_rc = emit_image_sections_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 13 && memcmp(op, "image-imports", 13) == 0)
+            fmt_rc = emit_image_imports_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 13 && memcmp(op, "image-symbols", 13) == 0)
+            fmt_rc = emit_image_symbols_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 15 && memcmp(op, "image-functions", 15) == 0)
+            fmt_rc = emit_image_functions_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 4 && memcmp(op, "coff", 4) == 0)
+            fmt_rc = emit_coff_query(&g_out, path, path_len, a, b);
+        else if (op_len == 3 && memcmp(op, "clr", 3) == 0)
+            fmt_rc = emit_clr_query(&g_out, path, path_len, a, b, name, name_len);
+        else if (op_len == 3 && memcmp(op, "pdb", 3) == 0)
+            fmt_rc = emit_pdb_query(&g_out, path, path_len, a, b, name, name_len);
         else
             handled = 0;
         if (handled) {
@@ -217,7 +231,8 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         buf_reset(&g_out);
         if (op_len == 13) {
             int f = 1;
-            const char *format = G.image_format == IMAGE_FMT_PE
+            const char *format = G.coff_object ? "COFF"
+                : G.image_format == IMAGE_FMT_PE
                 ? (G.arch == REX_ARCH_X86_32 ? "PE32" : "PE32+")
                 : G.image_format == IMAGE_FMT_MACHO ? "Mach-O"
                 : (G.elf_class == 1 ? "ELF32" : "ELF64");
