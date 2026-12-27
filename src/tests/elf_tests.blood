@@ -4843,6 +4843,16 @@ print('generated in', out)
         assert pdbq.stdout.contains("\"line\":11") && pdbq.stdout.contains("\"rva\":\"0x1028\"")
         assert pdbq.stdout.contains("\"is_stmt\":true")
         assert pdbq.stdout.contains("\"lines_total\":2") && pdbq.stdout.contains("\"lines_emitted\":2")
+        let pdbline = run_rex(["line", pdbp.clone(), "--va", "0x1020"])?
+        assert pdbline.status == .Code(0) && pdbline.stderr.is_empty()
+        assert pdbline.stdout.contains("\"address_space\":\"rva\"") && pdbline.stdout.contains("\"found\":true")
+        assert pdbline.stdout.contains("\"file\":\"main.c\"") && pdbline.stdout.contains("\"line\":10")
+        assert pdbline.stdout.contains("\"rva\":\"0x1020\"") && pdbline.stdout.contains("\"is_stmt\":true")
+        let pdbline2 = run_rex(["line", pdbp.clone(), "--va", "0x1028"])?
+        assert pdbline2.status == .Code(0) && pdbline2.stdout.contains("\"line\":11")
+        let pdbmiss = run_rex(["line", pdbp.clone(), "--va", "0x9999"])?
+        assert pdbmiss.status == .Code(0) && pdbmiss.stdout.contains("\"found\":false")
+        assert pdbmiss.stdout.contains("\"reason\":\"not_covered\"")
         let pdbf = run_rex(["pdb", pdbp.clone(), "--name", "g_", "--limit", "5"])?
         assert pdbf.status == .Code(0) && pdbf.stdout.contains("\"symbols_matched\":1")
         assert pdbf.stdout.contains("\"name\":\"g_count\"")
@@ -4852,6 +4862,8 @@ print('generated in', out)
         assert pdbpage.stdout.contains("\"stop_reason\":\"page_limit\"")
         let badpdb = run_rex(["pdb", dir.join("bad.pdb")?])?
         assert badpdb.status == .Code(1) && badpdb.stderr.contains("\"code\":\"invalid_format\"")
+        let badpdbl = run_rex(["line", dir.join("bad.pdb")?, "--va", "0x1020"])?
+        assert badpdbl.status == .Code(1) && badpdbl.stderr.contains("\"code\":\"invalid_format\"")
         let badcoff = run_rex(["coff", dir.join("raw.bin")?])?
         assert badcoff.status == .Code(1) && badcoff.stderr.contains("\"code\":\"invalid_format\"")
 

@@ -170,6 +170,16 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
+    if (op_len == 4 && memcmp(op, "line", 4) == 0
+        && pdb_path_is_pdb(path, path_len)) {
+        buf_reset(&g_out);
+        int rc = emit_pdb_line_query(&g_out, path, path_len, a);
+        if (rc != AN_OK)
+            return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
     /* Format metadata readers use their own bounded mappings. */
     {
         int fmt_rc = AN_ERR_QUERY;
