@@ -1,4 +1,5 @@
 /* Shared-library dependency and symbol/version resolution                  */
+#include <dirent.h>
 
 #define AN_MAX_DEPS 64u
 #define AN_MAX_DEP_EXPORTS 131072u
@@ -376,6 +377,47 @@ static int lib_export_cmp(const void *a, const void *b)
     return 0;
 }
 
+static void lib_add_export(LibInfo *li, const uint8_t *tab, uint64_t i,
+                           const uint8_t *strtab, size_t strsz)
+{
+    if (i >= 1000000)
+        return;
+    const uint8_t *p = tab + i * 24;
+    uint8_t info = p[4];
+    uint8_t ty = info & 15;
+    uint8_t bind = info >> 4;
+    uint16_t shndx = rex_rd16(p + 6);
+    if (shndx == 0 || bind == 0 || ty == 3 || ty == 4)
+        return;
+    const uint8_t *nm = NULL;
+    size_t nl = 0;
+    lib_reading_string(strtab, strsz, rex_rd32(p), &nm, &nl);
+    if (!nl || !nm)
+        return;
+    if (li->nexports >= 65536 || li->nexports >= AN_MAX_DEP_EXPORTS) {
+        li->truncated = 1;
+        return;
+    }
+    if (li->nexports == li->capexports) {
+        size_t nc = li->capexports ? li->capexports * 2 : 64;
+        LibExport *next = realloc(li->exports, nc * sizeof *next);
+        if (!next) { li->truncated = 1; return; }
+        li->exports = next;
+        li->capexports = nc;
+    }
+    LibExport ex;
+    memset(&ex, 0, sizeof ex);
+    ex.name = nm;
+    ex.name_len = nl;
+    ex.value = rex_rd64(p + 8);
+    ex.size = rex_rd64(p + 16);
+    ex.type = ty;
+    ex.binding = bind;
+    lib_version_for_export(li, (uint32_t)i, &ex.version, &ex.version_len,
+                           &ex.version_hidden);
+    li->exports[li->nexports++] = ex;
+}
+
 static void lib_free_info(LibInfo *li)
 {
     free(li->needed);
@@ -529,6 +571,68 @@ static int lib_parse_file(LibInfo *li)
         }
         if (li->nexports > 1)
             qsort(li->exports, li->nexports, sizeof *li->exports, lib_export_cmp);
+    } else {
+        /* Sectionless fallback: DT_SYMTAB/DT_STRTAB plus DT_HASH or GNU_HASH. */
+        uint64_t symva = 0, syment = 0, strva = 0, strsz_dyn = 0;
+        if (lib_dyn_find(e, 6, &symva) && lib_dyn_find(e, 5, &strva)
+            && lib_dyn_find(e, 10, &strsz_dyn)) {
+            if (!lib_dyn_find(e, 11, &syment) || syment == 0) syment = 24;
+            uint64_t symoff = 0, stroff = 0;
+            if (syment == 24 && lib_va_to_off(e, symva, &symoff)
+                && lib_va_to_off(e, strva, &stroff)
+                && stroff <= e->size && strsz_dyn <= e->size - stroff) {
+                uint64_t nsyms2 = 0;
+                uint64_t hashva = 0;
+                if (lib_dyn_find(e, 4, &hashva)) {
+                    uint64_t hoff = 0;
+                    if (lib_va_to_off(e, hashva, &hoff) && hoff + 8 <= e->size)
+                        nsyms2 = rex_rd32(e->map + hoff + 4);
+                } else {
+                    uint64_t gnuva = 0;
+                    if (lib_dyn_find(e, 0x6ffffef5, &gnuva)) {
+                        uint64_t goff = 0;
+                        if (lib_va_to_off(e, gnuva, &goff) && goff + 16 <= e->size) {
+                            uint32_t nb = rex_rd32(e->map + goff);
+                            uint32_t symoff0 = rex_rd32(e->map + goff + 4);
+                            uint32_t bloom = rex_rd32(e->map + goff + 8);
+                            uint64_t boff = goff + 16 + (uint64_t)bloom * 8;
+                            uint64_t coff = boff + (uint64_t)nb * 4;
+                            if (nb > 0 && nb < (1u << 20) && boff <= e->size
+                                && (uint64_t)nb * 4 <= e->size - boff) {
+                                uint32_t maxidx = 0;
+                                for (uint32_t bi = 0; bi < nb; ++bi) {
+                                    uint32_t idx = rex_rd32(e->map + boff + bi * 4);
+                                    if (!idx || idx < symoff0) continue;
+                                    uint64_t chain_pos = 0;
+                                    while (idx < 1000000) {
+                                        uint64_t cpos = coff + (uint64_t)(idx - symoff0 + chain_pos) * 4;
+                                        if (cpos + 4 > e->size) break;
+                                        uint32_t cv = rex_rd32(e->map + cpos);
+                                        if (idx > maxidx) maxidx = idx;
+                                        if (cv & 1u) break;
+                                        idx++;
+                                        chain_pos++;
+                                    }
+                                }
+                                nsyms2 = maxidx ? (uint64_t)maxidx + 1 : symoff0;
+                            }
+                        }
+                    }
+                    if (!nsyms2 && e->size > symoff)
+                        nsyms2 = (e->size - symoff) / 24;
+                    if (nsyms2 > 1000000) nsyms2 = 1000000;
+                }
+                if (symoff > e->size) nsyms2 = 0;
+                else if (nsyms2 > (e->size - symoff) / 24)
+                    nsyms2 = (e->size - symoff) / 24;
+                const uint8_t *tab = e->map + symoff;
+                const uint8_t *str = e->map + stroff;
+                for (uint64_t i = 0; i < nsyms2; ++i)
+                    lib_add_export(li, tab, i, str, (size_t)strsz_dyn);
+                if (li->nexports > 1)
+                    qsort(li->exports, li->nexports, sizeof *li->exports, lib_export_cmp);
+            }
+        }
     }
     (void)nsyms;
     return 1;
@@ -647,6 +751,62 @@ static int lib_search_in_colon_path(const uint8_t *path, size_t path_len,
     return 0;
 }
 
+static char lib_conf_buf[8192];
+static const char *lib_conf_dirs[64];
+static int lib_conf_count = -1;
+
+static void lib_conf_add_line(const char *line, size_t len)
+{
+    while (len && (line[0] == ' ' || line[0] == '\t')) { line++; len--; }
+    while (len && (line[len - 1] == '\r' || line[len - 1] == '\n'
+                   || line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
+    if (!len || line[0] == '#')
+        return;
+    if (len >= 7 && memcmp(line, "include", 7) == 0)
+        return;
+    if (lib_conf_count < 0 || lib_conf_count >= 64)
+        return;
+    size_t used = strlen(lib_conf_buf);
+    if (used + len + 1 >= sizeof lib_conf_buf)
+        return;
+    memcpy(lib_conf_buf + used, line, len);
+    lib_conf_buf[used + len] = 0;
+    lib_conf_dirs[lib_conf_count++] = lib_conf_buf + used;
+}
+
+static void lib_conf_read_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        lib_conf_add_line(line, n);
+    }
+    fclose(f);
+}
+
+static void lib_conf_load(void)
+{
+    if (lib_conf_count >= 0)
+        return;
+    lib_conf_count = 0;
+    lib_conf_read_file("/etc/ld.so.conf");
+    DIR *d = opendir("/etc/ld.so.conf.d");
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            size_t n = strlen(ent->d_name);
+            if (n < 6 || memcmp(ent->d_name + n - 5, ".conf", 5) != 0)
+                continue;
+            char path[1024];
+            snprintf(path, sizeof path, "/etc/ld.so.conf.d/%s", ent->d_name);
+            lib_conf_read_file(path);
+        }
+        closedir(d);
+    }
+}
+
 static int lib_resolve_needed(const char *req_path, const uint8_t *rpath,
                               size_t rpath_len, const uint8_t *runpath,
                               size_t runpath_len, const char *needed,
@@ -681,6 +841,11 @@ static int lib_resolve_needed(const char *req_path, const uint8_t *rpath,
     if (runpath && runpath_len
         && lib_search_in_colon_path(runpath, runpath_len, origin_dir, needed, out, out_cap))
         return 1;
+    lib_conf_load();
+    for (int i = 0; i < lib_conf_count; ++i) {
+        if (lib_try_path(lib_conf_dirs[i], needed, out, out_cap))
+            return 1;
+    }
     static const char *const defaults[] = {
         "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
         "/lib64", "/usr/lib64", "/lib", "/usr/lib",

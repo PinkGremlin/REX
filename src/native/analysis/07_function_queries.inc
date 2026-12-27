@@ -822,6 +822,8 @@ typedef struct {
     uint8_t has_target;
     uint8_t tail;
     uint8_t import;
+    uint8_t indirect_resolved;
+    uint8_t suppressed;
     const uint8_t *name;
     size_t name_len;
 } GraphEdge;
@@ -917,6 +919,46 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             }
             edges[nedges++] = e;
         }
+        IRResult ir;
+        if (ir_analyze_cfg(&cfg, node.addr, &ir) == AN_OK) {
+            for (size_t ri = 0; ri < ir.nrows; ++ri) {
+                const IRRow *row = &ir.rows[ri];
+                if (!row->has_call_target || !row->indirect_call_target)
+                    continue;
+                uint64_t target = row->call_target;
+                if (!target || row->insn_idx >= cfg.ninsns)
+                    continue;
+                if (nedges >= sizeof edges / sizeof edges[0]) { truncated = 1; break; }
+                GraphEdge e;
+                memset(&e, 0, sizeof e);
+                e.from = node.addr;
+                e.site = cfg.insns[row->insn_idx].va;
+                e.has_target = 1;
+                e.to = target;
+                e.indirect_resolved = 1;
+                for (size_t ex = 0; ex < nedges; ++ex) {
+                    GraphEdge *oe = &edges[ex];
+                    if (oe->from == e.from && oe->site == e.site
+                        && !oe->has_target && !oe->import)
+                        oe->suppressed = 1;
+                }
+                int found = -1;
+                for (size_t ni = 0; ni < nnodes; ++ni)
+                    if (nodes[ni].addr == target && !nodes[ni].import) { found = (int)ni; break; }
+                if (found < 0) {
+                    if (nnodes >= limit || nnodes >= 2048) {
+                        truncated = 1;
+                    } else {
+                        GraphNode *nn = &nodes[nnodes++];
+                        memset(nn, 0, sizeof *nn);
+                        nn->addr = target;
+                        nn->depth = node.depth + 1;
+                    }
+                }
+                edges[nedges++] = e;
+            }
+            ir_result_free(&ir);
+        }
         cfg_free(&cfg);
     }
     buf_ch(out, '{');
@@ -960,9 +1002,12 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
     buf_ch(out, ']');
     buf_key(out, "edges", &first);
     buf_ch(out, '[');
+    int emitted_edge = 0;
     for (size_t i = 0; i < nedges; ++i) {
         const GraphEdge *e = &edges[i];
-        if (i) buf_ch(out, ',');
+        if (e->suppressed) continue;
+        if (emitted_edge) buf_ch(out, ',');
+        emitted_edge++;
         buf_ch(out, '{');
         int ef = 1;
         buf_hex_field(out, "from", e->from, &ef);
@@ -978,6 +1023,8 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             }
         } else if (!e->has_target) {
             buf_json_cstr(out, "indirect", 8);
+        } else if (e->indirect_resolved) {
+            buf_json_cstr(out, "resolved_indirect_call", 22);
         } else if (e->tail) {
             buf_json_cstr(out, "tail_call", 9);
         } else {

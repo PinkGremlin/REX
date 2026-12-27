@@ -22,6 +22,7 @@ typedef struct {
     uint64_t cval;
     uint32_t origins;
     uint8_t has_call_target;
+    uint8_t indirect_call_target;
     uint64_t call_target;
 } IRRow;
 
@@ -260,6 +261,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
     if (is_call) {
         if (op0_reg >= 0 && s->is_const[op0_reg]) {
             row->has_call_target = 1;
+            row->indirect_call_target = 1;
             row->call_target = s->cval[op0_reg];
         } else if (x->op_count >= 1 && x->operands[0].type == X86_OP_IMM) {
             row->has_call_target = 1;

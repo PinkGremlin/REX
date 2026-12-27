@@ -983,29 +983,16 @@ static void graph_build(RefGraphBuilder *b)
             IRResult ir;
             if (ir_analyze_cfg(&cfg, f->addr, &ir) == AN_OK) {
                 for (size_t ri = 0; ri < ir.nrows && !b->truncated; ++ri) {
-                    if (!ir.rows[ri].has_call_target)
+                    if (!ir.rows[ri].has_call_target
+                        || !ir.rows[ri].indirect_call_target)
                         continue;
                     uint64_t target = ir.rows[ri].call_target;
                     if (!target || !graph_va_mapped(target))
                         continue;
-                    /* Only explicit indirect call sites that IR resolved. */
                     uint32_t insn_idx = ir.rows[ri].insn_idx;
                     if (insn_idx >= cfg.ninsns)
                         continue;
                     const RInsn *ri2 = &cfg.insns[insn_idx];
-                    const uint8_t *cp2 = ri2->bytes;
-                    size_t cl2 = ri2->size;
-                    uint64_t a2 = ri2->va;
-                    if (!cs_disasm_iter(G.cfg_handle, &cp2, &cl2, &a2, G.cfg_insn))
-                        continue;
-                    const cs_insn *ci = G.cfg_insn;
-                    int is_call = ci->id == X86_INS_CALL
-                        || insn_has_group(ci, CS_GRP_CALL);
-                    if (!is_call)
-                        continue;
-                    if (ci->detail && ci->detail->x86.op_count >= 1
-                        && ci->detail->x86.operands[0].type == X86_OP_IMM)
-                        continue; /* already recorded as a direct call */
                     if (graph_node_add_va(b, target) >= 0)
                         graph_edge_add(b, ri2->va, target, f->addr,
                                        GR_INDIRECT_CALL, 1, 0);
