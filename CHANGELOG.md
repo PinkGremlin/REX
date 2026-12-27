@@ -29,6 +29,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `read_sweep_page`, `cancel_sweep`) run a detached, bounded, resumable
   whole-binary sweep with progress, paged function results and `next_call`
   continuations. Paged answers now include replayable `next_call` arguments.
+- PE32+ x86-64 concrete emulation (`emu` / MCP `emulate_function`): Win64
+  Microsoft x64 argument setup (rcx/rdx/r8/r9 plus stack slots and shadow
+  space) while preserving SysV ELF behavior; synthetic TEB/PEB and GS/FS bases
+  with stack bounds, ImageBaseAddress, ProcessParameters and BeingDebugged;
+  lazy PE IAT/delay-import stub dispatch with import/library/decoded-string
+  call trace; bounded writable stack, heap and copy-on-write image sections
+  with read-only image faults; synthetic Win32/CRT API return assumptions and
+  unknown-import deterministic defaults; explicit modified registers, bounded
+  memory writes, assumptions, partial reasons, confidence and provenance;
+  step/time/call-depth limits; structured unsupported results for Mach-O and
+  non-x86-64 images.
 - Mach-O Objective-C 2.0 metadata query (`rex objc` / MCP `objc_info`):
   paginated classes with superclass resolution, instance and metaclass class
   methods (including relative method lists), ivars with resolved offsets/types,
