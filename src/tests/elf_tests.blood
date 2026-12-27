@@ -1707,11 +1707,22 @@ test "Go metadata and escaped symbol names are summarized" {
                     let gf = run_rex(["funcs", gs.clone(), "--discover", "--limit", "32"])?
                     assert gf.status == .Code(0) && gf.stderr.is_empty()
                     assert gf.stdout.contains("\"gopclntab\"")
-                    let gq = run_rex(["go", gs, "--limit", "2"])?
+                    let gq = run_rex(["go", gs.clone(), "--limit", "2"])?
                     assert gq.status == .Code(0) && gq.stderr.is_empty()
                     let gj = std.json.Cursor.new(gq.stdout)
                     assert gj.field("items")?.index(0)?.field("entry")?.as_str()? != "0x0"
                     assert gj.field("items")?.index(0)?.field("entry")?.as_str()?.starts_with("0x4")
+                    let all = run_rex(["go", gs.clone(), "--name", "runtime.", "--limit", "6"])?
+                    let rows = std.json.Cursor.new(all.stdout).field("items")?
+                    let cursor = "0x0"
+                    for page in 0..3 {
+                        let result = run_rex(["go", gs.clone(), "--name", "runtime.", "--cursor", cursor.clone(), "--limit", "2"])?
+                        let obj = std.json.Cursor.new(result.stdout)
+                        for i in 0..2 {
+                            assert obj.field("items")?.index(i)?.field("index")?.as_u64()? == rows.index(page * 2 + i)?.field("index")?.as_u64()?
+                        }
+                        cursor = obj.field("next_cursor")?.as_str()?.clone()
+                    }
                 }
             },
             .None => (),

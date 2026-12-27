@@ -7,6 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- `go` and MCP `go_symbols` now advance past the second page, including when filtering by name.
+
 ### Added
 
 - Mach-O Objective-C 2.0 metadata query (`rex objc` / MCP `objc_info`):

@@ -342,8 +342,8 @@ static int emit_go_pcln_query(Buf *out, uint64_t cursor, uint64_t limit,
         while (funcname_off + (uint64_t)nameoff + nl < sz && nm[nl] && nl < 512) nl++;
         if (flen && !(nl >= flen && memmem(nm, nl, filter, flen) != NULL))
             continue;
-        if (cursor > 0) { cursor--; matched++; continue; }
-        if (emitted >= limit) { more = 1; matched++; continue; }
+        if (matched++ < cursor) continue;
+        if (emitted >= limit) { more = 1; continue; }
         if (emitted) buf_ch(out, ',');
         buf_ch(out, '{');
         int f = 1;
@@ -353,7 +353,6 @@ static int emit_go_pcln_query(Buf *out, uint64_t cursor, uint64_t limit,
         buf_hex_field(out, "entry_offset", entryoff, &f);
         buf_ch(out, '}');
         emitted++;
-        matched++;
     }
     buf_lit(out, "],\"count\":");
     buf_dec(out, matched);
@@ -361,7 +360,7 @@ static int emit_go_pcln_query(Buf *out, uint64_t cursor, uint64_t limit,
     buf_json_cstr(out, more ? "page_limit" : "end", more ? 10 : 3);
     if (more) {
         buf_lit(out, ",\"next_cursor\":");
-        buf_hex_str(out, emitted);
+        buf_hex_str(out, cursor + emitted);
     }
     buf_ch(out, '}');
     return AN_OK;
