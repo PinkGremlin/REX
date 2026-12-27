@@ -9,6 +9,32 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Decompiler clarity and presentation overhaul: deterministic naming policy
+  (symbol/demangled → prototype/API parameter → type-derived → stable `vN`)
+  eliminating raw register fallbacks and most address-bearing temporaries;
+  PE Win64 typedef/struct preambles (`RECT`, `PAINTSTRUCT`, `MSG`,
+  `WNDCLASSEXW`, handles and scalar Windows types) and conservative inferred
+  field structs for pointer-argument offset patterns; readable local/temp
+  declarations and initialization folding, fixed direct-call forwarded
+  argument recovery, array-index rendering, cleaner condition formatting and
+  compare-state propagation across fallthrough blocks, prototype/tail-call
+  cleanup, and per-line provenance/confidence. Generic diamond/loop/early-
+  return/shared-tail structuring, merge selection, deterministic output and
+  expanded structural self-verification (duplicate/dangling labels,
+  impossible width-truncated comparisons, arity mismatches, uninitialized
+  pseudo reads, dropped side effects) automatically downgrade status.
+- Non-x86 semantic IR/decompiler parity (`23b_arch_ir_passes.inc`): ARM,
+  Thumb, AArch64, x86-32, PE32 and COFF expose per-row semantic/lift/type/
+  confidence fields, flags/implicit operand masks, memory/alias classes,
+  value numbering, dead-def/unreachable/uninitialized accounting, call/import
+  resolution and arity, verification failures, `lift_coverage` and
+  `analysis_passes`, with bounded caps and deterministic paging.
+- Decompiler readability quality harness (`bench/decomp_quality.py`,
+  `bench/DECOMP_QUALITY.md`, `decomp_quality_harness_tests.blood`): generates
+  local ELF/PE fixtures, measures argument/type/declaration/compile-check
+  fidelity, goto/unreachable/duplication rates, machine-identifier leakage,
+  unsupported/unlifted and verification rates, determinism and latency, with
+  category breakdowns and regression gates.
 - Held-out decompiler fidelity evaluation (`bench/fidelity.py`,
   `bench/EVALUATION.md`): generates local ELF/PE fixtures across available
   compilers/languages/optimisations, measures argument completeness,
