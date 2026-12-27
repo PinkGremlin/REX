@@ -65,6 +65,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   memory writes, assumptions, partial reasons, confidence and provenance;
   step/time/call-depth limits; structured unsupported results for Mach-O and
   non-x86-64 images.
+- Windows PE x86-64 decompiler Tier-1 coverage: expanded Win32 GUI/GDI/Kernel32
+  prototype tables with Windows return/parameter types, Win64 stack-argument
+  recovery, typed Win64 signatures/parameter names, PE IAT and delay-import
+  call resolution (including indirect/register/thunk patterns), UTF-16LE wide
+  string reconstruction with VA annotations, Windows stack-struct recovery
+  (`RECT`, `PAINTSTRUCT`, `POINT`, `MSG`, `WNDCLASSEXW`) with typed fields and
+  locals, improved shared-return/diamond structuring, and honest decompile
+  uncertainty metadata (`status`, `partial`, `partial_reasons`, `inferred`,
+  `observed`, `confidence`). Existing ELF/DWARF decompilation and JSON fields
+  remain compatible.
 - Mach-O Objective-C 2.0 metadata query (`rex objc` / MCP `objc_info`):
   paginated classes with superclass resolution, instance and metaclass class
   methods (including relative method lists), ivars with resolved offsets/types,
