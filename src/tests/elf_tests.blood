@@ -3501,6 +3501,23 @@ multi_ret:
     nop
     ret
 .size multi_ret,.-multi_ret
+.globl varargs_stub
+.type varargs_stub,@function
+varargs_stub:
+    test %al,%al
+    je .Lva
+    movaps %xmm0, -0x80(%rbp)
+    movaps %xmm1, -0x70(%rbp)
+    movaps %xmm2, -0x60(%rbp)
+    movaps %xmm3, -0x50(%rbp)
+    movaps %xmm4, -0x40(%rbp)
+    movaps %xmm5, -0x30(%rbp)
+    movaps %xmm6, -0x20(%rbp)
+    movaps %xmm7, -0x10(%rbp)
+.Lva:
+    mov $5,%eax
+    ret
+.size varargs_stub,.-varargs_stub
 "#
         let source = dir.join("lift.s")?
         let object = dir.join("lift.o")?
@@ -3571,6 +3588,13 @@ multi_ret:
         assert mdec.status == .Code(0) && mdec.stderr.is_empty()
         assert mdec.stdout.contains("return 0x3;") && mdec.stdout.contains("return helper();")
         assert !mdec.stdout.contains("goto ") && !mdec.stdout.contains("L_")
+        let vq = run_rex(["funcs", object.clone(), "--name", "varargs_stub"])?
+        let vva = std.json.Cursor.new(vq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let vdec = run_rex(["decompile", object, "--va", vva])?
+        assert vdec.status == .Code(0) && vdec.stderr.is_empty()
+        assert vdec.stdout.contains("\"signature\":\"u64 varargs_stub(void)\"")
+        assert vdec.stdout.contains("return 0x5;")
+        assert !vdec.stdout.contains("unsupported: movaps") && !vdec.stdout.contains("if (")
     }
 }
 

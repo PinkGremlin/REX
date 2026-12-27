@@ -3300,6 +3300,10 @@ static void dec_ctx_liveness(DecCtx *cx)
     free(lout);
 }
 
+static int dec_target_is_stack_chk_fail(uint64_t target);
+static int dec_block_is_stack_chk_trap(const CFG *cfg, int bi);
+static int dec_block_is_abi_trap(const CFG *cfg, int bi);
+
 static int dec_block_is_ret_only(const CFG *cfg, int bi)
 {
     if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
@@ -3337,10 +3341,16 @@ static int dec_skip_ret_edge(const CFG *cfg, size_t bi, int si)
     const RBlock *b = &cfg->blocks[bi];
     if (b->succ_count < 2 || !dec_block_is_ret_only(cfg, si))
         return 0;
-    for (uint8_t e = 0; e < b->succ_count; ++e)
+    int has_cond = 0;
+    for (uint8_t e = 0; e < b->succ_count; ++e) {
+        int ov = dec_block_index(cfg, b->succ_va[e]);
+        if (ov != si && ((ov >= 0 && dec_block_is_abi_trap(cfg, ov))
+                         || (ov < 0 && dec_target_is_stack_chk_fail(b->succ_va[e]))))
+            return 0; /* the normal path is the shared return */
         if (b->succ_kind[e] == 2)
-            return 1;
-    return 0;
+            has_cond = 1;
+    }
+    return has_cond;
 }
 
 static void dec_ctx_propagate(DecCtx *cx, size_t bi, size_t entry, const DecState *st,
@@ -3496,10 +3506,12 @@ static void dec_ctx_find_joins(DecCtx *cx, size_t entry)
                    || nx->kind == DEX_BIN || nx->kind == DEX_UN || nx->kind == DEX_CAST;
             int yok = ny->kind == DEX_IMM || ny->kind == DEX_ARG || ny->kind == DEX_TEMP
                    || ny->kind == DEX_BIN || ny->kind == DEX_UN || ny->kind == DEX_CAST;
-            if (!xok || !yok || nx->width != ny->width
-                || (nx->width != 32 && nx->width != 64))
+            if (!xok || !yok
+                || (nx->width != 32 && nx->width != 64)
+                || (ny->width != 32 && ny->width != 64))
                 continue;
-            DecNode node = { .kind = DEX_JOIN, .width = nx->width,
+            DecNode node = { .kind = DEX_JOIN,
+                             .width = (uint8_t)(nx->width > ny->width ? nx->width : ny->width),
                              .reg = (uint8_t)r, .imm = (int64_t)cfg->blocks[bi].start };
             uint16_t id = dec_node_intern(cx, &node);
             if (!id)
@@ -3577,9 +3589,6 @@ static void dec_ctx_free_current(void)
     free(cx->live_in);
     free(cx);
 }
-
-static int dec_target_is_stack_chk_fail(uint64_t target);
-static int dec_block_is_stack_chk_trap(const CFG *cfg, int bi);
 
 static void dec_render_block(const CFG *cfg, const RBlock *block,
                              DecBlockRender *br, DecCtx *cx)
@@ -3706,8 +3715,12 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
                     buf_lit(&line, "); /* unresolved_jump */");
                 }
             } else if (direct && (dec_target_is_stack_chk_fail(target)
-                                  || dec_block_is_stack_chk_trap(
-                                         cfg, dec_block_index(cfg, target)))) {
+                                  || dec_block_is_abi_trap(
+                                         cfg, dec_block_index(cfg, target))
+                                  || (cfg_has_block(cfg, target)
+                                      && dec_block_is_abi_trap(
+                                             cfg, dec_block_index(
+                                                 cfg, ri->va + ci->size))))) {
                 /* Stack-guard failure branches are compiler instrumentation,
                    not source-level control flow. The prologue/epilogue
                    __readfsqword expression remains visible. */
@@ -3953,6 +3966,43 @@ static int dec_block_is_stack_chk_trap(const CFG *cfg, int bi)
     return 0;
 }
 
+/* SysV variadic prologue saves xmm0..xmm7 under a test of al. The source
+   function has no such branch; keep clang/gcc's save sequence out of lifted
+   control flow just like the stack-protector guard. */
+static int dec_block_is_varargs_save(const CFG *cfg, int bi)
+{
+    if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
+        return 0;
+    const RBlock *b = &cfg->blocks[bi];
+    if (b->insn_count != 8 || b->succ_count != 1 || b->unresolved_indirect)
+        return 0;
+    unsigned mask = 0;
+    for (uint32_t k = 0; k < b->insn_count; ++k) {
+        const RInsn *ri = &cfg->insns[b->first_insn + k];
+        if (strncmp(ri->mnemonic, "mov", 3) || !strstr(ri->operands, ", xmm"))
+            return 0;
+        int found = 0;
+        for (unsigned r = 0; r < 8; ++r) {
+            char pat[10];
+            snprintf(pat, sizeof pat, ", xmm%u", r);
+            if (strstr(ri->operands, pat)) {
+                mask |= 1u << r;
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            return 0;
+    }
+    return mask == 0xffu;
+}
+
+static int dec_block_is_abi_trap(const CFG *cfg, int bi)
+{
+    return dec_block_is_stack_chk_trap(cfg, bi)
+        || dec_block_is_varargs_save(cfg, bi);
+}
+
 static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
 {
     memset(si, 0, sizeof *si);
@@ -3998,7 +4048,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
         || !si->dom || !si->pdom || !si->guard_trap || !si->ret_only || !si->ret_split)
         goto fail;
     for (int i = 0; i < n; ++i) {
-        si->guard_trap[i] = (uint8_t)dec_block_is_stack_chk_trap(cfg, i);
+        si->guard_trap[i] = (uint8_t)dec_block_is_abi_trap(cfg, i);
         si->ret_only[i] = (uint8_t)dec_block_is_ret_only(cfg, i);
     }
     for (int i = 0; i < n; ++i)
@@ -4020,11 +4070,17 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 break;
             }
         }
+        int skipped_trap_fall = 0;
         for (uint8_t e = 0; e < b->succ_count; ++e) {
             uint64_t tva = b->succ_va[e];
             uint8_t k = b->succ_kind[e];
             int v = dec_block_index(cfg, tva);
             if (k == 1) {
+                if ((v >= 0 && si->guard_trap[v])
+                    || (v < 0 && dec_target_is_stack_chk_fail(tva))) {
+                    skipped_trap_fall = 1;
+                    continue;
+                }
                 si->fall_to[i] = v;
                 si->cond_false[i] = v;
                 if (v < 0) si->exit_edge[i] = 1;
@@ -4076,6 +4132,10 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 for (int q = 0; q < nt; ++q) if (tlist[q] == v) { seen = 1; break; }
                 if (!seen && nt < 260) tlist[nt++] = v;
             }
+        }
+        if (skipped_trap_fall && si->cond_true[i] >= 0) {
+            si->jump_to[i] = si->cond_true[i];
+            si->cond_true[i] = -1;
         }
         if (b->unresolved_indirect)
             si->exit_edge[i] = 1;
@@ -5591,7 +5651,8 @@ static void dec_infer_fp_args(const CFG *cfg, uint8_t used[8], uint8_t width[8])
         if (qh == qt) rounds++;
         const RBlock *b = &cfg->blocks[bi];
         uint16_t mask = state[bi];
-        for (uint32_t k = 0; k < b->insn_count && mask; ++k) {
+        int varargs_save = dec_block_is_varargs_save(cfg, (int)bi);
+        for (uint32_t k = 0; k < b->insn_count && mask && !varargs_save; ++k) {
             const RInsn *ri = &cfg->insns[b->first_insn + k];
             const uint8_t *cp = ri->bytes;
             size_t clen = ri->size;
