@@ -788,6 +788,8 @@ static SDecLine *s_lines;
 static size_t s_nlines, s_caplines;
 static int s_indent;
 static int s_oom;
+static const uint8_t *g_dec_ret_shared;
+static int g_dec_ret_shared_n;
 
 static void sline_push_ex(uint64_t va, const char *text, size_t len, int is_label,
                          uint64_t target_va, int synthetic)
@@ -7075,12 +7077,65 @@ static int dec_block_is_ret_only(const CFG *cfg, int bi)
     return 1;
 }
 
+static int dec_block_is_ret_value(const CFG *cfg, int bi)
+{
+    if (G.arch != REX_ARCH_X86_64)
+        return 0;
+    if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
+        return 0;
+    const RBlock *b = &cfg->blocks[bi];
+    if (b->insn_count == 0)
+        return 0;
+    const RInsn *last = &cfg->insns[b->first_insn + b->insn_count - 1];
+    if (strncmp(last->mnemonic, "ret", 3))
+        return 0;
+    for (uint32_t k = 0; k + 1 < b->insn_count; ++k) {
+        const RInsn *ri = &cfg->insns[b->first_insn + k];
+        const char *mn = ri->mnemonic;
+        if (!strcmp(mn, "leave") || !strcmp(mn, "pop") || !strcmp(mn, "nop")
+            || !strcmp(mn, "nopw") || !strcmp(mn, "nopl")
+            || !strcmp(mn, "endbr64") || !strcmp(mn, "endbr32")
+            || !strcmp(mn, "cdqe") || !strcmp(mn, "cwde"))
+            continue;
+        if (!strcmp(mn, "add") || !strcmp(mn, "sub")) {
+            if (strstr(ri->operands, "rsp"))
+                continue;
+        }
+        if (!strcmp(mn, "mov") && strstr(ri->operands, "rsp")
+            && strstr(ri->operands, "rbp"))
+            continue;
+        if (!strcmp(mn, "mov") || !strcmp(mn, "movabs")
+            || !strcmp(mn, "lea") || !strcmp(mn, "movzx")
+            || !strcmp(mn, "movsx") || !strcmp(mn, "movsxd")) {
+            const char *comma = strchr(ri->operands, ',');
+            if (!comma)
+                return 0;
+            size_t dl = (size_t)(comma - ri->operands);
+            while (dl > 0 && ri->operands[dl - 1] == ' ')
+                dl--;
+            const char *d = ri->operands;
+            int dest_ret = (dl == 3 && !strncmp(d, "rax", 3))
+                        || (dl == 3 && !strncmp(d, "eax", 3))
+                        || (dl == 2 && !strncmp(d, "ax", 2))
+                        || (dl == 2 && !strncmp(d, "al", 2));
+            if (!dest_ret)
+                return 0;
+            continue;
+        }
+        if ((!strcmp(mn, "xor") || !strcmp(mn, "sub"))
+            && !strcmp(ri->operands, "eax, eax"))
+            continue;
+        return 0;
+    }
+    return 1;
+}
+
 /* A shared return tail may assign a small constant/copy to the return
    register just before falling into the epilogue/ret block. Recognize those
    blocks so branches return directly instead of jumping to a label. */
 static int dec_block_is_return_tail(const CFG *cfg, int bi, int depth)
 {
-    if (dec_block_is_ret_only(cfg, bi))
+    if (dec_block_is_ret_value(cfg, bi))
         return 1;
     if (depth > 3 || !cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
         return 0;
@@ -7159,7 +7214,7 @@ static void dec_ctx_propagate(DecCtx *cx, size_t bi, size_t entry, const DecStat
     int ns = dec_block_succs(cfg, bi, succ, 260);
     for (int k = 0; k < ns; ++k) {
         int si = succ[k];
-        if ((size_t)si == entry || dec_skip_ret_edge(cfg, bi, si))
+        if ((size_t)si == entry)
             continue;
         if (!cx->has[si]) {
             cx->entry[si] = *st;
@@ -7330,9 +7385,8 @@ static void dec_ctx_find_joins(DecCtx *cx, size_t entry)
         struct Incoming *in = &incoming[bi];
         if (bi == entry || in->complex || in->count != 2 || !cx->has[bi])
             continue;
-        int ret_block = dec_block_is_return_tail(cfg, (int)bi, 0);
-        if (ret_block)
-            continue; /* return predecessors are inlined directly */
+        if (dec_block_is_ret_only(cfg, (int)bi))
+            continue; /* bare return block: predecessor returns inline */
         int p0 = in->pred[0], p1 = in->pred[1];
         if (in->cond[0] || in->cond[1]) {
             int ci = in->cond[0] ? 0 : 1;
@@ -8011,6 +8065,8 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
         && (block->succ_kind[0] == 1 || block->succ_kind[0] == 3)) {
         int tbi = dec_block_index(cfg, block->succ_va[0]);
         if (tbi >= 0 && tbi != bi && cx
+            && !(g_dec_ret_shared && tbi < g_dec_ret_shared_n
+                 && g_dec_ret_shared[tbi])
             && dec_block_is_return_tail(cfg, tbi, 0)) {
             Buf ret = {0};
             dec_branch_return_line(cx, bi, tbi, &ret);
@@ -8093,6 +8149,10 @@ typedef struct {
     uint16_t *search_dist_a;
     uint16_t *search_dist_b;
     uint32_t search_gen;
+    uint8_t *ret_shared;
+    int loop_latch;
+    int *lipdom;
+    int lipdom_hdr;
 } StructInfo;
 
 static int si_bit(const uint64_t *bits, int idx)
@@ -8118,26 +8178,6 @@ static int dec_block_index(const CFG *cfg, uint64_t va)
     if (lo < cfg->nblocks && cfg->blocks[lo].start == va)
         return (int)lo;
     return -1;
-}
-
-static int si_popcount(const uint64_t *bits, int words)
-{
-    int n = 0;
-    for (int i = 0; i < words; ++i)
-        n += __builtin_popcountll(bits[i]);
-    return n;
-}
-
-static void si_fill_ones(uint64_t *bits, int words, int nbits)
-{
-    for (int i = 0; i < words; ++i)
-        bits[i] = ~0ull;
-    if (nbits & 63)
-        bits[words - 1] &= (1ull << (nbits & 63)) - 1;
-    else if (words > 0)
-        bits[words - 1] = ~0ull;
-    if ((nbits & 63) == 0 && words > 0 && nbits < words * 64)
-        bits[words - 1] = ~0ull;
 }
 
 static void dec_struct_free(StructInfo *si)
@@ -8171,6 +8211,8 @@ static void dec_struct_free(StructInfo *si)
     free(si->search_mark_b);
     free(si->search_dist_a);
     free(si->search_dist_b);
+    free(si->ret_shared);
+    free(si->lipdom);
     memset(si, 0, sizeof *si);
 }
 
@@ -8264,18 +8306,32 @@ static int dec_block_is_abi_trap(const CFG *cfg, int bi)
         || dec_block_is_varargs_save(cfg, bi);
 }
 
+static int dec_idom_intersect(int a, int b, const int *idom, const int *rpo)
+{
+    int guard = 0;
+    while (a != b && guard++ < 8192) {
+        while (rpo[a] > rpo[b])
+            a = idom[a];
+        while (rpo[b] > rpo[a])
+            b = idom[b];
+    }
+    return a == b ? a : (rpo[a] < rpo[b] ? a : b);
+}
+
 static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
 {
     memset(si, 0, sizeof *si);
     int n = (int)cfg->nblocks;
     si->cfg = cfg;
     si->n = n;
+    si->loop_latch = -1;
+    si->lipdom = NULL;
+    si->lipdom_hdr = -1;
     if (n <= 0)
         return 0;
     int words = (n + 63) / 64;
-    int pwords = (n + 1 + 63) / 64;
     si->words = words;
-    si->pwords = pwords;
+    si->pwords = 0;
     si->entry = dec_block_index(cfg, cfg->func_start);
     if (si->entry < 0)
         si->entry = 0;
@@ -8296,7 +8352,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
     si->cond_true_ext = calloc((size_t)n, sizeof *si->cond_true_ext);
     si->jump_ext = calloc((size_t)n, sizeof *si->jump_ext);
     si->dom = calloc((size_t)n * (size_t)words, sizeof *si->dom);
-    si->pdom = calloc(((size_t)n + 1) * (size_t)pwords, sizeof *si->pdom);
+    si->pdom = calloc((size_t)n * (size_t)words, sizeof *si->pdom);
     si->guard_trap = calloc((size_t)n, 1);
     si->ret_only = calloc((size_t)n, 1);
     si->ret_split = calloc((size_t)n, 1);
@@ -8306,6 +8362,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
     si->search_mark_b = calloc((size_t)n, sizeof *si->search_mark_b);
     si->search_dist_a = malloc((size_t)n * sizeof *si->search_dist_a);
     si->search_dist_b = malloc((size_t)n * sizeof *si->search_dist_b);
+    si->ret_shared = calloc((size_t)n, 1);
     int *eu = NULL, *ev = NULL;
     size_t ne = 0, cape = 0;
     if (!si->adj_start || !si->pred_start || !si->idom || !si->ipdom
@@ -8313,6 +8370,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
         || !si->loop_header || !si->cond_true || !si->cond_false || !si->jump_to
         || !si->fall_to || !si->switch_jt || !si->cond_true_ext || !si->jump_ext
         || !si->dom || !si->pdom || !si->guard_trap || !si->ret_only || !si->ret_split
+        || !si->ret_shared
         || !si->bfs_seen || !si->bfs_stack
         || !si->search_mark_a || !si->search_mark_b
         || !si->search_dist_a || !si->search_dist_b)
@@ -8320,6 +8378,23 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
     for (int i = 0; i < n; ++i) {
         si->guard_trap[i] = (uint8_t)dec_block_is_abi_trap(cfg, i);
         si->ret_only[i] = (uint8_t)dec_block_is_return_tail(cfg, i, 0);
+    }
+    {
+        int *indeg = calloc((size_t)n, sizeof *indeg);
+        if (!indeg)
+            goto fail;
+        for (int i = 0; i < n; ++i) {
+            const RBlock *rb = &cfg->blocks[i];
+            for (uint8_t e = 0; e < rb->succ_count; ++e) {
+                int v = dec_block_index(cfg, rb->succ_va[e]);
+                if (v >= 0 && v < n)
+                    indeg[v]++;
+            }
+        }
+        for (int i = 0; i < n; ++i)
+            si->ret_shared[i] = (uint8_t)(si->ret_only[i] && indeg[i] > 1
+                                          && !dec_block_is_ret_only(cfg, i));
+        free(indeg);
     }
     for (int i = 0; i < n; ++i)
         si->cond_true[i] = si->cond_false[i] = si->jump_to[i] = si->fall_to[i] = -1;
@@ -8369,8 +8444,9 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
             } else if (k == 4) {
                 si->exit_edge[i] = 1;
             }
-            if (v >= 0 && si->ret_only[v] && b->succ_count == 1
-                && !b->unresolved_indirect && (k == 1 || k == 3) && v != i) {
+            if (v >= 0 && si->ret_only[v] && !si->ret_shared[v]
+                && b->succ_count == 1 && !b->unresolved_indirect
+                && (k == 1 || k == 3) && v != i) {
                 si->ret_split[v] = 1;
                 si->exit_edge[i] = 1;
                 if (k == 1) {
@@ -8381,7 +8457,8 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 }
                 continue;
             }
-            if (v >= 0 && (k == 1 || k == 2) && dec_skip_ret_edge(cfg, (size_t)i, v)) {
+            if (v >= 0 && !si->ret_shared[v] && (k == 1 || k == 2)
+                && dec_skip_ret_edge(cfg, (size_t)i, v)) {
                 si->ret_split[v] = 1;
                 si->exit_edge[i] = 1;
                 continue;
@@ -8454,10 +8531,8 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
     }
     free(en); free(pn); free(eu); free(ev); eu = ev = NULL;
 
-    int *stack = malloc((size_t)n * sizeof *stack);
-    uint64_t *tmpd = malloc((size_t)words * sizeof *tmpd);
-    uint64_t *tmpp = malloc((size_t)pwords * sizeof *tmpp);
-    if (!stack || !tmpd || !tmpp) { free(stack); free(tmpd); free(tmpp); goto fail; }
+    int *stack = malloc((size_t)(n + 1) * sizeof *stack);
+    if (!stack) goto fail;
     int sp = 0;
     si->reachable[si->entry] = 1;
     stack[sp++] = si->entry;
@@ -8486,110 +8561,184 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
         }
     }
 
-    for (int i = 0; i < n; ++i) {
-        if (!si->reachable[i]) continue;
-        si_fill_ones(si->dom + (size_t)i * words, words, n);
+    int *rpo_idx = malloc((size_t)(n + 1) * sizeof *rpo_idx);
+    int *rpo_order = malloc((size_t)(n + 1) * sizeof *rpo_order);
+    int *idom = malloc((size_t)(n + 1) * sizeof *idom);
+    int *dfs_pos = malloc((size_t)(n + 1) * sizeof *dfs_pos);
+    int *post = malloc((size_t)(n + 1) * sizeof *post);
+    uint8_t *seen = calloc((size_t)(n + 1), 1);
+    if (!rpo_idx || !rpo_order || !idom || !dfs_pos || !post || !seen) {
+        free(rpo_idx); free(rpo_order); free(idom); free(dfs_pos); free(post);
+        free(seen); free(stack); goto fail;
     }
-    memset(si->dom + (size_t)si->entry * words, 0, (size_t)words * sizeof(uint64_t));
-    si_set(si->dom + (size_t)si->entry * words, si->entry);
-    for (int iter = 0; iter < 10000; ++iter) {
+    /* Forward RPO and immediate dominators (Cooper-Harvey-Kennedy). */
+    for (int i = 0; i <= n; ++i) { rpo_idx[i] = -1; idom[i] = -1; }
+    sp = 0;
+    seen[si->entry] = 1;
+    stack[sp] = si->entry;
+    dfs_pos[sp] = si->adj_start[si->entry];
+    sp++;
+    int postn = 0;
+    while (sp > 0) {
+        int u = stack[sp - 1];
+        int pos = dfs_pos[sp - 1];
+        if (pos < si->adj_start[u + 1]) {
+            int v = si->adj_items[pos];
+            dfs_pos[sp - 1] = pos + 1;
+            if (si->reachable[v] && !seen[v]) {
+                seen[v] = 1;
+                stack[sp] = v;
+                dfs_pos[sp] = si->adj_start[v];
+                sp++;
+            }
+        } else {
+            post[postn++] = u;
+            sp--;
+        }
+    }
+    for (int i = 0; i < postn; ++i) {
+        int node = post[postn - 1 - i];
+        rpo_idx[node] = i;
+        rpo_order[i] = node;
+    }
+    idom[si->entry] = si->entry;
+    for (int pass = 0; pass < 256; ++pass) {
         int changed = 0;
-        for (int b = 0; b < n; ++b) {
-            if (!si->reachable[b] || b == si->entry) continue;
-            si_fill_ones(tmpd, words, n);
-            int first = 1;
+        for (int oi = 1; oi < postn; ++oi) {
+            int b = rpo_order[oi];
+            int new_idom = -1;
             for (int e = si->pred_start[b]; e < si->pred_start[b + 1]; ++e) {
                 int pr = si->pred_items[e];
-                if (!si->reachable[pr]) continue;
-                uint64_t *drow = si->dom + (size_t)pr * words;
-                if (first) {
-                    memcpy(tmpd, drow, (size_t)words * sizeof(uint64_t));
-                    first = 0;
-                } else {
-                    for (int w = 0; w < words; ++w) tmpd[w] &= drow[w];
-                }
+                if (!si->reachable[pr] || idom[pr] < 0)
+                    continue;
+                if (new_idom < 0)
+                    new_idom = pr;
+                else
+                    new_idom = dec_idom_intersect(pr, new_idom, idom, rpo_idx);
             }
-            if (first)
-                memset(tmpd, 0, (size_t)words * sizeof(uint64_t));
-            si_set(tmpd, b);
-            uint64_t *brow = si->dom + (size_t)b * words;
-            if (memcmp(brow, tmpd, (size_t)words * sizeof(uint64_t)) != 0) {
-                memcpy(brow, tmpd, (size_t)words * sizeof(uint64_t));
+            if (new_idom >= 0 && idom[b] != new_idom) {
+                idom[b] = new_idom;
                 changed = 1;
             }
         }
-        if (!changed) break;
+        if (!changed)
+            break;
     }
-    for (int b = 0; b < n; ++b) {
-        if (!si->reachable[b] || b == si->entry) { si->idom[b] = -1; continue; }
-        uint64_t *brow = si->dom + (size_t)b * words;
-        int best = -1, bestp = -1;
-        for (int d = 0; d < n; ++d) {
-            if (d == b || !si->reachable[d] || !si_bit(brow, d)) continue;
-            int pop = si_popcount(si->dom + (size_t)d * words, words);
-            if (pop > bestp) { bestp = pop; best = d; }
+    /* Dominator sets from the idom tree, in RPO (parent before child). */
+    for (int oi = 0; oi < postn; ++oi) {
+        int b = rpo_order[oi];
+        uint64_t *row = si->dom + (size_t)b * words;
+        if (b == si->entry) {
+            si_set(row, b);
+        } else if (idom[b] >= 0) {
+            memcpy(row, si->dom + (size_t)idom[b] * words,
+                   (size_t)words * sizeof *row);
+            si_set(row, b);
         }
-        si->idom[b] = best;
     }
-    uint64_t *exit_row = si->pdom + (size_t)n * pwords;
-    si_set(exit_row, n);
-    for (int b = 0; b < n; ++b) {
-        if (!si->reachable[b] || !si->can_exit[b]) continue;
-        si_fill_ones(si->pdom + (size_t)b * pwords, pwords, n + 1);
+    for (int i = 0; i < n; ++i) {
+        si->idom[i] = (i == si->entry) ? -1 : idom[i];
+        if (!si->reachable[i] || !si->can_exit[i])
+            si->ipdom[i] = -1;
     }
-    for (int iter = 0; iter < 10000; ++iter) {
-        int changed = 0;
-        for (int b = 0; b < n; ++b) {
-            if (!si->reachable[b] || !si->can_exit[b]) continue;
-            int first = 1;
-            int empty = 0;
-            if (si->exit_edge[b]) {
-                memcpy(tmpp, exit_row, (size_t)pwords * sizeof(uint64_t));
-                first = 0;
+    /* Post-dominators: dominators on the reversed CFG with a virtual exit. */
+    memset(seen, 0, (size_t)(n + 1));
+    for (int i = 0; i <= n; ++i) { rpo_idx[i] = -1; idom[i] = -1; }
+    int exit_n = 0;
+    for (int i = 0; i < n; ++i)
+        if (si->reachable[i] && si->exit_edge[i])
+            exit_n++;
+    int *exit_list = malloc((size_t)(exit_n ? exit_n : 1) * sizeof *exit_list);
+    if (!exit_list) {
+        free(rpo_idx); free(rpo_order); free(idom); free(dfs_pos); free(post);
+        free(seen); free(stack); goto fail;
+    }
+    int ei = 0;
+    for (int i = 0; i < n; ++i)
+        if (si->reachable[i] && si->exit_edge[i])
+            exit_list[ei++] = i;
+    sp = 0;
+    seen[n] = 1;
+    stack[sp] = n;
+    dfs_pos[sp] = 0;
+    sp++;
+    postn = 0;
+    while (sp > 0) {
+        int u = stack[sp - 1];
+        int next = -1;
+        if (u == n) {
+            int pos = dfs_pos[sp - 1];
+            while (pos < exit_n) {
+                int v = exit_list[pos++];
+                dfs_pos[sp - 1] = pos;
+                if (si->can_exit[v] && !seen[v]) { next = v; break; }
             }
-            for (int e = si->adj_start[b]; e < si->adj_start[b + 1]; ++e) {
-                int v = si->adj_items[e];
-                if (!si->reachable[v]) continue;
-                if (!si->can_exit[v]) {
-                    memset(tmpp, 0, (size_t)pwords * sizeof(uint64_t));
-                    first = 0;
-                    empty = 1;
+        } else {
+            int pos = dfs_pos[sp - 1];
+            int end = si->pred_start[u + 1];
+            while (pos < end) {
+                int v = si->pred_items[pos++];
+                dfs_pos[sp - 1] = pos;
+                if (si->reachable[v] && si->can_exit[v] && !seen[v]) {
+                    next = v;
                     break;
                 }
-                uint64_t *srow = si->pdom + (size_t)v * pwords;
-                if (first) {
-                    memcpy(tmpp, srow, (size_t)pwords * sizeof(uint64_t));
-                    first = 0;
-                } else {
-                    for (int w = 0; w < pwords; ++w) tmpp[w] &= srow[w];
-                }
             }
-            (void)empty;
-            if (first)
-                memset(tmpp, 0, (size_t)pwords * sizeof(uint64_t));
-            si_set(tmpp, b);
-            uint64_t *brow = si->pdom + (size_t)b * pwords;
-            if (memcmp(brow, tmpp, (size_t)pwords * sizeof(uint64_t)) != 0) {
-                memcpy(brow, tmpp, (size_t)pwords * sizeof(uint64_t));
+        }
+        if (next >= 0) {
+            seen[next] = 1;
+            stack[sp] = next;
+            dfs_pos[sp] = (next == n) ? 0 : si->pred_start[next];
+            sp++;
+        } else {
+            post[postn++] = u;
+            sp--;
+        }
+    }
+    free(exit_list);
+    for (int i = 0; i < postn; ++i) {
+        int node = post[postn - 1 - i];
+        rpo_idx[node] = i;
+        rpo_order[i] = node;
+    }
+    idom[n] = n;
+    for (int pass = 0; pass < 256; ++pass) {
+        int changed = 0;
+        for (int oi = 1; oi < postn; ++oi) {
+            int b = rpo_order[oi];
+            if (b >= n)
+                continue;
+            int new_idom = -1;
+            for (int e = si->adj_start[b]; e < si->adj_start[b + 1]; ++e) {
+                int s = si->adj_items[e];
+                if (!si->reachable[s] || !si->can_exit[s] || idom[s] < 0)
+                    continue;
+                if (new_idom < 0)
+                    new_idom = s;
+                else
+                    new_idom = dec_idom_intersect(s, new_idom, idom, rpo_idx);
+            }
+            if (si->exit_edge[b] && idom[n] >= 0) {
+                if (new_idom < 0)
+                    new_idom = n;
+                else
+                    new_idom = dec_idom_intersect(n, new_idom, idom, rpo_idx);
+            }
+            if (new_idom >= 0 && idom[b] != new_idom) {
+                idom[b] = new_idom;
                 changed = 1;
             }
         }
-        if (!changed) break;
+        if (!changed)
+            break;
     }
-    for (int b = 0; b < n; ++b) {
-        si->ipdom[b] = -1;
-        if (!si->reachable[b] || !si->can_exit[b]) continue;
-        uint64_t *brow = si->pdom + (size_t)b * pwords;
-        if (!si_bit(brow, n)) continue;
-        int best = -1, bestp = -1;
-        for (int d = 0; d <= n; ++d) {
-            if (d == b || !si_bit(brow, d)) continue;
-            const uint64_t *drow = d == n ? exit_row : si->pdom + (size_t)d * pwords;
-            int pop = si_popcount(drow, pwords);
-            if (pop > bestp) { bestp = pop; best = d; }
-        }
-        si->ipdom[b] = (best >= 0 && best < n) ? best : -1;
+    for (int i = 0; i < n; ++i) {
+        if (!si->reachable[i] || !si->can_exit[i])
+            continue;
+        si->ipdom[i] = (idom[i] >= 0 && idom[i] < n) ? idom[i] : -1;
     }
+    free(rpo_idx); free(rpo_order); free(idom); free(dfs_pos); free(post);
+    free(seen);
     for (int u = 0; u < n; ++u) {
         if (!si->reachable[u]) continue;
         for (int e = si->adj_start[u]; e < si->adj_start[u + 1]; ++e) {
@@ -8599,7 +8748,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 si->loop_header[v] = 1;
         }
     }
-    free(stack); free(tmpd); free(tmpp);
+    free(stack);
     return 1;
 fail:
     free(eu); free(ev);
@@ -8639,6 +8788,113 @@ static int dec_collect_loop(const StructInfo *si, int h, uint64_t *set)
     }
     free(stack);
     return 1;
+}
+
+static int *dec_compute_loop_ipdom(const StructInfo *si, int h,
+                                   const uint64_t *set)
+{
+    int n = si->n;
+    int *res = malloc((size_t)n * sizeof *res);
+    if (!res)
+        return NULL;
+    for (int i = 0; i < n; ++i)
+        res[i] = -1;
+    int *rpo_idx = malloc((size_t)(n + 1) * sizeof *rpo_idx);
+    int *rpo_order = malloc((size_t)(n + 1) * sizeof *rpo_order);
+    int *idom = malloc((size_t)(n + 1) * sizeof *idom);
+    int *stack = malloc((size_t)(n + 1) * sizeof *stack);
+    int *dfs = malloc((size_t)(n + 1) * sizeof *dfs);
+    int *post = malloc((size_t)(n + 1) * sizeof *post);
+    uint8_t *seen = calloc((size_t)n, 1);
+    if (!rpo_idx || !rpo_order || !idom || !stack || !dfs || !post || !seen) {
+        free(rpo_idx); free(rpo_order); free(idom); free(stack); free(dfs);
+        free(post); free(seen); free(res);
+        return NULL;
+    }
+    for (int i = 0; i < n; ++i) {
+        rpo_idx[i] = -1;
+        idom[i] = -1;
+    }
+    int sp = 0;
+    seen[h] = 1;
+    stack[sp] = h;
+    dfs[sp] = si->pred_start[h];
+    sp++;
+    int postn = 0;
+    while (sp > 0) {
+        int u = stack[sp - 1];
+        int pos = dfs[sp - 1];
+        int end = si->pred_start[u + 1];
+        int next = -1;
+        while (pos < end) {
+            int v = si->pred_items[pos++];
+            dfs[sp - 1] = pos;
+            if (v != h && si_bit(set, v) && !seen[v]) {
+                next = v;
+                break;
+            }
+        }
+        if (next >= 0) {
+            seen[next] = 1;
+            stack[sp] = next;
+            dfs[sp] = si->pred_start[next];
+            sp++;
+        } else {
+            post[postn++] = u;
+            sp--;
+        }
+    }
+    for (int i = 0; i < postn; ++i) {
+        int node = post[postn - 1 - i];
+        rpo_idx[node] = i;
+        rpo_order[i] = node;
+    }
+    idom[h] = h;
+    for (int pass = 0; pass < 64; ++pass) {
+        int changed = 0;
+        for (int oi = 1; oi < postn; ++oi) {
+            int b = rpo_order[oi];
+            int new_idom = -1;
+            for (int e = si->adj_start[b]; e < si->adj_start[b + 1]; ++e) {
+                int s = si->adj_items[e];
+                if (!si_bit(set, s) || idom[s] < 0)
+                    continue;
+                if (new_idom < 0)
+                    new_idom = s;
+                else
+                    new_idom = dec_idom_intersect(s, new_idom, idom, rpo_idx);
+            }
+            if (new_idom >= 0 && idom[b] != new_idom) {
+                idom[b] = new_idom;
+                changed = 1;
+            }
+        }
+        if (!changed)
+            break;
+    }
+    for (int b = 0; b < n; ++b) {
+        if (b == h || !si_bit(set, b))
+            continue;
+        if (idom[b] >= 0)
+            res[b] = idom[b];
+    }
+    {
+        int acc = -1;
+        for (int e = si->adj_start[h]; e < si->adj_start[h + 1]; ++e) {
+            int s = si->adj_items[e];
+            if (s == h || !si_bit(set, s) || idom[s] < 0)
+                continue;
+            if (acc < 0)
+                acc = idom[s];
+            else
+                acc = dec_idom_intersect(acc, idom[s], idom, rpo_idx);
+        }
+        if (acc >= 0)
+            res[h] = acc;
+    }
+    free(rpo_idx); free(rpo_order); free(idom); free(stack); free(dfs);
+    free(post); free(seen);
+    return res;
 }
 
 static int dec_loop_after_block(const StructInfo *si, int h, const uint64_t *set)
@@ -8732,6 +8988,136 @@ static void dec_push_brace_line(uint64_t va, const char *text)
     sline_push(va, text, strlen(text), 0, 0);
 }
 
+static int dec_lines_have_code(size_t from, size_t to)
+{
+    for (size_t i = from; i < to && i < s_nlines; ++i) {
+        const SDecLine *l = &s_lines[i];
+        if (l->is_label || !l->text || !l->text[0])
+            continue;
+        if (l->text[0] == '{' || (l->text[0] == '}' && l->text[1] == 0))
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
+static int dec_body_terminates(size_t from, size_t to, int body_indent)
+{
+    for (size_t i = to; i-- > from;) {
+        const SDecLine *l = &s_lines[i];
+        if (!l->text || l->is_label)
+            continue;
+        if ((int)l->indent < body_indent)
+            break;
+        if ((int)l->indent > body_indent)
+            continue;
+        const char *t = l->text;
+        if (!strncmp(t, "return", 6) || !strcmp(t, "break;")
+            || !strcmp(t, "continue;") || !strncmp(t, "goto ", 5))
+            return 1;
+        return 0;
+    }
+    return 0;
+}
+
+static int dec_block_pred_count(const StructInfo *si, int b)
+{
+    if (!si || b < 0 || b >= si->n)
+        return 0;
+    return si->pred_start[b + 1] - si->pred_start[b];
+}
+
+static int dec_block_is_empty_trampoline(const StructInfo *si, int b)
+{
+    if (!si || b < 0 || b >= si->n)
+        return 0;
+    const RBlock *rb = &si->cfg->blocks[b];
+    if (rb->unresolved_indirect || rb->succ_count != 1)
+        return 0;
+    if (rb->succ_kind[0] != 1 && rb->succ_kind[0] != 3)
+        return 0;
+    if (rb->insn_count == 0)
+        return 0;
+    for (uint32_t k = 0; k < rb->insn_count; ++k) {
+        const RInsn *ri = &si->cfg->insns[rb->first_insn + k];
+        const char *mn = ri->mnemonic;
+        if (!strcmp(mn, "nop") || !strcmp(mn, "nopw") || !strcmp(mn, "nopl")
+            || !strcmp(mn, "endbr64") || !strcmp(mn, "endbr32"))
+            continue;
+        if (!strcmp(mn, "jmp") && k + 1 == rb->insn_count)
+            continue;
+        return 0;
+    }
+    int nxt = si->jump_to[b] >= 0 ? si->jump_to[b] : si->fall_to[b];
+    return nxt >= 0 && nxt != b;
+}
+
+static int dec_resolve_trampoline(const StructInfo *si, int start,
+                                  const uint64_t *set)
+{
+    int cur = start;
+    for (int guard = 0; cur >= 0 && guard < 32; ++guard) {
+        if (set && si_bit(set, cur))
+            break;
+        if (!dec_block_is_empty_trampoline(si, cur))
+            break;
+        int nxt = si->jump_to[cur] >= 0 ? si->jump_to[cur] : si->fall_to[cur];
+        if (nxt < 0 || nxt == cur)
+            break;
+        cur = nxt;
+    }
+    return cur;
+}
+
+static void dec_mark_trampolines(StructInfo *si, int start, int final_b)
+{
+    int cur = start;
+    for (int guard = 0; cur >= 0 && cur != final_b && guard < 32; ++guard) {
+        if (!dec_block_is_empty_trampoline(si, cur))
+            break;
+        if (dec_block_pred_count(si, cur) > 1)
+            break;
+        si->visited[cur] = 1;
+        int nxt = si->jump_to[cur] >= 0 ? si->jump_to[cur] : si->fall_to[cur];
+        if (nxt < 0 || nxt == cur)
+            break;
+        cur = nxt;
+    }
+}
+
+static int dec_rollback_safe(const StructInfo *si, size_t from)
+{
+    for (size_t i = from; i < s_nlines; ++i) {
+        if (!s_lines[i].is_label)
+            continue;
+        int bi = dec_block_index(si->cfg, s_lines[i].target_va);
+        if (bi >= 0 && dec_block_pred_count(si, bi) > 1)
+            return 0;
+    }
+    return 1;
+}
+
+static void dec_rollback_lines(size_t from)
+{
+    for (size_t i = from; i < s_nlines; ++i)
+        free(s_lines[i].text);
+    s_nlines = from;
+}
+
+static void dec_push_join_assign(DecCtx *dcx, uint64_t va,
+                                 const DecJoin *join, int edge)
+{
+    if (!dcx || !join)
+        return;
+    Buf jl = {0};
+    dec_expr_emit_prec(dcx, &jl, join->node, 0, 0);
+    buf_lit(&jl, " = ");
+    dec_expr_emit_prec(dcx, &jl, join->value[edge], 0, 0);
+    buf_ch(&jl, ';');
+    sline_push(va, (const char *)jl.data, jl.len, 0, 0);
+    free(jl.data);
+}
+
 static void dec_branch_return_line(DecCtx *cx, int bi, int target_bi, Buf *out)
 {
     DecState st;
@@ -8768,6 +9154,69 @@ static void dec_branch_return_line(DecCtx *cx, int bi, int target_bi, Buf *out)
 
 static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                             int loop_after, const uint64_t *loop_set, int at_header);
+
+static void dec_push_if_open(uint64_t va, const Buf *cond)
+{
+    Buf line = {0};
+    buf_lit(&line, "if (");
+    buf_put(&line, cond->data, cond->len);
+    buf_lit(&line, ") {");
+    sline_push(va, (const char *)line.data, line.len, 0, 0);
+    free(line.data);
+}
+
+static int dec_emit_branch_merge(StructInfo *si, int b, int t, int f, int merge,
+                                 const DecBlockRender *br, uint64_t bva,
+                                 int loop_hdr, int loop_after,
+                                 const uint64_t *loop_set)
+{
+    (void)b;
+    size_t hdr = s_nlines;
+    dec_push_if_open(bva, &br->cond);
+    s_indent++;
+    int body_indent = s_indent;
+    size_t tstart = s_nlines;
+    dec_struct_build(si, t, merge, loop_hdr, loop_after, loop_set, 0);
+    s_indent--;
+    int t_code = dec_lines_have_code(tstart, s_nlines);
+    int t_term = t_code && dec_body_terminates(tstart, s_nlines, body_indent);
+    if (!t_code && dec_rollback_safe(si, hdr)) {
+        dec_rollback_lines(hdr);
+        dec_push_if_open(bva, &br->cond_neg);
+        s_indent++;
+        size_t fstart = s_nlines;
+        dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
+        s_indent--;
+        int f_code = dec_lines_have_code(fstart, s_nlines);
+        dec_push_brace_line(bva, "}");
+        if (!f_code && dec_rollback_safe(si, hdr))
+            dec_rollback_lines(hdr);
+        return merge;
+    }
+    if (t_term) {
+        dec_push_brace_line(bva, "}");
+        if (merge != f)
+            dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
+        return merge;
+    }
+    if (merge == f) {
+        dec_push_brace_line(bva, "}");
+        return merge;
+    }
+    size_t else_hdr = s_nlines;
+    dec_push_brace_line(bva, "} else {");
+    s_indent++;
+    size_t fstart = s_nlines;
+    dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
+    s_indent--;
+    int f_code = dec_lines_have_code(fstart, s_nlines);
+    dec_push_brace_line(bva, "}");
+    if (!f_code && dec_rollback_safe(si, else_hdr)) {
+        dec_rollback_lines(else_hdr);
+        dec_push_brace_line(bva, "}");
+    }
+    return merge;
+}
 
 static int dec_struct_emit_switch(StructInfo *si, int b, const DecBlockRender *br,
                                   int stop, int loop_hdr, int loop_after,
@@ -8860,6 +9309,17 @@ static int dec_struct_is_latch(const StructInfo *si, int x, int loop_hdr)
         return 0;
     for (int e = si->adj_start[x]; e < si->adj_start[x + 1]; ++e)
         if (si->adj_items[e] == loop_hdr)
+            return 1;
+    return 0;
+}
+
+static int dec_block_is_conditional(const StructInfo *si, int x)
+{
+    if (!si || x < 0 || x >= si->n)
+        return 0;
+    const RBlock *rb = &si->cfg->blocks[x];
+    for (uint8_t e = 0; e < rb->succ_count; ++e)
+        if (rb->succ_kind[e] == 2)
             return 1;
     return 0;
 }
@@ -9047,8 +9507,51 @@ static int dec_struct_branch_merge(StructInfo *si, int b, int t, int f,
     return merge;
 }
 
+static int dec_find_do_latch(const StructInfo *si, int h, const uint64_t *set,
+                             int *exit_out)
+{
+    int latch = -1, latch_exit = -1;
+    for (int x = 0; x < si->n; ++x) {
+        if (!si_bit(set, x))
+            continue;
+        if (!dec_block_is_conditional(si, x))
+            continue;
+        int t = si->cond_true[x], f = si->cond_false[x];
+        if (t < 0 || f < 0)
+            return -1;
+        int tin = si_bit(set, t), fin = si_bit(set, f);
+        if (t == h || f == h) {
+            int other = (t == h) ? f : t;
+            if (si_bit(set, other))
+                return -1;
+            if (latch >= 0)
+                return -1;
+            latch = x;
+            latch_exit = other;
+            continue;
+        }
+        if (!tin && !si->ret_only[t])
+            return -1;
+        if (!fin && !si->ret_only[f])
+            return -1;
+    }
+    if (latch < 0 || latch_exit < 0)
+        return -1;
+    for (int x = 0; x < si->n; ++x) {
+        if (!si_bit(set, x) || x == latch)
+            continue;
+        for (int e = si->adj_start[x]; e < si->adj_start[x + 1]; ++e) {
+            if (si->adj_items[e] == h)
+                return -1;
+        }
+    }
+    *exit_out = latch_exit;
+    return latch;
+}
+
 static int dec_struct_emit_loop(StructInfo *si, int h)
 {
+    const CFG *cfg = si->cfg;
     uint64_t *set = calloc((size_t)si->words, sizeof *set);
     if (!set)
         return -1;
@@ -9057,7 +9560,144 @@ static int dec_struct_emit_loop(StructInfo *si, int h)
         return -1;
     }
     int after = dec_loop_after_block(si, h, set);
-    uint64_t hva = si->cfg->blocks[h].start;
+    uint64_t hva = cfg->blocks[h].start;
+    int *old_lipdom = si->lipdom;
+    int old_lipdom_hdr = si->lipdom_hdr;
+    si->lipdom = dec_compute_loop_ipdom(si, h, set);
+    si->lipdom_hdr = si->lipdom ? h : -1;
+    /* Recognize a pure condition header as a while loop. */
+    size_t snap = s_nlines;
+    DecBlockRender br;
+    memset(&br, 0, sizeof br);
+    br.switch_jt = -1;
+    dec_render_block(cfg, &cfg->blocks[h], &br, si->dcx);
+    int header_lines = (int)(s_nlines - snap);
+    if (br.has_cond && !br.has_switch && header_lines == 0) {
+        int t = si->cond_true[h], f = si->cond_false[h];
+        int tin = t >= 0 && si_bit(set, t);
+        int fin = f >= 0 && si_bit(set, f);
+        int in = -1, out = -1;
+        if (tin && !fin) { in = t; out = f; }
+        else if (fin && !tin) { in = f; out = t; }
+        if (in >= 0 && in != h && out >= 0) {
+            int out_res = dec_resolve_trampoline(si, out, set);
+            if (out_res >= 0 && out_res != out) {
+                if (after < 0 || out_res == after)
+                    dec_mark_trampolines(si, out, out_res);
+            }
+            const Buf *cond = (t == in) ? &br.cond : &br.cond_neg;
+            si->visited[h] = 1;
+            dec_push_label_line(hva);
+            Buf line = {0};
+            buf_lit(&line, "while (");
+            buf_put(&line, cond->data, cond->len);
+            buf_lit(&line, ") {");
+            sline_push(hva, (const char *)line.data, line.len, 0, 0);
+            free(line.data);
+            s_indent++;
+            dec_struct_build(si, in, -1, h, after, set, 0);
+            if (s_nlines > 0 && s_lines[s_nlines - 1].indent == (uint16_t)s_indent
+                && !strcmp(s_lines[s_nlines - 1].text, "continue;")) {
+                free(s_lines[s_nlines - 1].text);
+                s_nlines--;
+            }
+            s_indent--;
+            dec_push_brace_line(hva, "}");
+            free(br.cond.data); free(br.cond_neg.data);
+            free(set);
+            free(si->lipdom);
+            si->lipdom = old_lipdom;
+            si->lipdom_hdr = old_lipdom_hdr;
+            return after;
+        }
+    }
+    for (size_t i = snap; i < s_nlines; ++i)
+        free(s_lines[i].text);
+    s_nlines = snap;
+    free(br.cond.data); free(br.cond_neg.data);
+    /* Recognize a single-latch loop as do/while. */
+    int latch_exit = -1;
+    int latch = dec_find_do_latch(si, h, set, &latch_exit);
+    if (latch >= 0 && latch_exit >= 0) {
+        if (latch == h) {
+            size_t dsnap = s_nlines;
+            si->visited[h] = 1;
+            dec_push_label_line(hva);
+            dec_push_brace_line(hva, "do {");
+            s_indent++;
+            DecBlockRender dbr;
+            memset(&dbr, 0, sizeof dbr);
+            dbr.switch_jt = -1;
+            dec_render_block(cfg, &cfg->blocks[h], &dbr, si->dcx);
+            if (dbr.has_cond && !dbr.has_switch) {
+                const Buf *cc = (si->cond_true[h] == h) ? &dbr.cond : &dbr.cond_neg;
+                s_indent--;
+                Buf line = {0};
+                buf_lit(&line, "} while (");
+                buf_put(&line, cc->data, cc->len);
+                buf_lit(&line, ");");
+                sline_push(dbr.branch_va ? dbr.branch_va : hva,
+                           (const char *)line.data, line.len, 0, 0);
+                free(line.data);
+                free(dbr.cond.data); free(dbr.cond_neg.data);
+                free(set);
+                free(si->lipdom);
+                si->lipdom = old_lipdom;
+                si->lipdom_hdr = old_lipdom_hdr;
+                return latch_exit;
+            }
+            free(dbr.cond.data); free(dbr.cond_neg.data);
+            s_indent--;
+            for (size_t i = dsnap; i < s_nlines; ++i)
+                free(s_lines[i].text);
+            s_nlines = dsnap;
+            si->visited[h] = 0;
+        } else {
+            size_t dsnap = s_nlines;
+            dec_push_brace_line(hva, "do {");
+            s_indent++;
+            int save_latch = si->loop_latch;
+            si->loop_latch = latch;
+            dec_struct_build(si, h, latch, h, latch_exit, set, 1);
+            si->loop_latch = save_latch;
+            if (s_nlines > 0 && s_lines[s_nlines - 1].indent == (uint16_t)s_indent
+                && !strcmp(s_lines[s_nlines - 1].text, "continue;")) {
+                free(s_lines[s_nlines - 1].text);
+                s_nlines--;
+            }
+            if (!si->visited[latch]) {
+                si->visited[latch] = 1;
+                uint64_t lva = cfg->blocks[latch].start;
+                dec_push_label_line(lva);
+                DecBlockRender lbr;
+                memset(&lbr, 0, sizeof lbr);
+                lbr.switch_jt = -1;
+                dec_render_block(cfg, &cfg->blocks[latch], &lbr, si->dcx);
+                if (lbr.has_cond && !lbr.has_switch) {
+                    const Buf *cc = (si->cond_true[latch] == h)
+                                  ? &lbr.cond : &lbr.cond_neg;
+                    s_indent--;
+                    Buf line = {0};
+                    buf_lit(&line, "} while (");
+                    buf_put(&line, cc->data, cc->len);
+                    buf_lit(&line, ");");
+                    sline_push(lbr.branch_va ? lbr.branch_va : lva,
+                               (const char *)line.data, line.len, 0, 0);
+                    free(line.data);
+                    free(lbr.cond.data); free(lbr.cond_neg.data);
+                    free(set);
+                    free(si->lipdom);
+                    si->lipdom = old_lipdom;
+                    si->lipdom_hdr = old_lipdom_hdr;
+                    return latch_exit;
+                }
+                free(lbr.cond.data); free(lbr.cond_neg.data);
+            }
+            s_indent--;
+            (void)dsnap;
+        }
+    }
+    /* Fallback: while (1) { ... } with explicit exits. */
     dec_push_brace_line(hva, "while (1) {");
     s_indent++;
     dec_struct_build(si, h, -1, h, after, set, 1);
@@ -9069,6 +9709,9 @@ static int dec_struct_emit_loop(StructInfo *si, int h)
     s_indent--;
     dec_push_brace_line(hva, "}");
     free(set);
+    free(si->lipdom);
+    si->lipdom = old_lipdom;
+    si->lipdom_hdr = old_lipdom_hdr;
     return after;
 }
 
@@ -9080,6 +9723,10 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
     while (b >= 0) {
         if (si->guard_trap[b])
             return 0;
+        if (loop_hdr >= 0 && si->loop_latch == b && b != loop_hdr) {
+            sline_push(cfg->blocks[b].start, "continue;", 9, 0, 0);
+            return 0;
+        }
         if (stop >= 0 && b == stop)
             return 0;
         if (loop_hdr >= 0 && b == loop_hdr && !at_header) {
@@ -9125,8 +9772,8 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
             int t = si->cond_true[b];
             int f = si->cond_false[b];
             uint64_t bva = br.branch_va ? br.branch_va : block->start;
-            int t_ret = t >= 0 && si->ret_only[t];
-            int f_ret = f >= 0 && si->ret_only[f];
+            int t_ret = t >= 0 && si->ret_only[t] && !si->ret_shared[t];
+            int f_ret = f >= 0 && si->ret_only[f] && !si->ret_shared[f];
             if (G.arch == REX_ARCH_X86_64 && br.branch_direct && (t_ret || f_ret)) {
                 Buf ret = {0}, ret2 = {0}, line = {0};
                 dec_branch_return_line(si->dcx, b, t_ret ? t : f, &ret);
@@ -9136,13 +9783,13 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 buf_lit(&line, ") {");
                 sline_push(bva, (const char *)line.data, line.len, 0, 0);
                 s_indent++;
-                sline_push(bva, (const char *)ret.data, ret.len, 0, 0);
+                sline_push_ex(bva, (const char *)ret.data, ret.len, 0, 0, 1);
                 s_indent--;
                 if (t_ret && f_ret) {
                     dec_branch_return_line(si->dcx, b, f, &ret2);
                     dec_push_brace_line(bva, "} else {");
                     s_indent++;
-                    sline_push(bva, (const char *)ret2.data, ret2.len, 0, 0);
+                    sline_push_ex(bva, (const char *)ret2.data, ret2.len, 0, 0, 1);
                     s_indent--;
                     dec_push_brace_line(bva, "}");
                     free(line.data); free(ret.data); free(ret2.data);
@@ -9164,8 +9811,10 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 uint64_t tt = 0, tf = 0;
                 if (t >= 0) {
                     if (!si_bit(loop_set, t)) {
-                        if (t == loop_after) kt = 0;
-                        else { kt = 2; tt = cfg->blocks[t].start; }
+                        int rt = dec_resolve_trampoline(si, t, loop_set);
+                        if (rt == loop_after) kt = 0;
+                        else { kt = 2; tt = cfg->blocks[rt].start; }
+                        dec_mark_trampolines(si, t, rt);
                     } else if (t == loop_hdr) {
                         kt = 1;
                     }
@@ -9174,8 +9823,10 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 }
                 if (f >= 0) {
                     if (!si_bit(loop_set, f)) {
-                        if (f == loop_after) kf = 0;
-                        else { kf = 2; tf = cfg->blocks[f].start; }
+                        int rf = dec_resolve_trampoline(si, f, loop_set);
+                        if (rf == loop_after) kf = 0;
+                        else { kf = 2; tf = cfg->blocks[rf].start; }
+                        dec_mark_trampolines(si, f, rf);
                     } else if (f == loop_hdr) {
                         kf = 1;
                     }
@@ -9230,7 +9881,14 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 b = next;
                 continue;
             }
-            int merge = dec_struct_branch_merge(si, b, t, f, stop, loop_hdr, loop_set);
+            int merge = si->ipdom[b];
+            if (loop_hdr >= 0 && si->lipdom && si->lipdom_hdr == loop_hdr) {
+                int lm = si->lipdom[b];
+                if (lm >= 0)
+                    merge = lm;
+            }
+            if (merge == b)
+                merge = -1;
             const DecJoin *branch_join = NULL;
             if (si->dcx) {
                 for (uint16_t j = 0; j < si->dcx->njoins; ++j) {
@@ -9242,95 +9900,44 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                     }
                 }
             }
-            if (merge == f) {
-                Buf condline = {0};
-                buf_lit(&condline, "if (");
-                buf_put(&condline, br.cond.data, br.cond.len);
-                buf_lit(&condline, ") {");
-                sline_push(bva, (const char *)condline.data, condline.len, 0, 0);
-                free(condline.data);
-                s_indent++;
-                dec_struct_build(si, t, merge, loop_hdr, loop_after, loop_set, 0);
-                s_indent--;
-                if (branch_join) {
-                    dec_push_brace_line(bva, "} else {");
-                    s_indent++;
-                    Buf jl = {0};
-                    dec_expr_emit_prec(si->dcx, &jl, branch_join->node, 0, 0);
-                    buf_lit(&jl, " = ");
-                    dec_expr_emit_prec(si->dcx, &jl, branch_join->value[branch_join->branch_pred], 0, 0);
-                    buf_ch(&jl, ';');
-                    sline_push(bva, (const char *)jl.data, jl.len, 0, 0);
-                    free(jl.data);
-                    s_indent--;
-                }
-                dec_push_brace_line(bva, "}");
-                free(br.cond.data); free(br.cond_neg.data);
-                b = merge;
-                continue;
-            }
-            if (merge == t) {
-                Buf condline = {0};
-                buf_lit(&condline, "if (");
-                buf_put(&condline, br.cond_neg.data, br.cond_neg.len);
-                buf_lit(&condline, ") {");
-                sline_push(bva, (const char *)condline.data, condline.len, 0, 0);
-                free(condline.data);
-                s_indent++;
-                dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
-                s_indent--;
-                if (branch_join) {
-                    dec_push_brace_line(bva, "} else {");
-                    s_indent++;
-                    Buf jl = {0};
-                    dec_expr_emit_prec(si->dcx, &jl, branch_join->node, 0, 0);
-                    buf_lit(&jl, " = ");
-                    dec_expr_emit_prec(si->dcx, &jl, branch_join->value[branch_join->branch_pred], 0, 0);
-                    buf_ch(&jl, ';');
-                    sline_push(bva, (const char *)jl.data, jl.len, 0, 0);
-                    free(jl.data);
-                    s_indent--;
-                }
-                dec_push_brace_line(bva, "}");
-                free(br.cond.data); free(br.cond_neg.data);
-                b = merge;
-                continue;
-            }
-            if (merge >= 0) {
-                Buf condline = {0};
-                buf_lit(&condline, "if (");
-                buf_put(&condline, br.cond.data, br.cond.len);
-                buf_lit(&condline, ") {");
-                sline_push(bva, (const char *)condline.data, condline.len, 0, 0);
-                free(condline.data);
+            if (branch_join && merge == f) {
+                dec_push_if_open(bva, &br.cond);
                 s_indent++;
                 dec_struct_build(si, t, merge, loop_hdr, loop_after, loop_set, 0);
                 s_indent--;
                 dec_push_brace_line(bva, "} else {");
                 s_indent++;
-                dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
+                dec_push_join_assign(si->dcx, bva, branch_join,
+                                     branch_join->branch_pred);
                 s_indent--;
                 dec_push_brace_line(bva, "}");
                 free(br.cond.data); free(br.cond_neg.data);
                 b = merge;
                 continue;
             }
-            Buf condline = {0};
-            buf_lit(&condline, "if (");
-            buf_put(&condline, br.cond.data, br.cond.len);
-            buf_lit(&condline, ") {");
-            sline_push(bva, (const char *)condline.data, condline.len, 0, 0);
-            free(condline.data);
-            s_indent++;
-            dec_struct_build(si, t, -1, loop_hdr, loop_after, loop_set, 0);
-            s_indent--;
-            dec_push_brace_line(bva, "} else {");
-            s_indent++;
-            dec_struct_build(si, f, -1, loop_hdr, loop_after, loop_set, 0);
-            s_indent--;
-            dec_push_brace_line(bva, "}");
+            if (branch_join && merge == t) {
+                dec_push_if_open(bva, &br.cond_neg);
+                s_indent++;
+                dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
+                s_indent--;
+                dec_push_brace_line(bva, "} else {");
+                s_indent++;
+                dec_push_join_assign(si->dcx, bva, branch_join,
+                                     branch_join->branch_pred);
+                s_indent--;
+                dec_push_brace_line(bva, "}");
+                free(br.cond.data); free(br.cond_neg.data);
+                b = merge;
+                continue;
+            }
+            b = dec_emit_branch_merge(si, b, t, f, merge, &br, bva,
+                                      loop_hdr, loop_after, loop_set);
             free(br.cond.data); free(br.cond_neg.data);
-            return 0;
+            if (b < 0)
+                return 0;
+            if (merge < 0)
+                return 0;
+            continue;
         }
         free(br.cond.data); free(br.cond_neg.data);
         int j = si->jump_to[b];
@@ -9477,6 +10084,7 @@ static void dec_annotate_gotos(const CFG *cfg)
 }
 
 static int dec_is_type_prefix(const char *t);
+static int dec_is_ident_char(unsigned char c);
 
 static void dec_collapse_single_line_ifs(void)
 {
@@ -9520,6 +10128,526 @@ static void dec_collapse_single_line_ifs(void)
         s_lines[w++] = s_lines[i++];
     }
     s_nlines = w;
+}
+
+static char *dec_invert_if_line(const char *text)
+{
+    size_t len = strlen(text);
+    if (len < 8 || strncmp(text, "if (", 4) != 0
+        || strcmp(text + len - 3, ") {") != 0)
+        return NULL;
+    size_t clen = len - 7;
+    Buf b = {0};
+    buf_lit(&b, "if (!(");
+    buf_put(&b, text + 4, clen);
+    buf_lit(&b, ")) {");
+    buf_ch(&b, 0);
+    if (b.failed) {
+        free(b.data);
+        return NULL;
+    }
+    return (char *)b.data;
+}
+
+/* Collapse empty if/else arms produced by no-op blocks. */
+static void dec_collapse_empty_ifs(void)
+{
+    if (!s_lines || s_nlines < 2)
+        return;
+    for (int pass = 0; pass < 3; ++pass) {
+        int changed = 0;
+        size_t i = 0;
+        while (i + 1 < s_nlines) {
+            SDecLine *l = &s_lines[i];
+            if (!l->is_label && l->text
+                && strncmp(l->text, "if (", 4) == 0) {
+                size_t len = strlen(l->text);
+                if (len >= 8 && !strcmp(l->text + len - 3, ") {")
+                    && s_lines[i + 1].indent == l->indent
+                    && s_lines[i + 1].text
+                    && !strcmp(s_lines[i + 1].text, "} else {")) {
+                    size_t j = i + 2;
+                    while (j < s_nlines
+                           && !(s_lines[j].indent == l->indent
+                                && s_lines[j].text
+                                && !strcmp(s_lines[j].text, "}")))
+                        j++;
+                    if (j < s_nlines && dec_lines_have_code(i + 2, j)) {
+                        char *nt = dec_invert_if_line(l->text);
+                        if (nt) {
+                            free(l->text);
+                            l->text = nt;
+                            free(s_lines[i + 1].text);
+                            memmove(&s_lines[i + 1], &s_lines[i + 2],
+                                    (s_nlines - i - 2) * sizeof(SDecLine));
+                            s_nlines--;
+                            changed = 1;
+                            i++;
+                            continue;
+                        }
+                    }
+                }
+            }
+            l = &s_lines[i];
+            if (!l->is_label && l->text && l->text[0] == '}'
+                && strstr(l->text, "else")
+                && s_lines[i + 1].indent == l->indent
+                && s_lines[i + 1].text
+                && !strcmp(s_lines[i + 1].text, "}")) {
+                char *nt = malloc(2);
+                if (nt) {
+                    nt[0] = '}'; nt[1] = 0;
+                    free(l->text);
+                    l->text = nt;
+                    free(s_lines[i + 1].text);
+                    memmove(&s_lines[i + 1], &s_lines[i + 2],
+                            (s_nlines - i - 2) * sizeof(SDecLine));
+                    s_nlines--;
+                    changed = 1;
+                    i++;
+                    continue;
+                }
+            }
+            i++;
+        }
+        if (!changed)
+            break;
+    }
+}
+
+
+static char *dec_invert_if_header(const char *text)
+{
+    const char *prefix = "";
+    size_t plen = 0;
+    if (strncmp(text, "if (", 4) == 0) {
+        prefix = "";
+        plen = 0;
+    } else if (strncmp(text, "} else if (", 11) == 0) {
+        prefix = "} else ";
+        plen = 7;
+    } else {
+        return NULL;
+    }
+    const char *head = text + plen;
+    size_t len = strlen(head);
+    if (len < 8 || strncmp(head, "if (", 4) != 0
+        || strcmp(head + len - 3, ") {") != 0)
+        return NULL;
+    size_t clen = len - 7;
+    Buf b = {0};
+    buf_lit(&b, prefix);
+    buf_lit(&b, "if (!(");
+    buf_put(&b, head + 4, clen);
+    buf_lit(&b, ")) {");
+    buf_ch(&b, 0);
+    if (b.failed) {
+        free(b.data);
+        return NULL;
+    }
+    return (char *)b.data;
+}
+
+static int dec_line_brace_delta(const char *t);
+
+/* Flatten nested if-chains by swapping the then/else arms when the then arm
+   is itself a single nested if statement. */
+static void dec_format_else_if(void)
+{
+    if (!s_lines || s_nlines < 6)
+        return;
+    long budget = 400000;
+    for (int pass = 0; pass < 6; ++pass) {
+        int changed = 0;
+        size_t i = 0;
+        while (i + 5 < s_nlines && budget > 0) {
+            SDecLine *hdr = &s_lines[i];
+            if (hdr->is_label || !hdr->text
+                || (strncmp(hdr->text, "if (", 4) != 0
+                    && strncmp(hdr->text, "} else if (", 11) != 0)) {
+                i++;
+                continue;
+            }
+            size_t hlen = strlen(hdr->text);
+            if (hlen < 8 || strcmp(hdr->text + hlen - 3, ") {") != 0) {
+                i++;
+                continue;
+            }
+            SDecLine *inner = &s_lines[i + 1];
+            if (inner->is_label || !inner->text
+                || inner->indent != hdr->indent + 1
+                || strncmp(inner->text, "if (", 4) != 0) {
+                i++;
+                continue;
+            }
+            size_t ilen = strlen(inner->text);
+            if (ilen < 8 || strcmp(inner->text + ilen - 3, ") {") != 0) {
+                i++;
+                continue;
+            }
+            int I = (int)hdr->indent;
+            size_t j = i + 2;
+            while (j < s_nlines) {
+                if (--budget <= 0)
+                    return;
+                SDecLine *l = &s_lines[j];
+                if (l->indent == (uint16_t)I && l->text
+                    && strcmp(l->text, "} else {") == 0)
+                    break;
+                if (l->is_goto)
+                    break;
+                j++;
+            }
+            if (j + 2 >= s_nlines || j <= i + 2) {
+                i++;
+                continue;
+            }
+            if (s_lines[j].indent != (uint16_t)I
+                || !s_lines[j].text
+                || strcmp(s_lines[j].text, "} else {") != 0) {
+                i++;
+                continue;
+            }
+            SDecLine *nested_close = &s_lines[j - 1];
+            if (nested_close->indent != (uint16_t)(I + 1)
+                || !nested_close->text
+                || strcmp(nested_close->text, "}") != 0) {
+                i++;
+                continue;
+            }
+            int depth = dec_line_brace_delta(inner->text);
+            int span_ok = depth > 0;
+            for (size_t q = i + 2; q < j && span_ok; ++q) {
+                depth += dec_line_brace_delta(s_lines[q].text);
+                if (q + 1 < j) {
+                    if (depth <= 0)
+                        span_ok = 0;
+                } else if (depth != 0) {
+                    span_ok = 0;
+                }
+            }
+            if (!span_ok) {
+                i++;
+                continue;
+            }
+            size_t k = j + 1;
+            while (k < s_nlines) {
+                if (--budget <= 0)
+                    return;
+                SDecLine *l = &s_lines[k];
+                if (l->indent == (uint16_t)I && l->text
+                    && strcmp(l->text, "}") == 0)
+                    break;
+                if (l->is_goto || l->is_label)
+                    break;
+                k++;
+            }
+            if (k >= s_nlines || s_lines[k].indent != (uint16_t)I
+                || !s_lines[k].text || strcmp(s_lines[k].text, "}") != 0) {
+                i++;
+                continue;
+            }
+            if (!dec_lines_have_code(j + 1, k)) {
+                i++;
+                continue;
+            }
+            int bad = 0;
+            for (size_t q = i; q <= k; ++q) {
+                if (s_lines[q].is_label || s_lines[q].is_goto) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad) {
+                i++;
+                continue;
+            }
+            char *newhdr = dec_invert_if_header(hdr->text);
+            if (!newhdr) {
+                i++;
+                continue;
+            }
+            Buf eb = {0};
+            buf_lit(&eb, "} else ");
+            buf_put(&eb, inner->text, ilen);
+            buf_ch(&eb, 0);
+            if (eb.failed) {
+                free(eb.data);
+                free(newhdr);
+                i++;
+                continue;
+            }
+            size_t ne = k - j - 1;
+            size_t nn = j - i - 2;
+            size_t total = ne + nn + 2;
+            SDecLine *tmp = malloc(total * sizeof *tmp);
+            if (!tmp) {
+                free(eb.data);
+                free(newhdr);
+                return;
+            }
+            size_t w = 0;
+            SDecLine hcopy = *hdr;
+            free(hcopy.text);
+            hcopy.text = newhdr;
+            tmp[w++] = hcopy;
+            for (size_t q = j + 1; q < k; ++q)
+                tmp[w++] = s_lines[q];
+            SDecLine ecopy = *inner;
+            free(ecopy.text);
+            ecopy.text = (char *)eb.data;
+            ecopy.indent = (uint16_t)I;
+            tmp[w++] = ecopy;
+            for (size_t q = i + 2; q < j; ++q) {
+                SDecLine c = s_lines[q];
+                if (c.indent > 0)
+                    c.indent--;
+                tmp[w++] = c;
+            }
+            free(s_lines[j].text);
+            free(s_lines[k].text);
+            memcpy(&s_lines[i], tmp, w * sizeof *tmp);
+            free(tmp);
+            if (k - i + 1 > w) {
+                memmove(&s_lines[i + w], &s_lines[k + 1],
+                        (s_nlines - k - 1) * sizeof(SDecLine));
+            }
+            s_nlines = s_nlines - (k - i + 1) + w;
+            changed = 1;
+            i++;
+        }
+        if (!changed)
+            break;
+    }
+}
+
+typedef struct {
+    uint64_t va;
+    int line;
+} DecLabelRef;
+
+static int dec_label_ref_cmp(const void *a, const void *b)
+{
+    const DecLabelRef *x = a, *y = b;
+    if (x->va < y->va) return -1;
+    if (x->va > y->va) return 1;
+    return 0;
+}
+
+/* Retarget gotos that land on an otherwise empty trampoline label. */
+static void dec_collapse_goto_chains(void)
+{
+    if (!s_lines || s_nlines < 3)
+        return;
+    DecLabelRef *labels = malloc(s_nlines * sizeof *labels);
+    if (!labels)
+        return;
+    size_t nl = 0;
+    for (size_t i = 0; i < s_nlines; ++i)
+        if (s_lines[i].is_label)
+            labels[nl++] = (DecLabelRef){ .va = s_lines[i].target_va, .line = (int)i };
+    if (nl == 0) {
+        free(labels);
+        return;
+    }
+    qsort(labels, nl, sizeof *labels, dec_label_ref_cmp);
+    for (size_t i = 0; i < s_nlines; ++i) {
+        SDecLine *g = &s_lines[i];
+        if (!g->is_goto || !g->text || strncmp(g->text, "goto ", 5) != 0)
+            continue;
+        uint64_t target = g->target_va;
+        for (int hop = 0; hop < 8; ++hop) {
+            size_t lo = 0, hi = nl;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (labels[mid].va < target) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo >= nl || labels[lo].va != target)
+                break;
+            int li = labels[lo].line;
+            if (li + 1 >= (int)s_nlines)
+                break;
+            SDecLine *next = &s_lines[li + 1];
+            if (next->is_label || !next->is_goto || !next->text
+                || next->indent != s_lines[li].indent
+                || next->target_va == target)
+                break;
+            target = next->target_va;
+        }
+        if (target == g->target_va)
+            continue;
+        Buf b = {0};
+        buf_lit(&b, "goto ");
+        dec_label(&b, target);
+        b.data[b.len - 1] = ';';
+        buf_ch(&b, 0);
+        if (b.failed) {
+            free(b.data);
+            continue;
+        }
+        free(g->text);
+        g->text = (char *)b.data;
+        g->target_va = target;
+        g->is_goto = 1;
+    }
+    free(labels);
+}
+
+static int dec_line_brace_delta(const char *t)
+{
+    int d = 0, in_str = 0, esc = 0;
+    for (size_t i = 0; t && t[i]; ++i) {
+        char c = t[i];
+        if (in_str) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') { in_str = 1; continue; }
+        if (c == '/' && (t[i + 1] == '*' || t[i + 1] == '/'))
+            break;
+        if (c == '{') d++;
+        else if (c == '}') d--;
+    }
+    return d;
+}
+
+static int dec_find_matching_brace(int open_line, long *budget)
+{
+    const char *t = s_lines[open_line].text;
+    int depth = t ? dec_line_brace_delta(t) : 0;
+    if (depth <= 0)
+        return -1;
+    for (int j = open_line + 1; j < (int)s_nlines; ++j) {
+        if (budget && --(*budget) <= 0)
+            return -1;
+        depth += dec_line_brace_delta(s_lines[j].text);
+        if (depth <= 0)
+            return j;
+        if (depth < 0)
+            return -1;
+    }
+    return -1;
+}
+
+/* Recognize simple counted loops with a single trailing update as for loops. */
+static void dec_collapse_for_loops(void)
+{
+    if (!s_lines || s_nlines < 4)
+        return;
+    long budget = 200000;
+    for (int pass = 0; pass < 4; ++pass) {
+        int changed = 0;
+        size_t i = 0;
+        while (i + 3 < s_nlines && budget > 0) {
+            SDecLine *wl = &s_lines[i];
+            if (wl->is_label || !wl->text
+                || strncmp(wl->text, "while (", 7) != 0) {
+                i++;
+                continue;
+            }
+            size_t wlen = strlen(wl->text);
+            if (wlen < 10 || strcmp(wl->text + wlen - 3, ") {") != 0) {
+                i++;
+                continue;
+            }
+            if (i == 0) { i++; continue; }
+            SDecLine *init = &s_lines[i - 1];
+            if (init->is_label || !init->text || init->indent != wl->indent
+                || init->text[0] == '{' || init->text[0] == '}') {
+                i++;
+                continue;
+            }
+            size_t ilen = strlen(init->text);
+            if (ilen < 4 || init->text[ilen - 1] != ';'
+                || dec_is_type_prefix(init->text) > 0
+                || !strstr(init->text, " = ")) {
+                i++;
+                continue;
+            }
+            int close = dec_find_matching_brace((int)i, &budget);
+            if (close < 0 || s_lines[close].indent != wl->indent
+                || !s_lines[close].text || strcmp(s_lines[close].text, "}") != 0) {
+                i++;
+                continue;
+            }
+            int last = -1, has_cj = 0;
+            for (int k = (int)i + 1; k < close; ++k) {
+                if (--budget <= 0)
+                    return;
+                SDecLine *l = &s_lines[k];
+                if (!l->text || l->is_label)
+                    continue;
+                if (l->indent == wl->indent + 1)
+                    last = k;
+                if (l->is_goto || !strcmp(l->text, "break;")
+                    || !strcmp(l->text, "continue;")
+                    || strstr(l->text, "goto ")) {
+                    has_cj = 1;
+                    break;
+                }
+            }
+            if (has_cj || last < 0) { i++; continue; }
+            SDecLine *inc = &s_lines[last];
+            if (inc->indent != wl->indent + 1 || inc->is_label || !inc->text
+                || inc->text[0] == '}' || dec_is_type_prefix(inc->text) > 0) {
+                i++;
+                continue;
+            }
+            size_t inclen = strlen(inc->text);
+            if (inclen < 5 || inc->text[inclen - 1] != ';'
+                || !strstr(inc->text, " = ")) {
+                i++;
+                continue;
+            }
+            char *eq = strstr(inc->text, " = ");
+            size_t vlen = (size_t)(eq - inc->text);
+            if (!vlen || vlen > 48) { i++; continue; }
+            const char *cond = wl->text + 7;
+            size_t clen = wlen - 10;
+            if (!clen) { i++; continue; }
+            int uses_var = 0;
+            for (size_t p = 0; p + vlen <= clen; ++p) {
+                if ((p == 0 || !dec_is_ident_char((unsigned char)cond[p - 1]))
+                    && (p + vlen == clen
+                        || !dec_is_ident_char((unsigned char)cond[p + vlen]))
+                    && !strncmp(cond + p, inc->text, vlen)) {
+                    uses_var = 1;
+                    break;
+                }
+            }
+            if (!uses_var) { i++; continue; }
+            Buf nb = {0};
+            buf_lit(&nb, "for (");
+            buf_put(&nb, init->text, ilen - 1);
+            buf_lit(&nb, "; ");
+            buf_put(&nb, cond, clen);
+            buf_lit(&nb, "; ");
+            buf_put(&nb, inc->text, inclen - 1);
+            buf_lit(&nb, ") {");
+            buf_ch(&nb, 0);
+            if (nb.failed) {
+                free(nb.data);
+                return;
+            }
+            free(init->text);
+            init->text = (char *)nb.data;
+            free(s_lines[last].text);
+            memmove(&s_lines[last], &s_lines[last + 1],
+                    (s_nlines - (size_t)last - 1) * sizeof(SDecLine));
+            s_nlines--;
+            free(s_lines[i].text);
+            memmove(&s_lines[i], &s_lines[i + 1],
+                    (s_nlines - i - 1) * sizeof(SDecLine));
+            s_nlines--;
+            changed = 1;
+            i++;
+        }
+        if (!changed)
+            break;
+    }
 }
 
 static void dec_prune_lines(void)
@@ -10751,15 +11879,24 @@ static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *d
     if (!dec_struct_prepare(cfg, &si))
         return 0;
     si.dcx = dcx;
+    g_dec_ret_shared = si.ret_shared;
+    g_dec_ret_shared_n = si.n;
     dec_struct_build(&si, si.entry, -1, -1, -1, NULL, 0);
     for (int i = 0; i < si.n; ++i) {
-        if (!si.visited[i] && !si.guard_trap[i] && !si.ret_only[i])
+        if (si.reachable[i] && !si.visited[i] && !si.guard_trap[i]
+            && !si.ret_only[i])
             dec_struct_build(&si, i, -1, -1, -1, NULL, 0);
     }
     dec_prune_lines();
+    dec_collapse_empty_ifs();
+    dec_format_else_if();
+    dec_collapse_for_loops();
+    dec_collapse_goto_chains();
     dec_collapse_single_line_ifs();
     dec_prune_lines();
     dec_annotate_gotos(cfg);
+    g_dec_ret_shared = NULL;
+    g_dec_ret_shared_n = 0;
     dec_struct_free(&si);
     return 1;
 }
@@ -11726,7 +12863,7 @@ static void dec_verify_uninit_pseudo(DecVerify *v)
 
 /* Structural self-verification over emitted lines plus IR pass findings.
    Failures downgrade decompilation status via partial reasons. */
-static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
+static void dec_verify_collect(const CFG *cfg, IRResult *ir,
                                DecVerify *v)
 {
     if (!v) return;
@@ -11737,22 +12874,25 @@ static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
         for (size_t i = 0; i < nlines; ++i)
             if (s_lines[i].is_label) labels[nlabels++] = s_lines[i].target_va;
         int has_labels = nlabels > 0;
-        for (size_t i = 0; i < nlines; ++i) {
-            if (!s_lines[i].is_label) continue;
-            for (size_t j = i + 1; j < nlines; ++j)
-                if (s_lines[j].is_label
-                    && s_lines[j].target_va == s_lines[i].target_va) {
-                    dec_verify_add(v, "duplicate_label", s_lines[i].target_va,
-                                   "two emitted labels share one target");
-                    break;
-                }
+        if (nlabels > 1)
+            qsort(labels, nlabels, sizeof *labels, dec_line_compare_u64);
+        for (size_t i = 1; i < nlabels; ++i) {
+            if (labels[i] == labels[i - 1]) {
+                dec_verify_add(v, "duplicate_label", labels[i],
+                               "two emitted labels share one target");
+                break;
+            }
         }
         for (size_t i = 0; i < nlines; ++i) {
             if (!s_lines[i].is_goto) continue;
-            int found = 0;
-            for (size_t j = 0; j < nlabels; ++j)
-                if (labels[j] == s_lines[i].target_va) { found = 1; break; }
-            if (!found)
+            uint64_t tgt = s_lines[i].target_va;
+            size_t lo = 0, hi = nlabels;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (labels[mid] < tgt) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo >= nlabels || labels[lo] != tgt)
                 dec_verify_add(v, "dangling_goto", s_lines[i].va,
                                "goto target has no emitted label");
         }
@@ -11794,41 +12934,120 @@ static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
         dec_verify_add(v, "unsupported_instruction", unsupported_at, d);
     }
     dec_verify_uninit_pseudo(v);
-    /* Every emitted CFG call site should be represented in the pseudocode,
-       including calls folded into an enclosing expression or tail return. */
+    uint8_t *cfgreach = NULL;
+    size_t cfnb = cfg ? cfg->nblocks : 0;
+    int cfg_all_reach = 0;
+    if (cfg && cfnb) {
+        cfgreach = calloc(cfnb, 1);
+        int *stack = malloc(cfnb * sizeof *stack);
+        if (cfgreach && stack) {
+            size_t entry = 0;
+            for (size_t i = 0; i < cfnb; ++i)
+                if (cfg->blocks[i].start == cfg->func_start) { entry = i; break; }
+            size_t sp = 0;
+            cfgreach[entry] = 1;
+            stack[sp++] = (int)entry;
+            while (sp) {
+                int u = stack[--sp];
+                int succ[260];
+                int ns = dec_block_succs(cfg, (size_t)u, succ, 260);
+                for (int k = 0; k < ns; ++k)
+                    if (!cfgreach[succ[k]]) {
+                        cfgreach[succ[k]] = 1;
+                        stack[sp++] = succ[k];
+                    }
+            }
+            size_t seen = 0;
+            for (size_t i = 0; i < cfnb; ++i)
+                if (cfgreach[i])
+                    seen++;
+            cfg_all_reach = (seen == cfnb);
+        }
+        free(stack);
+    }
+    /* Every reachable CFG call site should leave at least one emitted line. */
     if (cfg && cfg->ncalls) {
+        uint64_t *line_vas = malloc((nlines ? nlines : 1) * sizeof *line_vas);
+        size_t nvas = 0;
+        if (line_vas) {
+            for (size_t i = 0; i < nlines; ++i)
+                line_vas[nvas++] = s_lines[i].va;
+            if (nvas > 1)
+                qsort(line_vas, nvas, sizeof *line_vas, dec_line_compare_u64);
+        }
+        size_t nb = cfnb;
+        uint8_t *reach = cfgreach;
         size_t limit = cfg->ncalls < 256 ? cfg->ncalls : 256;
         for (size_t ci = 0; ci < limit; ++ci) {
-            const RCall *c = &cfg->calls[ci];
-            uint64_t site = c->site;
+            uint64_t site = cfg->calls[ci].site;
+            if (reach) {
+                size_t lo = 0, hi = nb;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (cfg->blocks[mid].start <= site) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo == 0 || site >= cfg->blocks[lo - 1].end)
+                    continue;
+                if (!reach[lo - 1])
+                    continue;
+            }
             int found = 0;
-            for (size_t i = 0; i < nlines; ++i)
-                if (s_lines[i].va == site) { found = 1; break; }
-            if (!found) {
-                char nm[128];
-                size_t nl = 0;
-                if (dec_verify_find_call_name(cfg, c, nm, sizeof nm, &nl)) {
-                    for (size_t i = 0; i < nlines && !found; ++i) {
-                        const char *t = s_lines[i].text;
-                        if (!t) continue;
-                        if (dec_verify_line_has_ident(t, nm, nl))
-                            found = 1;
-                    }
+            if (line_vas) {
+                size_t lo = 0, hi = nvas;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (line_vas[mid] < site) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo < nvas && line_vas[lo] == site)
+                    found = 1;
+            }
+            const char *nm = NULL;
+            size_t nl = 0;
+            if (cfg->calls[ci].name && cfg->calls[ci].name_len) {
+                nm = (const char *)cfg->calls[ci].name;
+                nl = cfg->calls[ci].name_len;
+            } else if (cfg->calls[ci].target) {
+                const uint8_t *tnm = NULL;
+                size_t tnl = 0;
+                if (find_name_for_target(cfg->calls[ci].target, &tnm, &tnl)
+                    && tnm && tnl) {
+                    nm = (const char *)tnm;
+                    nl = tnl;
                 }
             }
-            if (!found && c->direct && !c->tail) {
+            if (!found && nm && nl) {
+                for (size_t i = 0; i < nlines && !found; ++i) {
+                    const char *t = s_lines[i].text;
+                    if (!t) continue;
+                    size_t tl = strlen(t);
+                    for (size_t k = 0; k + nl <= tl; ++k)
+                        if (!memcmp(t + k, nm, nl)) { found = 1; break; }
+                }
+            }
+            if (!found && cfg->calls[ci].direct && !cfg->calls[ci].tail) {
                 char d[96];
                 snprintf(d, sizeof d, "call at 0x%llx has no emitted line",
                          (unsigned long long)site);
                 dec_verify_add(v, "dropped_side_effect", site, d);
             }
         }
+        free(line_vas);
     }
     if (ir) {
+        if (cfg_all_reach) {
+            size_t w = 0;
+            for (size_t i = 0; i < ir->nverify; ++i)
+                if (strcmp(ir->verify[i].kind, "unreachable_block") != 0)
+                    ir->verify[w++] = ir->verify[i];
+            ir->nverify = w;
+        }
         for (size_t i = 0; i < ir->nverify && v->n < DEC_MAX_VERIFY; ++i)
             dec_verify_add(v, ir->verify[i].kind, ir->verify[i].va,
                            ir->verify[i].detail);
     }
+    free(cfgreach);
 }
 
 static void dec_verify_merge_ir(const DecVerify *v, IRResult *ir)

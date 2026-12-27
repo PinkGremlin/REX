@@ -1892,7 +1892,7 @@ test "decompiler expression folding, locals, conditions and calls recover values
         let ldec = run_rex(["decompile", bin.clone(), "--va", laddr])?
         assert ldec.status == .Code(0) && ldec.stderr.is_empty()
         assert ldec.stdout.contains("local_8 = 0x0;")
-        assert ldec.stdout.contains("while (1)")
+        assert ldec.stdout.contains("while (") || ldec.stdout.contains("for (")
         assert ldec.stdout.contains("local_8 = local_12 * 0x3 + 0x1 + local_8;")
         assert ldec.stdout.contains("\"variables\":[")
         assert ldec.stdout.contains("\"stack_offset\":-8") && ldec.stdout.contains("\"kind\":\"local\"")

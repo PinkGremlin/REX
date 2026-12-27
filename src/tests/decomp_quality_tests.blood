@@ -119,7 +119,8 @@ spin:
         let sva = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
         let sdec = dq_run(["decompile", obj, "--va", sva])?
         assert sdec.status == .Code(0) && sdec.stderr.is_empty()
-        assert sdec.stdout.contains("while (1)")
+        assert sdec.stdout.contains("while (") || sdec.stdout.contains("for (")
+        assert !sdec.stdout.contains("goto ")
         assert sdec.stdout.contains("u64 v0;") && sdec.stdout.contains("u64 v1;")
         assert !sdec.stdout.contains("reg_")
         assert !sdec.stdout.contains("v0 = v0")

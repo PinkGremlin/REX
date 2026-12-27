@@ -72,7 +72,8 @@ int main(void) { P p = {1, 2}; return pair_sum(&p) + call_both(3, 4) + loop_sum(
         let lva = std.json.Cursor.new(lq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
         let ldec = dcl_run(["decompile", bin, "--va", lva])?
         assert ldec.status == .Code(0) && ldec.stderr.is_empty()
-        assert ldec.stdout.contains("while (1)")
+        assert ldec.stdout.contains("while (") || ldec.stdout.contains("for (")
+        assert !ldec.stdout.contains("goto ")
         assert ldec.stdout.contains("u64 v0;")
         assert !ldec.stdout.contains("reg_") && !ldec.stdout.contains("tmp_0x")
         assert !ldec.stdout.contains("\"r8d\"")
