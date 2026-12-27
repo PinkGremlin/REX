@@ -10,15 +10,42 @@ static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
     buf_bool_field(out, "symbols", G.nfuncs > 0, &first);
     buf_dec_field(out, "functions", G.nfuncs, &first);
     uint64_t from_symbol = 0, from_eh = 0, from_other = 0;
+    uint64_t from_call = 0, from_gap = 0, from_reloc = 0, from_data = 0;
+    uint64_t from_vtable = 0, from_go = 0, func_bytes = 0;
     for (size_t i = 0; i < G.nfuncs; ++i) {
-        if (G.funcs[i].source & FUNC_SRC_SYMBOL) from_symbol++;
-        if (G.funcs[i].source & FUNC_SRC_EH_FRAME) from_eh++;
-        if (G.funcs[i].source & (FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
+        const RexFunc *f = &G.funcs[i];
+        if (f->source & FUNC_SRC_SYMBOL) from_symbol++;
+        if (f->source & FUNC_SRC_EH_FRAME) from_eh++;
+        if (f->source & (FUNC_SRC_ENTRY | FUNC_SRC_INIT_ARRAY | FUNC_SRC_PLT))
             from_other++;
+        if (f->source & FUNC_SRC_CALL) from_call++;
+        if (f->source & FUNC_SRC_GAP) from_gap++;
+        if (f->source & FUNC_SRC_RELOC) from_reloc++;
+        if (f->source & FUNC_SRC_DATA) from_data++;
+        if (f->source & FUNC_SRC_VTABLE) from_vtable++;
+        if (f->source & FUNC_SRC_GO) from_go++;
+        if (f->end > f->addr)
+            func_bytes += f->end - f->addr;
     }
     buf_dec_field(out, "symbol_functions", from_symbol, &first);
     buf_dec_field(out, "eh_frame_functions", from_eh, &first);
     buf_dec_field(out, "seed_functions", from_other, &first);
+    buf_dec_field(out, "call_functions", from_call, &first);
+    buf_dec_field(out, "gap_functions", from_gap, &first);
+    buf_dec_field(out, "reloc_functions", from_reloc, &first);
+    buf_dec_field(out, "data_functions", from_data, &first);
+    buf_dec_field(out, "vtable_functions", from_vtable, &first);
+    buf_dec_field(out, "gopclntab_functions", from_go, &first);
+    buf_hex_field(out, "function_bytes", func_bytes, &first);
+    buf_dec_field(out, "reloc_targets", G.disc_reloc_targets, &first);
+    buf_dec_field(out, "data_targets", G.disc_data_targets, &first);
+    buf_dec_field(out, "vtable_targets", G.disc_vtable_targets, &first);
+    buf_dec_field(out, "gopclntab_seeds", G.disc_go_functions, &first);
+    buf_dec_field(out, "gap_seeds", G.disc_gap_functions, &first);
+    buf_dec_field(out, "tail_targets", G.disc_tail_targets, &first);
+    buf_dec_field(out, "evidence_candidates", G.disc_evidence_candidates, &first);
+    buf_hex_field(out, "data_bytes_scanned", G.disc_data_bytes, &first);
+    buf_bool_field(out, "data_scan_limited", G.disc_data_limited, &first);
     buf_dec_field(out, "exec_sections", st->exec_sections, &first);
     buf_hex_field(out, "exec_bytes", st->exec_bytes, &first);
     buf_hex_field(out, "scanned_bytes", st->scanned_bytes, &first);

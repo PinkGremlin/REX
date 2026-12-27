@@ -1,5 +1,60 @@
 /* Function table                                                            */
 
+static int analysis_resolve_data_pointer(uint64_t va, uint64_t *out);
+static int analysis_vtable_slot_of(uint64_t slot_va, uint64_t *vtable_out,
+                                   uint32_t *slot_out);
+static int plausible_func_start(uint64_t va);
+static int analyze_is_code_va_slow(uint64_t va);
+static inline int analyze_is_code_va(uint64_t va);
+static int va_in_plt_section(uint64_t va);
+static int symbol_name_for_va(uint64_t va, const uint8_t **name, size_t *len,
+                              uint8_t *binding_out, uint8_t *type_out);
+
+/* Bounded open-addressed VA set used to deduplicate discovery evidence. */
+typedef struct {
+    uint64_t *keys;
+    size_t cap;
+    size_t count;
+} FuncAddrSet;
+
+static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
+{
+    if (set->cap == 0) {
+        set->cap = 2048;
+        set->keys = calloc(set->cap, sizeof *set->keys);
+        if (!set->keys) return 0;
+    }
+    if ((set->count + 1) * 2 >= set->cap) {
+        size_t nc = set->cap * 2;
+        uint64_t *nk = calloc(nc, sizeof *nk);
+        if (!nk) return 0;
+        for (size_t i = 0; i < set->cap; ++i) {
+            if (!set->keys[i]) continue;
+            uint64_t v = set->keys[i];
+            size_t pos = (size_t)((v * 11400714819323198485ull) >> 48) & (nc - 1);
+            while (nk[pos]) pos = (pos + 1) & (nc - 1);
+            nk[pos] = v;
+        }
+        free(set->keys);
+        set->keys = nk;
+        set->cap = nc;
+    }
+    size_t pos = (size_t)((va * 11400714819323198485ull) >> 48) & (set->cap - 1);
+    while (set->keys[pos]) {
+        if (set->keys[pos] == va) return 0;
+        pos = (pos + 1) & (set->cap - 1);
+    }
+    set->keys[pos] = va;
+    set->count++;
+    return 1;
+}
+
+static void func_addr_set_free(FuncAddrSet *set)
+{
+    free(set->keys);
+    memset(set, 0, sizeof *set);
+}
+
 static uint64_t symbol_value_va(uint16_t shndx, uint64_t raw)
 {
     if (G.e_type == 1) {
@@ -137,10 +192,330 @@ static void collect_array_functions(RexFunc **arr, size_t *n, size_t *cap,
         return;
     for (uint64_t off = 0; off + 8 <= bytes; off += 8) {
         uint64_t ptr = 0;
-        if (!read_u64_va(va + off, &ptr))
-            break;
+        if (!analysis_resolve_data_pointer(va + off, &ptr) || !ptr)
+            continue;
         if (ptr && ptr != UINT64_MAX)
             func_add(arr, n, cap, ptr, 0, NULL, 0, source, 0, 0);
+    }
+}
+
+/* Decode a small bounded window and require a terminal instruction.  This is
+   used only to validate strong data/relocation evidence for leaf functions
+   that use neither frame pointers nor endbr64. */
+static int discover_decode_terminal(uint64_t va, int max_insns)
+{
+    if (!va || !analyze_is_code_va_slow(va))
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(va, &off, &avail) || avail == 0 || !cfg_ensure_handle())
+        return 0;
+    const uint8_t *ptr = G.map + off;
+    size_t left = avail < 64 ? (size_t)avail : 64;
+    uint64_t cur = va;
+    for (int i = 0; i < max_insns && left > 0; ++i) {
+        if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &cur, G.cfg_insn))
+            return 0;
+        const cs_insn *ci = G.cfg_insn;
+        if (ci->id == X86_INS_RET || ci->id == X86_INS_RETF
+            || ci->id == X86_INS_IRET || ci->id == X86_INS_IRETQ
+            || ci->id == X86_INS_JMP || insn_has_group(ci, CS_GRP_RET))
+            return 1;
+        if (ci->id == X86_INS_UD2 || ci->id == X86_INS_HLT
+            || ci->id == X86_INS_INT3)
+            return 1;
+        if (ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_JUMP))
+            continue;
+    }
+    return 0;
+}
+
+static int discover_validate_code_start(uint64_t va)
+{
+    if (!va || !analyze_is_code_va(va))
+        return 0;
+    if (plausible_func_start(va))
+        return 1;
+    uint64_t es = 0, ee = 0;
+    if (eh_lookup(va, &es, &ee) && es == va)
+        return 1;
+    if (va_in_plt_section(va))
+        return 1;
+    const uint8_t *nm = NULL;
+    size_t nl = 0;
+    if (symbol_name_for_va(va, &nm, &nl, NULL, NULL))
+        return 1;
+    return discover_decode_terminal(va, 12);
+}
+
+static void collect_go_pclntab_functions(RexFunc **arr, size_t *n, size_t *cap,
+                                         FuncAddrSet *seen)
+{
+    load_sections();
+    if (!G.sec_valid || !G.secs || G.e_type == 1)
+        return;
+    const RexSec *sec = find_section_name(".gopclntab");
+    if (!sec || !sec->size || sec->off > G.size || sec->size > G.size - sec->off)
+        return;
+    uint64_t sz = sec->size;
+    if (sz < 72 || sz > (128ull << 20))
+        return;
+    const uint8_t *p = G.map + sec->off;
+    uint32_t magic = rex_rd32(p);
+    if (magic != 0xfffffff1u && magic != 0xfffffff0u)
+        return;
+    if (p[7] != 8) /* 64-bit Go pclntab */
+        return;
+    uint64_t nfunc = rex_rd64(p + 8);
+    uint64_t text_start = rex_rd64(p + 24);
+    uint64_t funcname_off = rex_rd64(p + 32);
+    uint64_t pcln_off = rex_rd64(p + 64);
+    const RexSec *text = find_section_name(".text");
+    uint64_t text_va = text ? text->addr : 0;
+    if (!text_start || !analyze_is_code_va(text_start))
+        text_start = text_va;
+    if (!text_start || !text)
+        return;
+    if (nfunc == 0 || nfunc > 2000000)
+        return;
+    if (funcname_off >= sz || pcln_off >= sz)
+        return;
+    if (nfunc > (sz - pcln_off) / 8)
+        nfunc = (sz - pcln_off) / 8;
+    uint64_t capn = 200000;
+    if (nfunc > capn)
+        nfunc = capn;
+    for (uint64_t i = 0; i < nfunc; ++i) {
+        uint64_t ft = pcln_off + i * 8;
+        uint32_t entryoff = rex_rd32(p + ft);
+        uint32_t funcoff = rex_rd32(p + ft + 4);
+        uint64_t fo = pcln_off + funcoff;
+        if (fo + 8 > sz)
+            continue;
+        int32_t nameoff = (int32_t)rex_rd32(p + fo + 4);
+        if (nameoff < 0 || funcname_off + (uint64_t)nameoff >= sz)
+            continue;
+        uint64_t noff = funcname_off + (uint64_t)nameoff;
+        const uint8_t *nm = p + noff;
+        size_t nl = 0;
+        while (noff + nl < sz && nm[nl] && nl < 512)
+            nl++;
+        if (nl == 0)
+            continue;
+        uint64_t entry = text_start + entryoff;
+        if (!analyze_is_code_va(entry))
+            continue;
+        uint64_t foff = 0, favail = 0;
+        if (va_to_file(entry, &foff, &favail) && favail) {
+            uint8_t b = G.map[foff];
+            if (b == 0xcc || b == 0x00)
+                continue; /* Go linker marker/padding pseudo entries */
+        }
+        if (!func_addr_set_add(seen, entry))
+            continue;
+        func_add(arr, n, cap, entry, 0, nm, nl, FUNC_SRC_GO, 0, 0);
+        G.disc_go_functions++;
+        G.disc_evidence_candidates++;
+        if (seen->count >= 100000)
+            break;
+    }
+}
+
+static void collect_reloc_function_seeds(RexFunc **arr, size_t *n, size_t *cap,
+                                         FuncAddrSet *seen)
+{
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return;
+    uint64_t scanned = 0;
+    const uint64_t max_entries = 1ull << 20;
+    for (size_t si = 0; si < G.shnum; ++si) {
+        const RexSec *rs = &G.secs[si];
+        if (rs->type != 4 && rs->type != 9)
+            continue;
+        int rela = rs->type == 4;
+        uint64_t esz = rela ? 24 : 16;
+        if (rs->off > G.size || rs->size > G.size - rs->off)
+            continue;
+        if ((rs->entsize && rs->entsize != esz) || rs->size % esz)
+            continue;
+        const RexSec *symsec = NULL;
+        uint64_t nsyms = 0;
+        symtab_for_reloc((RexSec *)rs, &symsec, NULL, NULL, &nsyms);
+        uint64_t cnt = rs->size / esz;
+        if (cnt > max_entries - scanned) {
+            cnt = max_entries - scanned;
+            G.disc_data_limited = 1;
+        }
+        scanned += cnt;
+        const RexSec *target_sec = rs->info && rs->info < G.shnum
+                                 ? &G.secs[rs->info] : NULL;
+        for (uint64_t j = 0; j < cnt; ++j) {
+            const uint8_t *p = G.map + rs->off + j * esz;
+            uint64_t raw_loc = rex_rd64(p);
+            uint64_t info = rex_rd64(p + 8);
+            uint32_t rtype = (uint32_t)(info & 0xffffffffu);
+            uint32_t symidx = (uint32_t)(info >> 32);
+            int64_t addend = rela ? (int64_t)rex_rd64(p + 16) : 0;
+            uint64_t loc = raw_loc;
+            if (G.e_type == 1 && target_sec)
+                loc = target_sec->addr + raw_loc;
+            /* Relocations inside executable code are call/branch fixups;
+               function symbols and direct call targets cover those already. */
+            if (target_sec && (target_sec->flags & 4))
+                continue;
+            if (G.e_type != 1 && analyze_is_code_va(loc))
+                continue;
+            if (!rela && loc) {
+                uint64_t foff = 0, favail = 0;
+                if (va_to_file(loc, &foff, &favail) && favail >= 8)
+                    addend = (int64_t)rex_rd64(G.map + foff);
+            }
+            uint64_t target = 0;
+            int is_func_sym = 0;
+            if (rtype == 8 || rtype == 37) {
+                target = (uint64_t)addend;
+            } else if (symsec && symidx && symidx < nsyms) {
+                RexSym sym;
+                if (!symbol_at(G.map + symsec->off, nsyms, symidx, &sym))
+                    continue;
+                uint8_t ty = sym.info & 15;
+                is_func_sym = ty == 2 || ty == 10;
+                uint64_t eff = symbol_value_va(sym.shndx, sym.value);
+                if (!eff)
+                    continue;
+                if (rtype == 2 || rtype == 4 || rtype == 41 || rtype == 42
+                    || G.e_type == 1)
+                    target = eff;
+                else
+                    target = eff + (uint64_t)addend;
+            }
+            if (!target || target == UINT64_MAX || !analyze_is_code_va(target))
+                continue;
+            if (!is_func_sym && !discover_validate_code_start(target))
+                continue;
+            if (!func_addr_set_add(seen, target))
+                continue;
+            func_add(arr, n, cap, target, 0, NULL, 0, FUNC_SRC_RELOC, 0, 0);
+            G.disc_reloc_targets++;
+            G.disc_evidence_candidates++;
+            if (seen->count >= 100000)
+                break;
+        }
+        if (scanned >= max_entries || seen->count >= 100000)
+            break;
+    }
+}
+
+static int discovery_skip_data_section(const RexSec *s)
+{
+    if (!s->name || !s->name_len)
+        return 0;
+    static const char *const skip[] = {
+        ".gopclntab", ".go.type", ".go.func", ".go.buildinfo",
+        ".eh_frame", ".eh_frame_hdr", ".gcc_except_table",
+        ".dynamic", ".dynstr", ".dynsym", ".symtab", ".strtab",
+        ".shstrtab", ".comment", ".interp", ".gnu_debuglink",
+        ".note.gnu.build-id", ".note.go.buildid"
+    };
+    for (size_t i = 0; i < sizeof skip / sizeof skip[0]; ++i) {
+        size_t l = strlen(skip[i]);
+        if (s->name_len == l && memcmp(s->name, skip[i], l) == 0)
+            return 1;
+    }
+    if (s->name_len >= 4 && memcmp(s->name, ".got", 4) == 0)
+        return 1;
+    if (s->name_len >= 6 && memcmp(s->name, ".debug", 6) == 0)
+        return 1;
+    if (s->name_len >= 5 && memcmp(s->name, ".note", 5) == 0)
+        return 1;
+    return 0;
+}
+
+static int discovery_data_priority(const RexSec *s)
+{
+    if (s->name && s->name_len) {
+        if ((s->name_len >= 12 && memcmp(s->name, ".data.rel.ro", 12) == 0)
+            || (s->name_len >= 5 && memcmp(s->name, ".data", 5) == 0))
+            return 0;
+        if (s->name_len >= 7 && memcmp(s->name, ".rodata", 7) == 0)
+            return 1;
+    }
+    return 2;
+}
+
+/* Scan non-executable allocated data for aligned code pointers.  Relocations
+   resolve pointers in PIE/RELRO sections; raw pointers cover ET_EXEC and
+   relocation-free tables. */
+static void collect_data_pointer_seeds(RexFunc **arr, size_t *n, size_t *cap,
+                                       FuncAddrSet *seen)
+{
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return;
+    const uint64_t budget = 4ull * 1024 * 1024;
+    if (G.disc_data_bytes >= budget) {
+        G.disc_data_limited = 1;
+        return;
+    }
+    for (int pri = 0; pri < 3; ++pri) {
+        for (size_t si = 0; si < G.shnum; ++si) {
+            const RexSec *s = &G.secs[si];
+            if (s->type != 1 || !(s->flags & 2) || (s->flags & 4))
+                continue;
+            if (!s->size || s->size < 8 || s->off > G.size
+                || s->size > G.size - s->off)
+                continue;
+            if (discovery_skip_data_section(s) || discovery_data_priority(s) != pri)
+                continue;
+            uint64_t start = 0;
+            if (s->addr & 7)
+                start = (8 - (s->addr & 7)) & 7;
+            uint64_t avail = s->size - start;
+            uint64_t remain = budget - G.disc_data_bytes;
+            if (avail > remain) {
+                avail = remain;
+                G.disc_data_limited = 1;
+            }
+            if (avail < 8)
+                continue;
+            const uint8_t *base = G.map + s->off + start;
+            uint64_t slots = avail / 8;
+            for (uint64_t k = 0; k < slots; ++k) {
+                uint64_t loc = s->addr + start + k * 8;
+                uint64_t ptr = rex_rd64(base + k * 8);
+                if (!ptr || !analyze_is_code_va(ptr)) {
+                    uint64_t resolved = 0;
+                    if (!analysis_resolve_data_pointer(loc, &resolved)
+                        || !resolved || !analyze_is_code_va(resolved))
+                        continue;
+                    ptr = resolved;
+                }
+                if (!discover_validate_code_start(ptr))
+                    continue;
+                if (!func_addr_set_add(seen, ptr))
+                    continue;
+                uint64_t vt = 0;
+                uint32_t slot = 0;
+                uint16_t src = FUNC_SRC_DATA;
+                if (analysis_vtable_slot_of(loc, &vt, &slot)) {
+                    src = FUNC_SRC_VTABLE;
+                    G.disc_vtable_targets++;
+                } else {
+                    G.disc_data_targets++;
+                }
+                func_add(arr, n, cap, ptr, 0, NULL, 0, src, 0, 0);
+                G.disc_evidence_candidates++;
+                if (seen->count >= 100000)
+                    break;
+            }
+            G.disc_data_bytes += avail;
+            if (seen->count >= 100000) {
+                G.disc_data_limited = 1;
+                break;
+            }
+        }
+        if (seen->count >= 100000 || G.disc_data_bytes >= budget)
+            break;
     }
 }
 
@@ -232,6 +607,12 @@ static void ensure_funcs_loaded(void)
     if (ia) collect_array_functions(&arr, &n, &cap, ia->addr, ia->size, FUNC_SRC_INIT_ARRAY);
     const RexSec *fa = G.e_type == 1 ? NULL : find_section_name(".fini_array");
     if (fa) collect_array_functions(&arr, &n, &cap, fa->addr, fa->size, FUNC_SRC_INIT_ARRAY);
+    const RexSec *pa = G.e_type == 1 ? NULL : find_section_name(".preinit_array");
+    if (pa) collect_array_functions(&arr, &n, &cap, pa->addr, pa->size, FUNC_SRC_INIT_ARRAY);
+    const RexSec *ct = G.e_type == 1 ? NULL : find_section_name(".ctors");
+    if (ct) collect_array_functions(&arr, &n, &cap, ct->addr, ct->size, FUNC_SRC_INIT_ARRAY);
+    const RexSec *dt = G.e_type == 1 ? NULL : find_section_name(".dtors");
+    if (dt) collect_array_functions(&arr, &n, &cap, dt->addr, dt->size, FUNC_SRC_INIT_ARRAY);
     if (G.dyn.loaded) {
         collect_array_functions(&arr, &n, &cap, G.dyn.init_array,
                                 G.dyn.init_arraysz, FUNC_SRC_INIT_ARRAY);
@@ -248,6 +629,13 @@ static void ensure_funcs_loaded(void)
         func_add(&arr, &n, &cap, G.plts[i].stub, G.plts[i].end,
                  G.plts[i].name, G.plts[i].name_len, FUNC_SRC_PLT, 1, 2);
     }
+    /* Multi-evidence seeds: Go pclntab entries, relocation target metadata and
+       bounded aligned pointers in allocated data/vtable sections. */
+    FuncAddrSet ev = {0};
+    collect_go_pclntab_functions(&arr, &n, &cap, &ev);
+    collect_reloc_function_seeds(&arr, &n, &cap, &ev);
+    collect_data_pointer_seeds(&arr, &n, &cap, &ev);
+    func_addr_set_free(&ev);
     /* If there is no unwind/symbol coverage, recover direct call targets from
        the entry/init seeds. This keeps stripped, no-eh_frame binaries useful
        without paying full-binary discovery cost for normal binaries. */
@@ -859,17 +1247,40 @@ static int plausible_func_start(uint64_t va)
     if (!va_to_file(va, &off, &avail) || avail < 3)
         return 0;
     const uint8_t *p = G.map + off;
-    if (avail >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e && p[3] == 0xfa)
-        return 1; /* endbr64 */
+    if (avail >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e
+        && (p[3] == 0xfa || p[3] == 0xfb))
+        return 1; /* endbr64/endbr32 */
     if (p[0] == 0x55)
         return 1; /* push rbp */
+    if (p[0] == 0x53)
+        return 1; /* push rbx */
     if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0xe5)
         return 1; /* mov rbp, rsp */
     if (p[0] == 0x48 && (p[1] == 0x83 || p[1] == 0x81) && p[2] == 0xec)
         return 1; /* sub rsp, imm */
+    if (p[0] == 0x48 && (p[1] == 0x83 || p[1] == 0x81) && p[2] == 0xe4)
+        return 1; /* and rsp, -align */
     if (p[0] == 0x41 && p[1] >= 0x54 && p[1] <= 0x57)
         return 1; /* push r12-r15 */
+    if (p[0] == 0x4c && p[1] == 0x8b && p[2] == 0xdc)
+        return 1; /* mov r11, rsp variants in hand-written asm */
     return 0;
+}
+
+static int plausible_tail_target(uint64_t va)
+{
+    if (!va || !analyze_is_code_va(va))
+        return 0;
+    if (plausible_func_start(va))
+        return 1;
+    uint64_t es = 0, ee = 0;
+    if (eh_lookup(va, &es, &ee) && es == va)
+        return 1;
+    const uint8_t *nm = NULL;
+    size_t nl = 0;
+    if (symbol_name_for_va(va, &nm, &nl, NULL, NULL))
+        return 1;
+    return (va & 15) == 0 && discover_decode_terminal(va, 8);
 }
 
 static void analyze_add_start(uint64_t **starts, size_t *n, size_t *cap, uint64_t va)
@@ -1206,44 +1617,6 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         call_starts_finish();
 }
 
-typedef struct {
-    uint64_t *keys;
-    size_t cap;
-    size_t count;
-} FuncAddrSet;
-
-static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
-{
-    if (set->cap == 0) {
-        set->cap = 2048;
-        set->keys = calloc(set->cap, sizeof *set->keys);
-        if (!set->keys) return 0;
-    }
-    if ((set->count + 1) * 2 >= set->cap) {
-        size_t nc = set->cap * 2;
-        uint64_t *nk = calloc(nc, sizeof *nk);
-        if (!nk) return 0;
-        for (size_t i = 0; i < set->cap; ++i) {
-            if (!set->keys[i]) continue;
-            uint64_t v = set->keys[i];
-            size_t pos = (size_t)((v * 11400714819323198485ull) >> 48) & (nc - 1);
-            while (nk[pos]) pos = (pos + 1) & (nc - 1);
-            nk[pos] = v;
-        }
-        free(set->keys);
-        set->keys = nk;
-        set->cap = nc;
-    }
-    size_t pos = (size_t)((va * 11400714819323198485ull) >> 48) & (set->cap - 1);
-    while (set->keys[pos]) {
-        if (set->keys[pos] == va) return 0;
-        pos = (pos + 1) & (set->cap - 1);
-    }
-    set->keys[pos] = va;
-    set->count++;
-    return 1;
-}
-
 static FuncAddrSet g_func_seen;
 static int bytes_are_padding(uint64_t va, uint64_t len);
 static int bytes_are_nop_padding(uint64_t va, uint64_t len);
@@ -1371,11 +1744,13 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
                     func_add(arr, n, cap, c->target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
                     continue;
                 }
-                if (c->tail && !plausible_func_start(c->target))
-                    continue; /* tail jump into a cold block, not a new function */
+                if (c->tail && !plausible_tail_target(c->target))
+                    continue; /* tail jump into a cold block/unvalidated target */
                 if (func_addr_set_add(&g_func_seen, c->target) && qn < FUNC_QMAX) {
                     queue[qn++] = c->target;
                     func_add(arr, n, cap, c->target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
+                    if (c->tail)
+                        G.disc_tail_targets++;
                 }
             }
         }
@@ -1391,7 +1766,7 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
                     func_add(arr, n, cap, target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
                     continue;
                 }
-                if (!plausible_func_start(target))
+                if (!plausible_tail_target(target))
                     continue;
                 stats->immediate_targets++;
                 if (func_addr_set_add(&g_func_seen, target) && qn < FUNC_QMAX) {
@@ -1564,6 +1939,7 @@ static void expand_gap_functions(AnalyzeStats *stats)
         for (size_t i = 0; i < ns; ++i)
             func_add(&G.funcs, &G.nfuncs, &G.capfuncs, seeds[i], 0, NULL, 0,
                      FUNC_SRC_GAP, 0, 0);
+        G.disc_gap_functions += ns;
         discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, stats,
                                      seeds, ns);
         merge_functions(G.funcs, G.nfuncs);

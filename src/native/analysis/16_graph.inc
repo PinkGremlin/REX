@@ -112,7 +112,7 @@ static int graph_mkdir_p(const char *path)
 static uint64_t graph_align8(uint64_t v);
 static int graph_write_all(int fd, const void *data, size_t n);
 
-#define FUNC_CACHE_VERSION 1
+#define FUNC_CACHE_VERSION 2
 
 typedef struct {
     char magic[8];
@@ -139,10 +139,18 @@ typedef struct {
     uint64_t indirect_calls;
     uint64_t call_targets;
     uint64_t immediate_targets;
+    uint64_t disc_reloc_targets;
+    uint64_t disc_data_targets;
+    uint64_t disc_vtable_targets;
+    uint64_t disc_go_functions;
+    uint64_t disc_gap_functions;
+    uint64_t disc_tail_targets;
+    uint64_t disc_data_bytes;
+    uint64_t disc_evidence_candidates;
     uint32_t scan_limited;
     uint32_t discovery_limited;
     uint32_t decoder_error;
-    uint32_t reserved;
+    uint32_t data_scan_limited;
 } FuncCacheHdr;
 
 typedef struct {
@@ -246,6 +254,15 @@ static int func_cache_try_load(AnalyzeStats *stats_out)
     G.fn_cache_map = m;
     G.fn_cache_size = sz;
     G.fn_cache_fd = fd;
+    G.disc_reloc_targets = h->disc_reloc_targets;
+    G.disc_data_targets = h->disc_data_targets;
+    G.disc_vtable_targets = h->disc_vtable_targets;
+    G.disc_go_functions = h->disc_go_functions;
+    G.disc_gap_functions = h->disc_gap_functions;
+    G.disc_tail_targets = h->disc_tail_targets;
+    G.disc_data_bytes = h->disc_data_bytes;
+    G.disc_evidence_candidates = h->disc_evidence_candidates;
+    G.disc_data_limited = (int)h->data_scan_limited;
     if (stats_out) {
         memset(stats_out, 0, sizeof *stats_out);
         stats_out->exec_sections = h->exec_sections;
@@ -303,9 +320,18 @@ static void func_cache_save(const AnalyzeStats *st)
     h.indirect_calls = st->indirect_calls;
     h.call_targets = st->call_targets;
     h.immediate_targets = st->immediate_targets;
+    h.disc_reloc_targets = G.disc_reloc_targets;
+    h.disc_data_targets = G.disc_data_targets;
+    h.disc_vtable_targets = G.disc_vtable_targets;
+    h.disc_go_functions = G.disc_go_functions;
+    h.disc_gap_functions = G.disc_gap_functions;
+    h.disc_tail_targets = G.disc_tail_targets;
+    h.disc_data_bytes = G.disc_data_bytes;
+    h.disc_evidence_candidates = G.disc_evidence_candidates;
     h.scan_limited = (uint32_t)st->scan_limited;
     h.discovery_limited = (uint32_t)st->discovery_limited;
     h.decoder_error = (uint32_t)st->decoder_error;
+    h.data_scan_limited = (uint32_t)G.disc_data_limited;
     size_t rec_bytes = G.nfuncs * sizeof(FuncCacheRec);
     uint64_t rec_off = graph_align8(sizeof h);
     uint64_t names_off = graph_align8(rec_off + rec_bytes);

@@ -1623,7 +1623,7 @@ test "Go metadata and escaped symbol names are summarized" {
         match built {
             .Some(out) => {
                 if out.status == .Code(0) {
-                    let sm = run_rex(["summary", bin])?
+                    let sm = run_rex(["summary", bin.clone()])?
                     assert sm.status == .Code(0) && sm.stderr.is_empty()
                     assert sm.stdout.contains("\"go\":{")
                     let sj = std.json.Cursor.new(sm.stdout)
@@ -1633,6 +1633,30 @@ test "Go metadata and escaped symbol names are summarized" {
                     assert go.field("version")?.as_str()?.starts_with("go1.")
                     assert go.field("pclntab_size")?.as_str()?.starts_with("0x")
                     assert go.field("module_info")?.as_str()?.contains("path")
+
+                    let gs = dir.join("gobin-stripped")?
+                    let cp = std.sys.command("cp")
+                    cp.args = [bin.clone(), gs.clone()]
+                    cp.timeout_ns = CHILD_TIMEOUT
+                    assert (std.sys.Process.run_status(cp)?).status == .Code(0)
+                    let strip = std.sys.command("strip")
+                    strip.args = ["--strip-all", gs.clone()]
+                    strip.timeout_ns = CHILD_TIMEOUT
+                    assert (std.sys.Process.run_status(strip)?).status == .Code(0)
+                    let an = run_rex(["analyze", gs.clone()])?
+                    assert an.status == .Code(0) && an.stderr.is_empty()
+                    let aj = std.json.Cursor.new(an.stdout)
+                    assert aj.field("symbol_functions")?.as_u64()? == 0
+                    assert aj.field("gopclntab_functions")?.as_u64()? > 100
+                    assert aj.field("gopclntab_seeds")?.as_u64()? > 100
+                    let gf = run_rex(["funcs", gs.clone(), "--discover", "--limit", "32"])?
+                    assert gf.status == .Code(0) && gf.stderr.is_empty()
+                    assert gf.stdout.contains("\"gopclntab\"")
+                    let gq = run_rex(["go", gs, "--limit", "2"])?
+                    assert gq.status == .Code(0) && gq.stderr.is_empty()
+                    let gj = std.json.Cursor.new(gq.stdout)
+                    assert gj.field("items")?.index(0)?.field("entry")?.as_str()? != "0x0"
+                    assert gj.field("items")?.index(0)?.field("entry")?.as_str()?.starts_with("0x4")
                 }
             },
             .None => (),
@@ -1680,6 +1704,85 @@ test "stripped recursive discovery finds entry-referenced code" {
         assert !gaps
         assert max_size <= 0x20000
         assert rows == total
+    }
+}
+
+@tag("integration")
+test "multi-evidence discovery recovers data pointers and reports sources" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-evidence")?
+        defer dir.close_quiet()
+        let src = dir.join("table.c")?
+        let bin = dir.join("table")?
+        let stripped = dir.join("table-stripped")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("static int alpha(int x) { return x + 11; }\n")
+        source.push_str("static int beta(int x) { return x * 13 + 5; }\n")
+        source.push_str("static int (*const table[2])(int) = { alpha, beta };\n")
+        source.push_str("__attribute__((noinline)) int dispatch(int i, int x) { return table[i & 1](x); }\n")
+        source.push_str("int main(int argc, char **argv) { return dispatch(argc, argc); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-no-pie", "-fno-omit-frame-pointer", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let aq = run_rex(["funcs", bin.clone(), "--name", "alpha"])?
+        assert aq.status == .Code(0) && aq.stderr.is_empty()
+        let alpha_addr = std.json.Cursor.new(aq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+
+        let cp = std.sys.command("cp")
+        cp.args = [bin.clone(), stripped.clone()]
+        cp.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cp)?).status == .Code(0)
+        let strip = std.sys.command("strip")
+        strip.args = ["--strip-all", stripped.clone()]
+        strip.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(strip)?).status == .Code(0)
+        let oc = std.sys.command("objcopy")
+        oc.args = ["--remove-section", ".eh_frame", "--remove-section", ".eh_frame_hdr", stripped.clone()]
+        oc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(oc)?).status == .Code(0)
+
+        let fq = run_rex(["funcs", stripped.clone(), "--discover", "--limit", "64"])?
+        assert fq.status == .Code(0) && fq.stderr.is_empty()
+        let fj = std.json.Cursor.new(fq.stdout)
+        let items = fj.field("items")?
+        let found_data = false
+        while items.next_elem()? is .Some(item) {
+            if item.field("addr")?.as_str()? != alpha_addr { continue }
+            assert item.field("symbol")?.as_bool()? == false
+            let sources = item.field("sources")?
+            while sources.next_elem()? is .Some(src_item) {
+                let s = src_item.as_str()?
+                if s == "data" || s == "reloc" || s == "vtable" { found_data = true }
+            }
+        }
+        assert found_data
+
+        let baseq = run_rex(["funcs", stripped.clone(), "--limit", "64"])?
+        assert baseq.status == .Code(0) && baseq.stderr.is_empty()
+        let bj = std.json.Cursor.new(baseq.stdout)
+        let bitems = bj.field("items")?
+        let base_has_data = false
+        while bitems.next_elem()? is .Some(item) {
+            if item.field("addr")?.as_str()? != alpha_addr { continue }
+            let bsources = item.field("sources")?
+            while bsources.next_elem()? is .Some(src_item) {
+                let s = src_item.as_str()?
+                if s == "data" || s == "reloc" || s == "vtable" { base_has_data = true }
+            }
+        }
+        assert base_has_data
+
+        let an = run_rex(["analyze", stripped])?
+        assert an.status == .Code(0) && an.stderr.is_empty()
+        let aj = std.json.Cursor.new(an.stdout)
+        assert aj.field("data_functions")?.as_u64()? >= 1
+        assert aj.field("data_targets")?.as_u64()? >= 1
+        assert aj.field("evidence_candidates")?.as_u64()? >= 1
+        assert aj.field("function_bytes")?.as_str()?.starts_with("0x")
+        assert aj.field("data_bytes_scanned")?.as_str()?.starts_with("0x")
+        assert aj.field("data_scan_limited")?.as_bool()? == false
     }
 }
 

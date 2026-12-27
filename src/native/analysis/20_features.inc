@@ -317,8 +317,13 @@ static int emit_go_pcln_query(Buf *out, uint64_t cursor, uint64_t limit,
     if (nfunc > 500000) nfunc = 500000;
     if (funcname_off >= sz || pcln_off >= sz)
         return AN_ERR_ARGS;
+    const RexSec *text_sec = find_section_name(".text");
+    if ((!text_start || !is_exec_va(text_start)) && text_sec)
+        text_start = text_sec->addr;
+    if (nfunc > (sz - pcln_off) / 8)
+        nfunc = (sz - pcln_off) / 8;
     buf_lit(out, "{\"schema_version\":1,\"source\":\"gopclntab\",\"magic\":");
-    buf_hex(out, magic);
+    buf_hex_str(out, magic);
     buf_lit(out, ",\"items\":[");
     uint64_t emitted = 0, matched = 0;
     int more = 0;

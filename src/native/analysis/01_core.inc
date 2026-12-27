@@ -502,6 +502,10 @@ enum {
     FUNC_SRC_CALL = 32,
     FUNC_SRC_ADDR = 64,
     FUNC_SRC_GAP = 128,
+    FUNC_SRC_RELOC = 256,
+    FUNC_SRC_DATA = 512,
+    FUNC_SRC_VTABLE = 1024,
+    FUNC_SRC_GO = 2048,
 };
 
 typedef struct {
@@ -583,6 +587,16 @@ typedef struct {
     uint64_t *call_starts;
     size_t ncall_starts, capcall_starts;
     int call_starts_loaded;
+    /* Multi-evidence discovery diagnostics (persisted in the function cache). */
+    uint64_t disc_reloc_targets;
+    uint64_t disc_data_targets;
+    uint64_t disc_vtable_targets;
+    uint64_t disc_go_functions;
+    uint64_t disc_gap_functions;
+    uint64_t disc_tail_targets;
+    uint64_t disc_data_bytes;
+    uint64_t disc_evidence_candidates;
+    int disc_data_limited;
     csh cfg_handle;
     cs_insn *cfg_insn;
     int cfg_ready;
@@ -740,6 +754,15 @@ static void analysis_reset_indexes(void)
     G.ncall_starts = 0;
     G.capcall_starts = 0;
     G.call_starts_loaded = 0;
+    G.disc_reloc_targets = 0;
+    G.disc_data_targets = 0;
+    G.disc_vtable_targets = 0;
+    G.disc_go_functions = 0;
+    G.disc_gap_functions = 0;
+    G.disc_tail_targets = 0;
+    G.disc_data_bytes = 0;
+    G.disc_evidence_candidates = 0;
+    G.disc_data_limited = 0;
     G.ph_loaded = 0;
     G.ph_valid = 0;
     G.ph_disjoint = 0;

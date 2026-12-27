@@ -10,6 +10,10 @@ static void emit_sources(Buf *out, uint16_t source, int *first)
         { FUNC_SRC_INIT_ARRAY, "init_array" },
         { FUNC_SRC_PLT, "plt" },
         { FUNC_SRC_CALL, "call" },
+        { FUNC_SRC_RELOC, "reloc" },
+        { FUNC_SRC_DATA, "data" },
+        { FUNC_SRC_VTABLE, "vtable" },
+        { FUNC_SRC_GO, "gopclntab" },
         { FUNC_SRC_ADDR, "address" },
         { FUNC_SRC_GAP, "gap" },
     };
