@@ -688,8 +688,8 @@ static const char *dec_invert_jcc(const char *mn)
    whether call results need a temporary binding.  All work is bounded by the
    existing CFG instruction/block limits. */
 
-#define DEC_POOL_MAX 1024
-#define DEC_HASH_CAP 2048
+#define DEC_POOL_MAX 8192
+#define DEC_HASH_CAP 16384
 #define DEC_MAX_LOCALS 64
 #define DEC_UNKNOWN 0xffffu
 
@@ -1289,8 +1289,8 @@ static void dec_emit_linear_addr(DecCtx *cx, Buf *out, uint16_t base,
 static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
                                int depth)
 {
-    if (!id || id >= DEC_POOL_MAX || depth > 12) {
-        buf_lit(out, "?");
+    if (!id || id >= DEC_POOL_MAX || depth > 32) {
+        buf_lit(out, "0");
         return;
     }
     const DecNode *n = &cx->nodes[id];
@@ -1634,6 +1634,29 @@ static void dec_emit_buf_line(uint64_t va, Buf *b)
 {
     if (b && b->len)
         sline_push(va, (const char *)b->data, b->len, 0, 0);
+}
+
+static void dec_emit_lvalue(DecCtx *cx, const DecState *s, Buf *out,
+                            const cs_x86_op *op, const cs_insn *ci,
+                            unsigned width_bits)
+{
+    if (op->type == X86_OP_REG) {
+        int c = reg_canon_idx(op->reg);
+        if (c >= 0)
+            dec_put_reg_width(out, c, width_bits ? width_bits : 64);
+        else
+            buf_lit(out, "?");
+        return;
+    }
+    if (op->type == X86_OP_MEM) {
+        uint16_t memid = dec_mem_node(cx, s, op, ci, width_bits, 0, NULL);
+        if (memid)
+            dec_expr_emit_prec(cx, out, memid, 8, 0);
+        else
+            buf_lit(out, "?");
+        return;
+    }
+    buf_lit(out, "?");
 }
 
 static void dec_store_value(DecCtx *cx, DecState *s, uint64_t va,
@@ -2113,46 +2136,44 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
         return;
     }
     if (!strncmp(mn, "set", 3) && nop >= 1) {
+        unsigned w = x->operands[0].size * 8u;
         if (render) {
             Buf line = {0}, cb = {0};
             char jn[16];
             snprintf(jn, sizeof jn, "j%s", mn + 3);
             dec_build_cond(cond, jn, &cb);
-            uint16_t dst = dec_eval_operand(cx, s, &x->operands[0], ci, 8, 0);
-            if (x->operands[0].type == X86_OP_REG) {
-                int c = reg_canon_idx(x->operands[0].reg);
-                if (c >= 0) s->reg[c] = DEC_UNKNOWN;
-                buf_lit(&line, "al = ");
-            } else {
-                dec_expr_emit_prec(cx, &line, dst, 0, 0);
-                buf_lit(&line, " = ");
-            }
-            buf_lit(&line, "(");
+            dec_emit_lvalue(cx, s, &line, &x->operands[0], ci, w ? w : 8);
+            buf_lit(&line, " = (");
             buf_put(&line, cb.data, cb.len);
             buf_lit(&line, ") ? 1 : 0;");
             dec_emit_buf_line(ri->va, &line);
             free(line.data);
             free(cb.data);
         }
+        if (x->operands[0].type == X86_OP_REG) {
+            int c = reg_canon_idx(x->operands[0].reg);
+            if (c >= 0) s->reg[c] = DEC_UNKNOWN;
+        }
         return;
     }
     if (!strncmp(mn, "cmov", 4) && nop >= 2) {
+        unsigned w = x->operands[0].size * 8u;
         if (render) {
             Buf line = {0}, cb = {0};
             char jn[16];
             snprintf(jn, sizeof jn, "j%s", mn + 4);
             dec_build_cond(cond, jn, &cb);
-            uint16_t dst = dec_eval_operand(cx, s, &x->operands[0], ci,
-                                            x->operands[0].size * 8u, 0);
+            uint16_t old = dec_eval_operand(cx, s, &x->operands[0], ci,
+                                            w ? w : 64, 0);
             uint16_t src = dec_eval_operand(cx, s, &x->operands[1], ci,
                                             x->operands[1].size * 8u, 0);
-            dec_expr_emit_prec(cx, &line, dst, 0, 0);
+            dec_emit_lvalue(cx, s, &line, &x->operands[0], ci, w ? w : 64);
             buf_lit(&line, " = (");
             buf_put(&line, cb.data, cb.len);
             buf_lit(&line, ") ? (");
             dec_expr_emit_prec(cx, &line, src, 0, 0);
             buf_lit(&line, ") : (");
-            dec_expr_emit_prec(cx, &line, dst, 0, 0);
+            dec_expr_emit_prec(cx, &line, old, 0, 0);
             buf_lit(&line, ");");
             dec_emit_buf_line(ri->va, &line);
             free(line.data);
@@ -2671,7 +2692,7 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
                     if (!cfg_has_block(cfg, target)) {
                         buf_lit(&line, "return ");
                         dec_put_name(&line, target);
-                        buf_lit(&line, "; /* tail call */");
+                        buf_lit(&line, "(); /* tail call */");
                     }
                 } else {
                     const RJumpTable *jt = NULL;
@@ -3943,6 +3964,135 @@ static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *d
     return 1;
 }
 
+/* Infer which incoming SysV argument registers are actually read by the
+   function and the largest access width before the register is overwritten.
+   Optimized leaf functions often never spill their arguments, so scanning the
+   entry values directly gives much smaller/typed fallback signatures. */
+static void dec_infer_arg_signature(const CFG *cfg, uint8_t used[6],
+                                    uint8_t width[6],
+                                    const uint8_t ptr_hint[6])
+{
+    memset(used, 0, 6);
+    memset(width, 0, 6);
+    size_t nb = cfg->nblocks;
+    if (!nb)
+        return;
+    size_t entry = 0;
+    for (size_t i = 0; i < nb; ++i)
+        if (cfg->blocks[i].start == cfg->func_start) {
+            entry = i;
+            break;
+        }
+    const uint16_t argmask = (uint16_t)((1u << 5) | (1u << 4) | (1u << 3)
+                                        | (1u << 2) | (1u << 8) | (1u << 9));
+    uint16_t *state = calloc(nb, sizeof *state);
+    uint8_t *have = calloc(nb, 1);
+    int *queue = malloc((nb * 8 + 16) * sizeof *queue);
+    uint8_t *queued = calloc(nb, 1);
+    if (!state || !have || !queue || !queued) {
+        free(state); free(have); free(queue); free(queued);
+        return;
+    }
+    state[entry] = argmask;
+    have[entry] = 1;
+    size_t qh = 0, qt = 0, qcap = nb * 8 + 16;
+    queue[qt++] = (int)entry;
+    queued[entry] = 1;
+    int rounds = 0;
+    while (qh < qt && rounds < 64) {
+        size_t bi = (size_t)queue[qh++];
+        queued[bi] = 0;
+        if (qh == qt)
+            rounds++;
+        const RBlock *b = &cfg->blocks[bi];
+        uint16_t mask = state[bi];
+        for (uint32_t k = 0; k < b->insn_count; ++k) {
+            const RInsn *ri = &cfg->insns[b->first_insn + k];
+            const uint8_t *cp = ri->bytes;
+            size_t clen = ri->size;
+            uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            if (!ci->detail)
+                continue;
+            uint16_t use = 0, def = 0;
+            dec_insn_use_def(ci, &use, &def);
+            const cs_x86 *x = &ci->detail->x86;
+            int is_lea = ci->id == X86_INS_LEA;
+            for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+                const cs_x86_op *op = &x->operands[oi];
+                if (op->type == X86_OP_REG) {
+                    int c = reg_canon_idx(op->reg);
+                    if (c < 0 || !(argmask & (1u << c)) || !(mask & (1u << c))
+                        || !(use & (1u << c)))
+                        continue;
+                    for (int ai = 0; ai < 6; ++ai) {
+                        if (dec_arg_regs[ai] != c)
+                            continue;
+                        used[ai] = 1;
+                        unsigned w = (unsigned)op->size * 8u;
+                        if (w > width[ai])
+                            width[ai] = (uint8_t)w;
+                    }
+                } else if (op->type == X86_OP_MEM) {
+                    int regs[2] = { reg_canon_idx(op->mem.base),
+                                    reg_canon_idx(op->mem.index) };
+                    for (int q = 0; q < 2; ++q) {
+                        int c = regs[q];
+                        if (c < 0 || !(argmask & (1u << c))
+                            || !(mask & (1u << c)) || !(use & (1u << c)))
+                            continue;
+                        for (int ai = 0; ai < 6; ++ai) {
+                            if (dec_arg_regs[ai] != c)
+                                continue;
+                            used[ai] = 1;
+                            unsigned w = 64;
+                            if (is_lea && x->op_count >= 1
+                                && x->operands[0].type == X86_OP_REG)
+                                w = (unsigned)x->operands[0].size * 8u;
+                            if (w > width[ai])
+                                width[ai] = (uint8_t)w;
+                        }
+                    }
+                }
+            }
+            mask = (uint16_t)(mask & ~(def & argmask));
+            if (!mask)
+                break;
+        }
+        if (!mask)
+            continue;
+        int succ[260];
+        int ns = dec_block_succs(cfg, bi, succ, 260);
+        for (int k = 0; k < ns; ++k) {
+            int si = succ[k];
+            uint16_t out = mask;
+            uint16_t merged = have[si] ? (uint16_t)(state[si] & out) : out;
+            if (!have[si] || merged != state[si]) {
+                state[si] = merged;
+                have[si] = 1;
+                if (!queued[si] && qt < qcap) {
+                    queue[qt++] = si;
+                    queued[si] = 1;
+                }
+            }
+        }
+    }
+    for (int ai = 0; ai < 6; ++ai) {
+        if (ptr_hint[ai] && (used[ai] || width[ai])) {
+            used[ai] = 1;
+            width[ai] = 64;
+        }
+        if (used[ai] && !width[ai])
+            width[ai] = 64;
+    }
+    free(state);
+    free(have);
+    free(queue);
+    free(queued);
+}
+
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
     if (line_limit == 0) line_limit = 8192;
@@ -4102,11 +4252,29 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         static const char *const arg_names[6] = {
             "rdi", "rsi", "rdx", "rcx", "r8", "r9"
         };
+        uint8_t arg_used[6] = {0}, arg_width[6] = {0};
+        dec_infer_arg_signature(&cfg, arg_used, arg_width, arg_pointer);
+        int emitted_args = 0;
         for (int ai = 0; ai < 6; ++ai) {
-            if (ai) buf_lit(&sig, ", ");
-            buf_lit(&sig, arg_pointer[ai] ? "void* " : "u64 ");
+            if (!arg_used[ai])
+                continue;
+            if (emitted_args) buf_lit(&sig, ", ");
+            if (arg_pointer[ai]) {
+                buf_lit(&sig, "void* ");
+            } else if (arg_width[ai] == 8) {
+                buf_lit(&sig, "u8 ");
+            } else if (arg_width[ai] == 16) {
+                buf_lit(&sig, "u16 ");
+            } else if (arg_width[ai] == 32) {
+                buf_lit(&sig, "u32 ");
+            } else {
+                buf_lit(&sig, "u64 ");
+            }
             buf_lit(&sig, arg_names[ai]);
+            emitted_args++;
         }
+        if (!emitted_args)
+            buf_lit(&sig, "void");
         buf_ch(&sig, ')');
     }
     buf_json_str(out, sig.data, sig.len);
