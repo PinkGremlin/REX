@@ -134,7 +134,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   include call results and pure arithmetic, and branch-direct joins emit an
   explicit `else` assignment. `decompile` JSON also exposes structured
   `variables` (`name`, `type`, `kind`, `arg_index`, `stack_offset`, `size`)
-  for parameters and materialized stack locals.
+  for parameters and materialized stack locals; the DecBench wrapper maps
+  them to native backend variable metadata (`convert_variables`).
 
 - Kept the 150 ms benchmark gate after P2 indexing/signature/dependency work (final `bench/features.py --runs 15 --slow-runs 3`: callgraph perf 0.41 ms, refs perf 62.07 ms, fixture fast paths 0.22-0.53 ms, warmed analyze build/rex 0.34 ms; `/usr/bin/perf` index 102,883 nodes / 226,527 edges / 7,775 fingerprints / 9 pages / 17 MiB cache / ~54 MiB RSS / 1.82 s, untruncated).
 - Kept the 150 ms benchmark gate after indirect/vtable resolution and switch hardening: final `bench/features.py --runs 15 --slow-runs 3` callgraph perf ~0.40-0.48 ms, refs perf ~65-66 ms, fixture fast paths ~0.23-0.51 ms, warmed analyze build/rex ~0.3-0.5 ms; cold single-core ~144-150 ms. `/usr/bin/perf` graph index remains untruncated (102,883 nodes / 225,907 edges, ~53 MiB RSS, ~1.8 s) and uses bounded table/vtable resolution.
