@@ -2003,7 +2003,7 @@ static int emit_arch_decompile_query(Buf *out, uint64_t va,
             buf_bool_field(out, "synthetic", 1, &f);
         const char *lprov = "lifted";
         unsigned lconf = 1000;
-        dec_line_provenance(&s_lines[li], &lprov, &lconf);
+        dec_line_provenance(&s_lines[li], NULL, NULL, NULL, &lprov, &lconf);
         buf_key(out, "provenance", &f);
         buf_json_cstr(out, lprov, strlen(lprov));
         buf_key(out, "confidence", &f);
