@@ -3495,10 +3495,16 @@ test "P4 workflow diff patch emu debug annotations cache and query work" {
         assert std.json.Cursor.new(ap3.stderr).field("code")?.as_str()? == "stale_preview"
         let an = run_rex(["annotate", bin.clone(), "--va", addr.clone(), "--kind", "comment", "--text", "adder"])?
         assert an.status == .Code(0) && an.stderr.is_empty()
+        let ann = run_rex(["annotate", bin.clone(), "--va", addr.clone(), "--kind", "name", "--text", "my_add2"])?
+        assert ann.status == .Code(0) && ann.stderr.is_empty()
         let ls = run_rex(["annotations", bin.clone()])?
         assert ls.status == .Code(0) && ls.stdout.contains("\"text\":\"adder\"")
+        let fann = run_rex(["funcs", bin.clone(), "--name", "add2"])?
+        assert fann.status == .Code(0) && fann.stdout.contains("\"name\":\"my_add2\"")
+        let dann = run_rex(["decompile", bin.clone(), "--va", addr.clone()])?
+        assert dann.status == .Code(0) && dann.stdout.contains("my_add2(") && dann.stdout.contains("adder")
         let un = run_rex(["unannotate", bin.clone(), "--va", addr.clone()])?
-        assert un.status == .Code(0) && un.stdout.contains("\"removed\":1")
+        assert un.status == .Code(0) && un.stdout.contains("\"removed\":2")
         let projdir = dir.join(".")?
         let gc = run_rex(["cache", "gc", projdir, "--max-age", "10"])?
         assert gc.status == .Code(0) && gc.stderr.is_empty()

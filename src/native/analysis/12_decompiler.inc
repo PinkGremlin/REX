@@ -8532,7 +8532,10 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         }
         free(rtype.data);
         buf_ch(&sig, ' ');
-        if (fcopy.name && fcopy.name_len)
+        char ann_fn[128];
+        if (note_c_name_for_va(fcopy.addr, ann_fn, sizeof ann_fn))
+            buf_lit(&sig, ann_fn);
+        else if (fcopy.name && fcopy.name_len)
             buf_put(&sig, fcopy.name, fcopy.name_len);
         else
             dec_put_name(&sig, fcopy.addr);
@@ -8586,7 +8589,10 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         }
         buf_lit(&sig, rt);
         buf_ch(&sig, ' ');
-        if (fcopy.name && fcopy.name_len)
+        char ann_fn[128];
+        if (note_c_name_for_va(fcopy.addr, ann_fn, sizeof ann_fn))
+            buf_lit(&sig, ann_fn);
+        else if (fcopy.name && fcopy.name_len)
             buf_put(&sig, fcopy.name, fcopy.name_len);
         else
             dec_put_name(&sig, fcopy.addr);
@@ -8795,6 +8801,62 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     dec_emit_eh_annotations(&cfg);
     dec_fold_call_temps();
     dec_prepend_local_decls(dcx);
+    if (notes_any_for_image()) {
+        char entry_comment[1024];
+        entry_comment[0] = 0;
+        int entry_comment_used = 0;
+        int have_entry_comment = note_lookup_va(fcopy.addr, 1, entry_comment,
+                                                sizeof entry_comment)
+                               && entry_comment[0];
+        for (size_t li = 0; li < s_nlines; ++li) {
+            SDecLine *sl = &s_lines[li];
+            if (!sl->text || sl->is_label || sl->synthetic)
+                continue;
+            char note[1024];
+            const char *prefix = NULL;
+            if (note_lookup_va(sl->va, 1, note, sizeof note) && note[0]) {
+                prefix = "";
+                if (sl->va == fcopy.addr)
+                    entry_comment_used = 1;
+            } else if (note_lookup_va(sl->va, 3, note, sizeof note) && note[0])
+                prefix = "bookmark: ";
+            else if (note_lookup_va(sl->va, 2, note, sizeof note) && note[0])
+                prefix = "type: ";
+            if (!prefix && have_entry_comment && !entry_comment_used) {
+                memcpy(note, entry_comment, sizeof note);
+                note[sizeof note - 1] = 0;
+                prefix = "";
+                entry_comment_used = 1;
+            }
+            if (!prefix)
+                continue;
+            Buf cm = {0};
+            buf_lit(&cm, " /* ");
+            buf_lit(&cm, prefix);
+            for (size_t k = 0; note[k] && cm.len < 900; ++k) {
+                char c = note[k];
+                if (c == '\n' || c == '\r' || c == '\t')
+                    c = ' ';
+                if (c == '*' && note[k + 1] == '/') {
+                    buf_lit(&cm, "* /");
+                    ++k;
+                    continue;
+                }
+                buf_ch(&cm, c);
+            }
+            buf_lit(&cm, " */");
+            if (cm.data && !cm.failed) {
+                char *copy = malloc(cm.len + 1);
+                if (copy) {
+                    memcpy(copy, cm.data, cm.len);
+                    copy[cm.len] = 0;
+                    sline_append_text(sl, copy);
+                    free(copy);
+                }
+            }
+            free(cm.data);
+        }
+    }
     size_t total_lines = s_nlines;
     size_t page_start = line_start < total_lines ? (size_t)line_start : total_lines;
     size_t page_end = page_start + (size_t)line_limit;

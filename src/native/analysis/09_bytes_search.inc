@@ -218,6 +218,15 @@ static int emit_image_disassembly(Buf *out, uint64_t va, uint64_t count)
         buf_json_cstr(out, G.scan_insn->mnemonic, strlen(G.scan_insn->mnemonic));
         buf_key(out, "operands", &f);
         buf_json_cstr(out, G.scan_insn->op_str, strlen(G.scan_insn->op_str));
+        char ann[1024];
+        if (note_lookup_va(start, 0, ann, sizeof ann) && ann[0]) {
+            buf_lit(out, ",\"annotation_name\":");
+            buf_json_cstr(out, ann, strlen(ann));
+        }
+        if (note_lookup_va(start, 1, ann, sizeof ann) && ann[0]) {
+            buf_lit(out, ",\"annotation_comment\":");
+            buf_json_cstr(out, ann, strlen(ann));
+        }
         buf_ch(out, '}');
     }
     buf_lit(out, "],\"next_va\":\"");

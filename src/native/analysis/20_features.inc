@@ -1185,16 +1185,22 @@ typedef struct {
     char text[1024];
 } NoteRec;
 
-static int notes_path(char *out, size_t cap)
+static int notes_path_mode(char *out, size_t cap, int create)
 {
     char dir[3072];
     const char *proj = getenv("REX_PROJECT_DIR");
     if (proj && *proj) snprintf(dir, sizeof dir, "%s", proj);
     else graph_cache_dir(dir, sizeof dir);
-    if (!graph_mkdir_p(dir)) return 0;
+    if (create && !graph_mkdir_p(dir)) return 0;
+    if (!G.path_len || G.path_len >= 4096) return 0;
     uint64_t h = graph_path_hash((const uint8_t *)G.path, G.path_len);
     snprintf(out, cap, "%s/notes-%016llx.tsv", dir, (unsigned long long)h);
     return 1;
+}
+
+static int notes_path(char *out, size_t cap)
+{
+    return notes_path_mode(out, cap, 1);
 }
 
 static int notes_load(const char *path, NoteRec **arr, size_t *n_out,
@@ -1269,6 +1275,153 @@ static int notes_load(const char *path, NoteRec **arr, size_t *n_out,
     free(buf);
     *arr = list; *n_out = n;
     return 1;
+}
+
+typedef struct {
+    int loaded;
+    uint64_t path_hash, dev, ino, size;
+    int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
+    NoteRec *arr;
+    size_t n;
+} NoteCache;
+
+static NoteCache g_note_cache;
+
+static void notes_cache_drop(void)
+{
+    free(g_note_cache.arr);
+    memset(&g_note_cache, 0, sizeof g_note_cache);
+}
+
+static int note_rec_compare(const void *a, const void *b)
+{
+    const NoteRec *x = a, *y = b;
+    if (x->va < y->va) return -1;
+    if (x->va > y->va) return 1;
+    return (int)x->kind - (int)y->kind;
+}
+
+static int notes_cache_key_current(uint64_t ph)
+{
+    return g_note_cache.loaded
+        && g_note_cache.path_hash == ph
+        && g_note_cache.dev == G.identity_dev
+        && g_note_cache.ino == G.identity_ino
+        && g_note_cache.size == G.size
+        && g_note_cache.mtime_sec == G.identity_mtime_sec
+        && g_note_cache.mtime_nsec == G.identity_mtime_nsec
+        && g_note_cache.ctime_sec == G.identity_ctime_sec
+        && g_note_cache.ctime_nsec == G.identity_ctime_nsec;
+}
+
+static int notes_cache_ensure(void)
+{
+    if (!G.path_len || G.path_len >= 4096)
+        return 0;
+    uint64_t ph = graph_path_hash((const uint8_t *)G.path, G.path_len);
+    if (notes_cache_key_current(ph))
+        return g_note_cache.n > 0;
+    notes_cache_drop();
+    g_note_cache.path_hash = ph;
+    g_note_cache.dev = G.identity_dev;
+    g_note_cache.ino = G.identity_ino;
+    g_note_cache.size = G.size;
+    g_note_cache.mtime_sec = G.identity_mtime_sec;
+    g_note_cache.mtime_nsec = G.identity_mtime_nsec;
+    g_note_cache.ctime_sec = G.identity_ctime_sec;
+    g_note_cache.ctime_nsec = G.identity_ctime_nsec;
+    g_note_cache.loaded = 1;
+    char path[4096];
+    if (!notes_path_mode(path, sizeof path, 0))
+        return 0;
+    NoteRec *arr = NULL;
+    size_t n = 0;
+    int stale = 0;
+    uint64_t gen = 0;
+    notes_load(path, &arr, &n, &stale, &gen);
+    (void)stale; (void)gen;
+    if (n > 1)
+        qsort(arr, n, sizeof *arr, note_rec_compare);
+    g_note_cache.arr = arr;
+    g_note_cache.n = n;
+    return n > 0;
+}
+
+static int notes_any_for_image(void)
+{
+    return notes_cache_ensure();
+}
+
+static int note_lookup_va(uint64_t va, uint8_t kind, char *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return 0;
+    out[0] = 0;
+    if (!notes_cache_ensure() || !g_note_cache.arr)
+        return 0;
+    size_t lo = 0, hi = g_note_cache.n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_note_cache.arr[mid].va < va) lo = mid + 1;
+        else hi = mid;
+    }
+    for (size_t i = lo; i < g_note_cache.n && g_note_cache.arr[i].va == va; ++i) {
+        if (g_note_cache.arr[i].kind != kind)
+            continue;
+        const char *t = g_note_cache.arr[i].text;
+        size_t l = strlen(t);
+        if (l >= cap) l = cap - 1;
+        memcpy(out, t, l);
+        out[l] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int note_c_identifier(const char *in, char *out, size_t cap)
+{
+    if (!in || !*in || cap < 2)
+        return 0;
+    size_t n = 0;
+    if (!((in[0] >= 'a' && in[0] <= 'z') || (in[0] >= 'A' && in[0] <= 'Z')
+          || in[0] == '_'))
+        out[n++] = '_';
+    for (size_t i = 0; in[i] && n + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_')
+            out[n++] = (char)c;
+        else
+            out[n++] = '_';
+    }
+    out[n] = 0;
+    static const char *const kw[] = {
+        "auto","break","case","char","const","continue","default","do","double",
+        "else","enum","extern","float","for","goto","if","inline","int","long",
+        "register","restrict","return","short","signed","sizeof","static",
+        "struct","switch","typedef","union","unsigned","void","volatile","while",
+        "_Bool","_Complex","_Imaginary"
+    };
+    for (size_t i = 0; i < sizeof kw / sizeof kw[0]; ++i)
+        if (strcmp(out, kw[i]) == 0) {
+            size_t l = strlen(out);
+            if (l + 4 < cap) {
+                memmove(out + 3, out, l + 1);
+                memcpy(out, "fn_", 3);
+            } else {
+                return 0;
+            }
+            break;
+        }
+    return n > 0;
+}
+
+static int note_c_name_for_va(uint64_t va, char *out, size_t cap)
+{
+    char raw[1024];
+    if (!note_lookup_va(va, 0, raw, sizeof raw))
+        return 0;
+    return note_c_identifier(raw, out, cap);
 }
 
 static int notes_save(const char *path, const NoteRec *arr, size_t n)
@@ -1377,6 +1530,7 @@ static int emit_annotate_query(Buf *out, uint64_t cursor, uint64_t limit,
         if (arr[use].text[i] == '\n' || arr[use].text[i] == '\t' || arr[use].text[i] == '\r')
             arr[use].text[i] = ' ';
     int saved = notes_save(path, arr, n);
+    notes_cache_drop();
     buf_bool_field(out, "saved", saved, &f);
     buf_bool_field(out, "updated", updated, &f);
     buf_hex_field(out, "va", va, &f);
@@ -1436,6 +1590,7 @@ static int emit_unannotate_query(Buf *out, uint64_t va, uint64_t kind)
         w++;
     }
     int saved = removed ? notes_save(path, arr, w) : 1;
+    if (removed) notes_cache_drop();
     buf_ch(out, '{');
     int f = 1;
     buf_dec_field(out, "schema_version", 1, &f);

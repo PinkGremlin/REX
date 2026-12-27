@@ -1,7 +1,19 @@
+/* Annotation lookup helpers are implemented in 20_features.inc. */
+static int note_lookup_va(uint64_t va, uint8_t kind, char *out, size_t cap);
+static int note_c_name_for_va(uint64_t va, char *out, size_t cap);
+static int notes_any_for_image(void);
+
 /* Function / CFG / callgraph / references queries                           */
 
 static void emit_func_name(Buf *out, const RexFunc *f)
 {
+    if (f && f->addr) {
+        char an[1024];
+        if (note_lookup_va(f->addr, 0, an, sizeof an) && an[0]) {
+            buf_json_cstr(out, an, strlen(an));
+            return;
+        }
+    }
     if (f && f->name && f->name_len > 0) {
         buf_json_str(out, f->name, f->name_len);
         return;
