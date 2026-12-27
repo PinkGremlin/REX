@@ -126,7 +126,7 @@ test "decompilation quality harness quick mode reports readability metrics and g
             fail_run.args = [
                 "bench/decomp_quality.py", "--quick", "--runs", "1",
                 "--json", fail_path.clone(),
-                "--threshold", "machine_identifier_rate=0.0",
+                "--threshold", "unresolved_call_rate=0.0",
             ]
             fail_run.timeout_ns = DQH_TIMEOUT
             let fail_out = std.sys.Process.run_status(fail_run)?
@@ -136,7 +136,7 @@ test "decompilation quality harness quick mode reports readability metrics and g
             let fgates = fj.field("gates")?
             let saw_failure = false
             while fgates.next_elem()? is .Some(gate) {
-                if gate.field("name")?.as_str()? == "machine_identifier_rate" {
+                if gate.field("name")?.as_str()? == "unresolved_call_rate" {
                     assert gate.field("passed")?.as_bool()? == false
                     saw_failure = true
                 }

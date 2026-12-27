@@ -115,6 +115,22 @@ static const char *dec_xmm_alias_name[16];
 static const RexDwarfType *dec_alias_struct[16];
 static uint8_t dec_alias_width[16];
 static char dec_ret_type[96];
+#define DEC_GEN_MAX_FIELDS 8
+typedef struct {
+    uint32_t off;
+    uint8_t size;
+} DecGenField;
+
+typedef struct {
+    uint8_t valid;
+    uint8_t nfields;
+    char tname[48];
+    DecGenField fields[DEC_GEN_MAX_FIELDS];
+} DecGenStruct;
+
+static DecGenStruct dec_gen_struct[16];
+static uint32_t dec_gen_struct_used;
+
 typedef struct {
     int64_t off;
     int64_t stack_offset;
@@ -585,6 +601,66 @@ static void dec_render_op(Buf *b, const cs_x86_op *op, const cs_insn *insn, int 
     }
 }
 
+static void dec_cond_operand(Buf *b, const char *s)
+{
+    const char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t plen = strlen(p);
+    while (plen && (p[plen - 1] == ' ' || p[plen - 1] == '\t'))
+        plen--;
+    while (plen >= 2 && p[0] == '(' && p[plen - 1] == ')') {
+        int depth = 0, match = -1;
+        for (size_t i = 0; i < plen; ++i) {
+            if (p[i] == '(') depth++;
+            else if (p[i] == ')' && --depth == 0) { match = (int)i; break; }
+        }
+        if (match != (int)plen - 1)
+            break;
+        p++;
+        plen -= 2;
+        while (plen && (p[0] == ' ' || p[0] == '\t')) { p++; plen--; }
+        while (plen && (p[plen - 1] == ' ' || p[plen - 1] == '\t')) plen--;
+    }
+    int depth = 0, wrap = 0;
+    int prev_operand = 0;
+    for (const char *q = p; *q && (size_t)(q - p) < plen; ++q) {
+        char c = *q;
+        if (c == '"' || c == '\'') {
+            char quote = c;
+            for (++q; *q; ++q) {
+                if (*q == '\\' && q[1]) { q++; continue; }
+                if (*q == quote) break;
+            }
+            prev_operand = 1;
+            continue;
+        }
+        if (c == '/' && q[1] == '*') {
+            for (q += 2; q[1] && !(q[0] == '*' && q[1] == '/'); ++q)
+                ;
+            if (q[1]) q++;
+            continue;
+        }
+        if (c == '(' || c == '[') { depth++; prev_operand = 0; continue; }
+        if (c == ')' || c == ']') { if (depth > 0) depth--; prev_operand = 1; continue; }
+        if (depth > 0 || c == ' ' || c == '\t')
+            continue;
+        if (c == '-' && q[1] == '>') { q++; prev_operand = 1; continue; }
+        if (c == '?' || c == '+' || c == '-' || c == '*' || c == '/'
+            || c == '%' || c == '&' || c == '|' || c == '^'
+            || c == '<' || c == '>' || c == '=') {
+            if (prev_operand)
+                wrap = 1;
+            continue;
+        }
+        prev_operand = 1;
+    }
+    if (wrap)
+        buf_ch(b, '(');
+    buf_put(b, p, plen);
+    if (wrap)
+        buf_ch(b, ')');
+}
+
 static int dec_build_cond(const DCond *c, const char *mn, Buf *b)
 {
     if (!c->valid) {
@@ -636,9 +712,9 @@ static int dec_build_cond(const DCond *c, const char *mn, Buf *b)
             return 1;
         }
         if (eq) {
-            buf_lit(b, "("); buf_lit(b, l); buf_lit(b, ") == ("); buf_lit(b, r); buf_ch(b, ')');
+            dec_cond_operand(b, l); buf_lit(b, " == "); dec_cond_operand(b, r);
         } else if (ne) {
-            buf_lit(b, "("); buf_lit(b, l); buf_lit(b, ") != ("); buf_lit(b, r); buf_ch(b, ')');
+            dec_cond_operand(b, l); buf_lit(b, " != "); dec_cond_operand(b, r);
         } else if (slt) {
             buf_lit(b, "(i64)("); buf_lit(b, l); buf_lit(b, ") < (i64)("); buf_lit(b, r); buf_ch(b, ')');
         } else if (sle) {
@@ -671,8 +747,8 @@ static int dec_build_cond(const DCond *c, const char *mn, Buf *b)
         if (sign) { buf_lit(b, "(i64)(("); buf_lit(b, l); buf_lit(b, ") & ("); buf_lit(b, r); buf_lit(b, ")) < 0"); return 1; }
         if (nosign) { buf_lit(b, "(i64)(("); buf_lit(b, l); buf_lit(b, ") & ("); buf_lit(b, r); buf_lit(b, ")) >= 0"); return 1; }
     } else {
-        if (eq) { buf_lit(b, "("); buf_lit(b, l); buf_lit(b, ") == 0"); return 1; }
-        if (ne) { buf_lit(b, "("); buf_lit(b, l); buf_lit(b, ") != 0"); return 1; }
+        if (eq) { dec_cond_operand(b, l); buf_lit(b, " == 0"); return 1; }
+        if (ne) { dec_cond_operand(b, l); buf_lit(b, " != 0"); return 1; }
         if (sign) { buf_lit(b, "(i64)("); buf_lit(b, l); buf_lit(b, ") < 0"); return 1; }
         if (nosign) { buf_lit(b, "(i64)("); buf_lit(b, l); buf_lit(b, ") >= 0"); return 1; }
         if (slt) { buf_lit(b, "(i64)("); buf_lit(b, l); buf_lit(b, ") < 0"); return 1; }
@@ -1059,6 +1135,8 @@ typedef struct {
 typedef struct {
     uint64_t addr;
     uint8_t nargs;
+    uint8_t kind;   /* 1 = tail alias, 2 = direct local call */
+    uint8_t ret;
 } DecFuncProto;
 
 typedef struct {
@@ -1100,6 +1178,11 @@ typedef struct {
     uint16_t promoted;
     uint16_t preg[16];
     uint16_t preg_init[16];
+    char preg_name[16][16];
+    uint8_t reg_alias_for[16];
+    char reg_alias_name[16][16];
+    uint8_t reg_alias_width[16];
+    uint16_t vname_next;
     uint16_t def_mask;
     DecJoin joins[DEC_MAX_JOINS];
     uint16_t njoins;
@@ -1187,7 +1270,29 @@ static void dec_note_func_proto(DecCtx *cx, uint64_t addr, unsigned nargs)
         if (cx->protos[i].addr == addr)
             return;
     cx->protos[cx->nprotos++] = (DecFuncProto){
-        .addr = addr, .nargs = (uint8_t)(nargs > 6 ? 6 : nargs)
+        .addr = addr, .nargs = (uint8_t)(nargs > 6 ? 6 : nargs),
+        .kind = 1
+    };
+}
+
+static void dec_note_direct_proto(DecCtx *cx, uint64_t addr, unsigned nargs,
+                                  uint8_t ret)
+{
+    if (!cx || !addr)
+        return;
+    for (size_t i = 0; i < cx->nprotos; ++i)
+        if (cx->protos[i].addr == addr) {
+            if (cx->protos[i].kind == 1)
+                return; /* tail alias already declares this target */
+            if (nargs > cx->protos[i].nargs)
+                cx->protos[i].nargs = (uint8_t)(nargs > 6 ? 6 : nargs);
+            return;
+        }
+    if (cx->nprotos >= DEC_MAX_PROTOS)
+        return;
+    cx->protos[cx->nprotos++] = (DecFuncProto){
+        .addr = addr, .nargs = (uint8_t)(nargs > 6 ? 6 : nargs),
+        .kind = 2, .ret = ret
     };
 }
 
@@ -1765,6 +1870,36 @@ static void dec_put_reg_width(Buf *b, int reg, unsigned width)
         buf_lit(b, dec_canon_reg_names[reg]);
 }
 
+/* Deterministic readable names for unpropagated machine registers. ABI
+   argument names remain available for parameters, while intermediate values
+   get stable vN identifiers and a matching declaration. */
+static void dec_put_readable_reg(DecCtx *cx, Buf *b, int reg, unsigned width)
+{
+    if (reg < 0 || reg >= 16) {
+        buf_lit(b, "reg");
+        return;
+    }
+    if (!cx || reg == 6 || reg == 7) {
+        dec_put_reg_width(b, reg, width);
+        return;
+    }
+    int slot = cx->reg_alias_for[reg];
+    if (slot == 0xff) {
+        if (cx->vname_next >= 16) {
+            dec_put_reg_width(b, reg, width);
+            return;
+        }
+        slot = cx->vname_next++;
+        cx->reg_alias_for[reg] = (uint8_t)slot;
+        snprintf(cx->reg_alias_name[slot], sizeof cx->reg_alias_name[slot],
+                 "v%d", slot);
+        cx->reg_alias_width[slot] = 0;
+    }
+    if (width > cx->reg_alias_width[slot])
+        cx->reg_alias_width[slot] = (uint8_t)width;
+    buf_lit(b, cx->reg_alias_name[slot]);
+}
+
 static void dec_emit_string_literal_ex(Buf *b, const char *s, size_t len,
                                        int wide, uint64_t va)
 {
@@ -1951,24 +2086,30 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
             cx->live_unknown_values++;
         if (n->reg < 16 && (dec_signature_param_mask & (1u << n->reg)))
             dec_put_reg_width(out, n->reg, n->width);
-        else if (n->reg < 16)
-            dec_put_pseudo_reg(out, n->reg);
+        else
+            dec_put_readable_reg(cx, out, n->reg, n->width);
+        break;
+    case DEX_PREG: {
+        int pc = n->reg & 15;
+        if (cx && cx->preg_name[pc][0])
+            buf_lit(out, cx->preg_name[pc]);
+        else if (cx && cx->reg_alias_name[pc][0])
+            buf_lit(out, cx->reg_alias_name[pc]);
+        else {
+            buf_lit(out, "v");
+            buf_dec(out, (uint64_t)pc);
+        }
+        break;
+    }
+    case DEX_ARG:
+        if (n->text && n->text_len)
+            buf_put(out, n->text, n->text_len);
+        else if (n->arg_reg < 16
+                 && !(dec_signature_param_mask & (1u << n->arg_reg))
+                 && !dec_alias_name[n->arg_reg])
+            dec_put_readable_reg(cx, out, n->arg_reg, n->width);
         else
             dec_put_reg_width(out, n->reg, n->width);
-        break;
-    case DEX_PREG:
-        dec_put_pseudo_reg_kind(out, n->reg & 15, DEC_PSEUDO_PROMOTED);
-        break;
-    case DEX_ARG:
-        if (n->arg_reg < 16
-            && !(dec_signature_param_mask & (1u << n->arg_reg))
-            && !dec_alias_name[n->arg_reg]) {
-            dec_put_pseudo_reg(out, n->arg_reg);
-        } else if (n->text && n->text_len) {
-            buf_put(out, n->text, n->text_len);
-        } else {
-            dec_put_reg_width(out, n->reg, n->width);
-        }
         break;
     case DEX_LOCAL: {
         int base_slot = -1;
@@ -2172,6 +2313,42 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
                     break;
                 }
             }
+            if (ar >= 0 && ar < 16 && dec_gen_struct[ar].valid && disp >= 0) {
+                const DecGenStruct *gs = &dec_gen_struct[ar];
+                int handled = 0;
+                for (int fi = 0; fi < gs->nfields; ++fi) {
+                    if (gs->fields[fi].off != (uint32_t)disp)
+                        continue;
+                    unsigned fw = (unsigned)gs->fields[fi].size * 8u;
+                    int field_cast = fw && n->width && fw > n->width;
+                    if (field_cast) {
+                        buf_lit(out, "(i");
+                        buf_dec(out, n->width);
+                        buf_lit(out, ")(");
+                    }
+                    dec_expr_emit_prec(cx, out, base, 8, depth + 1);
+                    buf_lit(out, "->field_");
+                    buf_dec(out, (uint64_t)disp);
+                    if (field_cast)
+                        buf_ch(out, ')');
+                    handled = 1;
+                    break;
+                }
+                if (handled)
+                    break;
+            }
+        }
+        if (index && base && disp == 0 && scale > 1
+            && n->width && scale * 8 == (int)n->width
+            && cx->nodes[base].kind == DEX_ARG) {
+            buf_lit(out, "((");
+            dec_put_type(out, (unsigned)(n->width / 8));
+            buf_lit(out, "*)");
+            dec_expr_emit_prec(cx, out, base, 0, depth + 1);
+            buf_lit(out, ")[");
+            dec_expr_emit_prec(cx, out, index, 0, depth + 1);
+            buf_ch(out, ']');
+            break;
         }
         buf_lit(out, "*(");
         dec_put_type(out, (unsigned)((n->width ? n->width : 64) / 8));
@@ -2273,8 +2450,100 @@ enum {
     DTY_W_RECT, DTY_W_PAINTSTRUCT, DTY_W_POINT, DTY_W_MSG, DTY_W_WNDCLASSEXW,
 };
 
+/* Track the Windows scalar/struct typedefs referenced by a PE decompile so
+   each function gets self-contained declarations. */
+static uint32_t dec_win_typedef_mask;
+enum {
+    DWT_BYTE = 1u << 0,
+    DWT_WORD = 1u << 1,
+    DWT_UINT = 1u << 2,
+    DWT_LONG = 1u << 3,
+    DWT_ULONG = 1u << 4,
+    DWT_LONGPTR = 1u << 5,
+    DWT_ULONGPTR = 1u << 6,
+    DWT_HANDLE = 1u << 7,
+    DWT_RECT = 1u << 8,
+    DWT_POINT = 1u << 9,
+    DWT_PAINTSTRUCT = 1u << 10,
+    DWT_MSG = 1u << 11,
+    DWT_WNDCLASSEXW = 1u << 12,
+};
+
+static void dec_note_win_type(uint8_t ty)
+{
+    if (G.image_format != IMAGE_FMT_PE)
+        return;
+    switch (ty) {
+    case DTY_W_BOOL: case DTY_W_LONG: case DTY_W_HRESULT:
+        dec_win_typedef_mask |= DWT_LONG;
+        break;
+    case DTY_W_UINT: case DTY_W_DWORD: case DTY_W_ATOM: case DTY_W_COLORREF:
+        dec_win_typedef_mask |= DWT_UINT;
+        break;
+    case DTY_W_ULONG:
+        dec_win_typedef_mask |= DWT_ULONG;
+        break;
+    case DTY_W_WORD:
+        dec_win_typedef_mask |= DWT_WORD;
+        break;
+    case DTY_W_BYTE:
+        dec_win_typedef_mask |= DWT_BYTE;
+        break;
+    case DTY_W_LONG_PTR: case DTY_W_LRESULT: case DTY_W_LPARAM:
+        dec_win_typedef_mask |= DWT_LONGPTR;
+        break;
+    case DTY_W_ULONG_PTR: case DTY_W_SIZE_T: case DTY_W_WPARAM:
+        dec_win_typedef_mask |= DWT_ULONGPTR;
+        break;
+    case DTY_W_LPDWORD:
+        dec_win_typedef_mask |= DWT_UINT;
+        break;
+    case DTY_W_LPRECT:
+        dec_win_typedef_mask |= DWT_LONG | DWT_RECT;
+        break;
+    case DTY_W_LPPAINTSTRUCT:
+        dec_win_typedef_mask |= DWT_BYTE | DWT_LONG | DWT_HANDLE
+                              | DWT_RECT | DWT_PAINTSTRUCT;
+        break;
+    case DTY_W_LPMSG:
+        dec_win_typedef_mask |= DWT_UINT | DWT_LONGPTR | DWT_ULONGPTR
+                              | DWT_HANDLE | DWT_POINT | DWT_MSG;
+        break;
+    case DTY_W_LPWNDCLASSEXW:
+        dec_win_typedef_mask |= DWT_UINT | DWT_HANDLE | DWT_WNDCLASSEXW;
+        break;
+    case DTY_W_LPPOINT:
+        dec_win_typedef_mask |= DWT_LONG | DWT_POINT;
+        break;
+    case DTY_W_RECT:
+        dec_win_typedef_mask |= DWT_LONG | DWT_RECT;
+        break;
+    case DTY_W_POINT:
+        dec_win_typedef_mask |= DWT_LONG | DWT_POINT;
+        break;
+    case DTY_W_PAINTSTRUCT:
+        dec_win_typedef_mask |= DWT_BYTE | DWT_LONG | DWT_HANDLE
+                              | DWT_RECT | DWT_PAINTSTRUCT;
+        break;
+    case DTY_W_MSG:
+        dec_win_typedef_mask |= DWT_UINT | DWT_LONGPTR | DWT_ULONGPTR
+                              | DWT_HANDLE | DWT_POINT | DWT_MSG;
+        break;
+    case DTY_W_WNDCLASSEXW:
+        dec_win_typedef_mask |= DWT_UINT | DWT_HANDLE | DWT_WNDCLASSEXW;
+        break;
+    default:
+        if (ty >= DTY_W_HWND && ty <= DTY_W_HPEN)
+            dec_win_typedef_mask |= DWT_HANDLE;
+        else if (ty >= DTY_W_LPVOID && ty <= DTY_W_FARPROC)
+            dec_win_typedef_mask |= DWT_HANDLE;
+        break;
+    }
+}
+
 static const char *dec_ty_name(uint8_t ty)
 {
+    dec_note_win_type(ty);
     switch (ty) {
     case DTY_U8: return "u8";
     case DTY_U16: return "u16";
@@ -3360,16 +3629,18 @@ static int dec_call_arity(DecCtx *cx, const DecState *s, int direct,
         if (source_out) *source_out = DEC_ARITY_KNOWN;
     } else {
         if (source_out) *source_out = DEC_ARITY_ABI;
-        if (direct && target && argc > 0) {
+        if (direct && target) {
             /* PLT/import stubs forward arguments without touching them; scanning
                the stub body would report zero live argument registers and erase
-               real call arguments. Only trim against a real local function body. */
+               real call arguments. Only use a real local function body. The
+               callee scan also recovers arguments forwarded unchanged from the
+               caller's own incoming registers, where arg_written is still zero. */
             const uint8_t *pnm = NULL;
             size_t pnl = 0;
             int is_plt = plt_name_for_va(target, NULL, NULL, &pnm, &pnl);
             if (!is_plt && !dec_thin_wrapper(target, 0)) {
                 int callee_n = dec_callee_arg_count(cx, target);
-                if (callee_n >= 0 && callee_n < argc) {
+                if (callee_n >= 0 && callee_n != argc) {
                     argc = callee_n;
                     if (source_out) *source_out = DEC_ARITY_HEURISTIC;
                 }
@@ -3500,6 +3771,8 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
         const DecKnownSig *cs = dec_known_sig(nm, nl);
         if (cs) call_ty = cs->ret;
     }
+    if (cx && render && direct && !iname && !nm && target)
+        dec_note_direct_proto(cx, target, (unsigned)argc, call_ty);
     if (cx && render) {
         cx->n_calls++;
         if (arity_src == DEC_ARITY_HEURISTIC) {
@@ -3620,7 +3893,7 @@ static void dec_emit_lvalue(DecCtx *cx, const DecState *s, Buf *out,
         if (c >= 0 && (dec_signature_param_mask & (1u << c)))
             dec_put_reg_width(out, c, width_bits ? width_bits : 64);
         else if (c >= 0)
-            dec_put_pseudo_reg(out, c);
+            dec_put_readable_reg(cx, out, c, width_bits ? width_bits : 64);
         else
             buf_lit(out, "?");
         return;
@@ -3981,14 +4254,14 @@ static void dec_put_return(Buf *line, DecCtx *cx, const DecState *s)
         buf_lit(line, " (");
         buf_lit(line, dec_ret_type);
         buf_lit(line, ")");
-        dec_put_pseudo_reg(line, 0);
+        dec_put_readable_reg(cx, line, 0, cx && cx->ret_width ? cx->ret_width : 64);
         buf_ch(line, ';');
     } else if ((dec_ret_type[0] && !strcmp(dec_ret_type, "void"))
                || !(cx && (cx->def_mask & 1u))) {
         buf_ch(line, ';');
     } else {
         buf_ch(line, ' ');
-        dec_put_pseudo_reg(line, 0);
+        dec_put_readable_reg(cx, line, 0, cx && cx->ret_width ? cx->ret_width : 64);
         buf_ch(line, ';');
     }
 }
@@ -4360,7 +4633,10 @@ static void dec_step_insn(DecCtx *cx, DecState *s, const cs_insn *ci,
         s->reg[3] = DEC_UNKNOWN;
         if (render) {
             Buf line = {0};
-            buf_lit(&line, "rdx = (i64)rax < 0 ? -1 : 0;");
+            dec_put_readable_reg(cx, &line, 3, 64);
+            buf_lit(&line, " = (i64)");
+            dec_put_readable_reg(cx, &line, 0, 64);
+            buf_lit(&line, " < 0 ? -1 : 0;");
             dec_emit_buf_line(ri->va, &line);
             free(line.data);
         }
@@ -6978,9 +7254,13 @@ static void dec_ctx_promote_init(DecCtx *cx)
         }
     }
     cx->promoted = mask;
+    int vn = 0;
     for (int c = 0; c < 16; ++c)
-        if (mask & (1u << c))
+        if (mask & (1u << c)) {
             cx->preg[c] = dec_make_preg(cx, c);
+            snprintf(cx->preg_name[c], sizeof cx->preg_name[c], "v%d", vn++);
+        }
+    cx->vname_next = (uint8_t)vn;
     if (cx->failed)
         cx->promoted = 0;
 }
@@ -7286,6 +7566,7 @@ static DecCtx *dec_ctx_prepare(const CFG *cfg, uint64_t func_addr,
     cx->cfg = cfg;
     cx->func_addr = func_addr;
     cx->ret_width = ret_width;
+    memset(cx->reg_alias_for, 0xff, sizeof cx->reg_alias_for);
     cx->nodes = calloc(DEC_POOL_MAX, sizeof *cx->nodes);
     cx->ht = calloc(DEC_HASH_CAP, sizeof *cx->ht);
     cx->entry = calloc(nb, sizeof *cx->entry);
@@ -7342,6 +7623,9 @@ static DecCtx *dec_ctx_prepare(const CFG *cfg, uint64_t func_addr,
     dec_state_init_unknown(&st);
     for (int ai = 0; ai < dec_arg_count; ++ai) {
         int c = dec_arg_regs[ai];
+        if (!(dec_signature_param_mask & (1u << c))
+            && !dec_alias_name[c] && !dec_alias_width[c])
+            continue;
         unsigned w = dec_alias_width[c] ? dec_alias_width[c] : 64;
         uint16_t id = dec_make_arg(cx, c, w);
         if (id)
@@ -7450,6 +7734,57 @@ static void dec_render_step(DecCtx *cx, DecState *s, const cs_insn *ci,
     }
 }
 
+/* x86 flags survive across simple moves and block boundaries. When a block
+   starts with a conditional jump whose compare lives in its unique fallthrough
+   predecessor, seed the condition so the branch renders as a real expression
+   instead of flags_jcc(). */
+static void dec_inherit_block_cond(const CFG *cfg, int bi, DecState *env,
+                                   DCond *cond, DecCtx *cx)
+{
+    if (!cfg || !env || !cond || !cx || bi <= 0 || (size_t)bi >= cfg->nblocks)
+        return;
+    const RBlock *cur = &cfg->blocks[bi];
+    const RBlock *pb = &cfg->blocks[bi - 1];
+    if (!pb->insn_count || !cur->insn_count)
+        return;
+    const RInsn *plast = &cfg->insns[pb->first_insn + pb->insn_count - 1];
+    if (plast->mnemonic[0] != 'j' || !strcmp(plast->mnemonic, "jmp"))
+        return;
+    if (plast->va + plast->size != cur->start)
+        return;
+    int preds = 0;
+    for (size_t p = 0; p < cfg->nblocks; ++p) {
+        int succ[260];
+        int ns = dec_block_succs(cfg, (int)p, succ, 260);
+        for (int k = 0; k < ns; ++k)
+            if (succ[k] == bi) { preds++; break; }
+    }
+    if (preds != 1)
+        return;
+    int limit = (int)pb->insn_count - 1;
+    int low = limit - 8 > 0 ? limit - 8 : 0;
+    for (int k = limit - 1; k >= low; --k) {
+        const RInsn *ri = &cfg->insns[pb->first_insn + (uint32_t)k];
+        const char *mn = ri->mnemonic;
+        if (!strcmp(mn, "mov") || !strcmp(mn, "movabs") || !strcmp(mn, "lea")
+            || !strcmp(mn, "movzx") || !strcmp(mn, "movsx")
+            || !strcmp(mn, "movsxd") || !strcmp(mn, "push")
+            || !strcmp(mn, "pop") || !strcmp(mn, "nop")
+            || !strncmp(mn, "endbr", 5) || !strncmp(mn, "nop", 3))
+            continue;
+        const uint8_t *cp = ri->bytes;
+        size_t clen = ri->size;
+        uint64_t a = ri->va;
+        if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+            return;
+        if (dec_is_cmp_or_test(G.cfg_insn)) {
+            dec_capture_cond(cx, env, G.cfg_insn, cond, 1);
+            return;
+        }
+        return;
+    }
+}
+
 static void dec_render_block(const CFG *cfg, const RBlock *block,
                              DecBlockRender *br, DecCtx *cx)
 {
@@ -7471,6 +7806,7 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
     for (uint16_t j = 0; j < cx->njoins; ++j)
         if (cx->joins[j].block == bi)
             env.reg[cx->joins[j].reg] = cx->joins[j].node;
+    dec_inherit_block_cond(cfg, bi, &env, &cond, cx);
     const RJumpTable *block_jt = NULL;
     for (size_t j = 0; j < cfg->njtables; ++j)
         if (cfg->jtables[j].from == block->start) {
@@ -9406,10 +9742,97 @@ static void dec_collect_register_decls(char ***arr, size_t *n, size_t *cap)
     }
 }
 
+/* Generated temporary names: legacy address-bearing call temps and the
+   readable vN names assigned by the naming pass. */
+static int dec_name_is_temp(const char *s, size_t len)
+{
+    if (!s || !len)
+        return 0;
+    if (len >= 6 && !strncmp(s, "tmp_0x", 6))
+        return 1;
+    if (s[0] != 'v' || len < 2 || len > 15)
+        return 0;
+    for (size_t i = 1; i < len; ++i)
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    return 1;
+}
+
 /* Hoist materialized call temporaries to function scope and prepend local
    declarations. C99 scoping would otherwise hide loop/branch temporaries
    that feed values after the block; the original compiler kept them in
    function-scope locals/registers. */
+static void dec_add_literal_decl(char ***arr, size_t *n, size_t *cap,
+                                 const char *text)
+{
+    if (!text)
+        return;
+    size_t len = strlen(text);
+    char *copy = malloc(len + 1);
+    if (!copy)
+        return;
+    memcpy(copy, text, len + 1);
+    if (!dec_append_decl(arr, n, cap, copy))
+        free(copy);
+}
+
+static void dec_emit_win_typedefs(char ***arr, size_t *n, size_t *cap)
+{
+    if (G.image_format != IMAGE_FMT_PE || !dec_win_typedef_mask)
+        return;
+    uint32_t m = dec_win_typedef_mask;
+    if (m & DWT_BYTE)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef unsigned char BYTE;");
+    if (m & DWT_WORD)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef unsigned short WORD;");
+    if (m & DWT_UINT)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef unsigned int DWORD, UINT, ATOM, COLORREF;");
+    if (m & DWT_LONG)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef int BOOL, LONG, HRESULT;");
+    if (m & DWT_ULONG)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef unsigned int ULONG;");
+    if (m & DWT_LONGPTR)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef long long LONG_PTR, LRESULT, LPARAM;");
+    if (m & DWT_ULONGPTR)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef unsigned long long ULONG_PTR, SIZE_T, WPARAM;");
+    if (m & DWT_HANDLE)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef void* HWND, HDC, HMENU, HINSTANCE, HMODULE, HANDLE, "
+            "HICON, HCURSOR, HBRUSH, HFONT, HGDIOBJ, HKEY, HMONITOR, "
+            "HBITMAP, HPEN, LPVOID, LPCWSTR, LPWSTR, LPCSTR, LPSTR, "
+            "WNDPROC, FARPROC;");
+    if (m & DWT_RECT)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef struct { LONG left; LONG top; LONG right; "
+            "LONG bottom; } RECT;");
+    if (m & DWT_POINT)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef struct { LONG x; LONG y; } POINT;");
+    if (m & DWT_PAINTSTRUCT)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; "
+            "BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; } "
+            "PAINTSTRUCT;");
+    if (m & DWT_MSG)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef struct { HWND hwnd; UINT message; WPARAM wParam; "
+            "LPARAM lParam; DWORD time; POINT pt; DWORD lPrivate; } MSG;");
+    if (m & DWT_WNDCLASSEXW)
+        dec_add_literal_decl(arr, n, cap,
+            "typedef struct { UINT cbSize; UINT style; WNDPROC lpfnWndProc; "
+            "int cbClsExtra; int cbWndExtra; HINSTANCE hInstance; "
+            "HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; "
+            "LPCWSTR lpszMenuName; LPCWSTR lpszClassName; "
+            "HICON hIconSm; } WNDCLASSEXW;");
+}
+
 static void dec_prepend_local_decls(DecCtx *cx)
 {
     if (!cx || !s_lines)
@@ -9457,11 +9880,19 @@ static void dec_prepend_local_decls(DecCtx *cx)
         if (!eq)
             continue;
         char *name = l->text + pre;
-        if (strncmp(name, "tmp_0x", 6) != 0)
-            continue;
         size_t nlen = (size_t)(eq - name);
-        if (nlen == 0 || nlen > 64)
+        if (nlen == 0 || nlen > 64 || (name[0] >= '0' && name[0] <= '9'))
             continue;
+        int simple_name = 1;
+        for (size_t ni = 0; ni < nlen; ++ni)
+            if (!dec_is_ident_char((unsigned char)name[ni])) {
+                simple_name = 0;
+                break;
+            }
+        if (!simple_name)
+            continue;
+        if (l->indent == 0)
+            continue; /* keep top-level initialization inline */
         size_t tlen = (size_t)(name - l->text) - 1;
         char *decl = malloc(tlen + 1 + nlen + 2);
         if (!decl)
@@ -9491,12 +9922,28 @@ static void dec_prepend_local_decls(DecCtx *cx)
         l->text = nt;
     }
     dec_collect_register_decls(&extra, &nextra, &capextra);
-    for (int slot = 0; slot < dec_pseudo_reg_count; ++slot) {
-        if (!dec_pseudo_slot_used[slot])
+    for (int c = 0; c < 16; ++c) {
+        if (!(cx->promoted & (1u << c)) || !cx->preg_name[c][0])
             continue;
         Buf decl = {0};
-        buf_lit(&decl, "u64 v");
-        buf_dec(&decl, (uint64_t)slot);
+        buf_lit(&decl, "u64 ");
+        buf_lit(&decl, cx->preg_name[c]);
+        buf_lit(&decl, ";");
+        buf_ch(&decl, 0);
+        if (decl.failed)
+            free(decl.data);
+        else
+            dec_append_decl(&extra, &nextra, &capextra, (char *)decl.data);
+    }
+    for (int slot = 0; slot < 16; ++slot) {
+        if (!cx->reg_alias_name[slot][0])
+            continue;
+        unsigned w = cx->reg_alias_width[slot];
+        const char *ty = w >= 64 ? "u64" : w >= 32 ? "u32" : w >= 16 ? "u16" : "u8";
+        Buf decl = {0};
+        buf_lit(&decl, ty);
+        buf_ch(&decl, ' ');
+        buf_lit(&decl, cx->reg_alias_name[slot]);
         buf_lit(&decl, ";");
         buf_ch(&decl, 0);
         if (decl.failed)
@@ -9509,7 +9956,7 @@ static void dec_prepend_local_decls(DecCtx *cx)
         if (!g->valid || !g->width)
             continue;
         Buf decl = {0};
-        buf_lit(&decl, "__attribute__((visibility(\"hidden\"))) extern ");
+        buf_lit(&decl, "extern ");
         dec_put_type(&decl, g->width);
         char gname[40];
         snprintf(gname, sizeof gname, " g_%llx",
@@ -9527,9 +9974,9 @@ static void dec_prepend_local_decls(DecCtx *cx)
         char fname[40];
         snprintf(fname, sizeof fname, "sub_%llx",
                  (unsigned long long)cx->func_ptrs[fi].addr);
-        buf_lit(&decl, "__attribute__((visibility(\"hidden\"))) extern u64 ");
+        buf_lit(&decl, "extern u64 ");
         buf_lit(&decl, fname);
-        buf_lit(&decl, "();");
+        buf_lit(&decl, "(void);");
         buf_ch(&decl, 0);
         if (decl.failed)
             free(decl.data);
@@ -9538,38 +9985,95 @@ static void dec_prepend_local_decls(DecCtx *cx)
     }
     for (size_t pi = 0; pi < cx->nprotos; ++pi) {
         Buf decl = {0};
-        char alias[48], sym[40];
-        snprintf(alias, sizeof alias, "__rex_sub_%llx",
-                 (unsigned long long)cx->protos[pi].addr);
+        char sym[40];
         snprintf(sym, sizeof sym, "sub_%llx",
                  (unsigned long long)cx->protos[pi].addr);
-        buf_lit(&decl, "__attribute__((visibility(\"hidden\"))) extern u64 ");
-        buf_lit(&decl, alias);
-        buf_ch(&decl, '(');
-        if (cx->protos[pi].nargs == 0)
-            buf_lit(&decl, "void");
-        for (unsigned k = 0; k < cx->protos[pi].nargs; ++k) {
-            if (k) buf_lit(&decl, ", ");
-            buf_lit(&decl, "u64");
+        const DecFuncProto *pr = &cx->protos[pi];
+        const char *rt = "u64";
+        if (pr->kind == 2 && pr->ret && dec_ty_name(pr->ret)[0])
+            rt = dec_ty_name(pr->ret);
+        if (pr->kind == 1) {
+            char alias[48];
+            snprintf(alias, sizeof alias, "__rex_sub_%llx",
+                     (unsigned long long)pr->addr);
+            buf_lit(&decl, "extern u64 ");
+            buf_lit(&decl, alias);
+            buf_ch(&decl, '(');
+            if (pr->nargs == 0)
+                buf_lit(&decl, "void");
+            for (unsigned k = 0; k < pr->nargs; ++k) {
+                if (k) buf_lit(&decl, ", ");
+                buf_lit(&decl, "u64");
+            }
+            buf_lit(&decl, ") __asm__(\"");
+            buf_lit(&decl, sym);
+            buf_lit(&decl, "\");");
+        } else {
+            buf_lit(&decl, "extern ");
+            buf_lit(&decl, rt);
+            buf_ch(&decl, ' ');
+            buf_lit(&decl, sym);
+            buf_ch(&decl, '(');
+            if (pr->nargs == 0)
+                buf_lit(&decl, "void");
+            for (unsigned k = 0; k < pr->nargs; ++k) {
+                if (k) buf_lit(&decl, ", ");
+                buf_lit(&decl, "u64");
+            }
+            buf_lit(&decl, ");");
         }
-        buf_lit(&decl, ") __asm__(\"");
-        buf_lit(&decl, sym);
-        buf_lit(&decl, "\");");
         buf_ch(&decl, 0);
         if (decl.failed)
             free(decl.data);
         else
             dec_append_decl(&extra, &nextra, &capextra, (char *)decl.data);
     }
+    if (G.image_format == IMAGE_FMT_PE) {
+        for (size_t i = 0; i < dec_nlocals; ++i) {
+            if (!cx->local_used[i])
+                continue;
+            uint8_t lcty = dec_ty_local_final((int)i);
+            if (lcty)
+                dec_note_win_type(lcty);
+        }
+    }
+    char **pre = NULL;
+    size_t npre = 0, cappe = 0;
+    for (int c = 0; c < 16; ++c) {
+        if (!(dec_gen_struct_used & (1u << c)) || !dec_gen_struct[c].valid)
+            continue;
+        const DecGenStruct *gs = &dec_gen_struct[c];
+        Buf td = {0};
+        buf_lit(&td, "typedef struct { ");
+        for (int fi = 0; fi < gs->nfields; ++fi) {
+            const char *ft = gs->fields[fi].size == 1 ? "u8"
+                           : gs->fields[fi].size == 2 ? "u16"
+                           : gs->fields[fi].size == 4 ? "u32" : "u64";
+            buf_lit(&td, ft);
+            buf_lit(&td, " field_");
+            buf_dec(&td, (uint64_t)gs->fields[fi].off);
+            buf_lit(&td, "; ");
+        }
+        buf_lit(&td, "} ");
+        buf_lit(&td, gs->tname);
+        buf_lit(&td, ";");
+        buf_ch(&td, 0);
+        if (td.failed)
+            free(td.data);
+        else
+            dec_append_decl(&pre, &npre, &cappe, (char *)td.data);
+    }
+    dec_emit_win_typedefs(&pre, &npre, &cappe);
     size_t used = 0;
     for (size_t i = 0; i < dec_nlocals; ++i)
         if (cx->local_used[i])
             used++;
-    if (!used && !nextra) {
+    if (!used && !nextra && !npre) {
         free(extra);
+        free(pre);
         return;
     }
-    size_t nd = used + nextra;
+    size_t nd = used + npre + nextra;
     if (s_nlines + nd > s_caplines) {
         size_t nc = s_caplines ? s_caplines : 256;
         while (nc < s_nlines + nd)
@@ -9577,7 +10081,9 @@ static void dec_prepend_local_decls(DecCtx *cx)
         SDecLine *next = realloc(s_lines, nc * sizeof *next);
         if (!next) {
             for (size_t i = 0; i < nextra; ++i) free(extra[i]);
+            for (size_t i = 0; i < npre; ++i) free(pre[i]);
             free(extra);
+            free(pre);
             return;
         }
         s_lines = next;
@@ -9585,6 +10091,17 @@ static void dec_prepend_local_decls(DecCtx *cx)
     }
     memmove(s_lines + nd, s_lines, s_nlines * sizeof *s_lines);
     size_t k = 0;
+    for (size_t i = 0; i < npre; ++i) {
+        s_lines[k++] = (SDecLine){
+            .va = cx->func_addr,
+            .indent = 0,
+            .is_label = 0,
+            .synthetic = 1,
+            .target_va = 0,
+            .text = pre[i],
+        };
+    }
+    free(pre);
     for (size_t i = 0; i < dec_nlocals; ++i) {
         if (!cx->local_used[i])
             continue;
@@ -9630,103 +10147,455 @@ static void dec_prepend_local_decls(DecCtx *cx)
     s_nlines += nd;
 }
 
+/* Text-level temporary cleanup. These passes only consume already-lifted
+   lines; they preserve evaluation order by refusing to move a side-effecting
+   call across another call or non-trivial statement. */
+
+static int dec_text_has_call(const char *t, size_t len)
+{
+    if (!t)
+        return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = t[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            for (++i; i < len; ++i) {
+                if (t[i] == '\\') { i++; continue; }
+                if (t[i] == q) break;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && t[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(t[i] == '*' && t[i + 1] == '/'); ++i)
+                ;
+            i++;
+            continue;
+        }
+        if (c == '(' && i + 1 < len && t[i + 1] == '*') {
+            size_t j = i + 2;
+            int depth = 1;
+            for (; j < len; ++j) {
+                if (t[j] == '(') depth++;
+                else if (t[j] == ')' && --depth == 0) break;
+            }
+            while (j < len && (t[j] == ' ' || t[j] == '\t')) j++;
+            if (j < len && t[j] == '(')
+                return 1;
+            continue;
+        }
+        if (!dec_is_ident_char((unsigned char)c))
+            continue;
+        size_t j = i;
+        while (j < len && dec_is_ident_char((unsigned char)t[j])) j++;
+        size_t n = j - i;
+        if (n >= 1) {
+            static const char *const kw[] = {
+                "if", "while", "for", "switch", "return", "sizeof",
+                "typeof", "_Alignof", "__attribute__", "defined"
+            };
+            int is_kw = 0;
+            for (size_t k = 0; k < sizeof kw / sizeof kw[0]; ++k)
+                if (strlen(kw[k]) == n && !memcmp(kw[k], t + i, n)) {
+                    is_kw = 1;
+                    break;
+                }
+            if (!is_kw) {
+                size_t q = j;
+                while (q < len && (t[q] == ' ' || t[q] == '\t')) q++;
+                if (q < len && t[q] == '(')
+                    return 1;
+            }
+        }
+        i = j - 1;
+    }
+    return 0;
+}
+
+/* True when a complete call expression ends before limit in t. An open
+   enclosing call (e.g. the argument list we are about to inline into) has
+   not executed yet, so it does not count as an earlier side effect. */
+static int dec_text_has_closed_call(const char *t, size_t limit)
+{
+    if (!t)
+        return 0;
+    size_t len = limit ? limit : strlen(t);
+    int depth = 0;
+    int call_depth[32];
+    int ncalls = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = t[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            for (++i; i < len; ++i) {
+                if (t[i] == '\\') { i++; continue; }
+                if (t[i] == q) break;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && t[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(t[i] == '*' && t[i + 1] == '/'); ++i)
+                ;
+            i++;
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+            size_t q = i;
+            while (q > 0 && (t[q - 1] == ' ' || t[q - 1] == '\t')) q--;
+            int is_call = 0;
+            if (q > 0 && dec_is_ident_char((unsigned char)t[q - 1])) {
+                size_t s = q;
+                while (s > 0 && dec_is_ident_char((unsigned char)t[s - 1])) s--;
+                size_t n = q - s;
+                static const char *const kw[] = {
+                    "if", "while", "for", "switch", "return", "sizeof",
+                    "typeof", "_Alignof", "__attribute__", "defined"
+                };
+                is_call = 1;
+                for (size_t k = 0; k < sizeof kw / sizeof kw[0]; ++k)
+                    if (strlen(kw[k]) == n && !memcmp(kw[k], t + s, n)) {
+                        is_call = 0;
+                        break;
+                    }
+            }
+            if (is_call && ncalls < 32)
+                call_depth[ncalls++] = depth;
+            continue;
+        }
+        if (c == ')') {
+            if (ncalls > 0 && call_depth[ncalls - 1] == depth)
+                return 1;
+            if (depth > 0) depth--;
+        }
+    }
+    return 0;
+}
+
+static size_t dec_count_ident_in(const char *t, size_t len, const char *name,
+                                 size_t nlen, size_t *first_pos)
+{
+    size_t count = 0;
+    if (!t || !name || !nlen)
+        return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = t[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            for (++i; i < len; ++i) {
+                if (t[i] == '\\') { i++; continue; }
+                if (t[i] == q) break;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && t[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(t[i] == '*' && t[i + 1] == '/'); ++i)
+                ;
+            i++;
+            continue;
+        }
+        if (!dec_is_ident_char((unsigned char)c))
+            continue;
+        size_t j = i;
+        while (j < len && dec_is_ident_char((unsigned char)t[j])) j++;
+        int member = (i > 0 && t[i - 1] == '.')
+                  || (i >= 2 && t[i - 2] == '-' && t[i - 1] == '>');
+        if (!member && j - i == nlen && !memcmp(t + i, name, nlen)) {
+            if (count == 0 && first_pos)
+                *first_pos = i;
+            count++;
+        }
+        i = j - 1;
+    }
+    return count;
+}
+
+static int dec_replace_ident(char **text, const char *name, size_t nlen,
+                             const char *repl, size_t rlen)
+{
+    if (!text || !*text || !name || !nlen || !repl)
+        return 0;
+    const char *t = *text;
+    size_t len = strlen(t);
+    size_t count = 0, first = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = t[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            for (++i; i < len; ++i) {
+                if (t[i] == '\\') { i++; continue; }
+                if (t[i] == q) break;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && t[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(t[i] == '*' && t[i + 1] == '/'); ++i)
+                ;
+            i++;
+            continue;
+        }
+        if (!dec_is_ident_char((unsigned char)c))
+            continue;
+        size_t j = i;
+        while (j < len && dec_is_ident_char((unsigned char)t[j])) j++;
+        if (j - i == nlen && !memcmp(t + i, name, nlen)) {
+            if (!count)
+                first = i;
+            count++;
+        }
+        i = j - 1;
+    }
+    if (!count)
+        return 0;
+    size_t out_len = len + count * (rlen - nlen);
+    char *nt = malloc(out_len + 1);
+    if (!nt)
+        return 0;
+    size_t w = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = t[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            nt[w++] = c;
+            for (++i; i < len; ++i) {
+                nt[w++] = t[i];
+                if (t[i] == '\\' && i + 1 < len) {
+                    nt[w++] = t[++i];
+                    continue;
+                }
+                if (t[i] == q) break;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && t[i + 1] == '*') {
+            nt[w++] = t[i++];
+            nt[w++] = t[i];
+            for (; i + 1 < len && !(t[i] == '*' && t[i + 1] == '/'); ++i)
+                nt[w++] = t[i];
+            if (i + 1 < len) {
+                nt[w++] = t[i];
+                nt[w++] = t[++i];
+            }
+            continue;
+        }
+        if (dec_is_ident_char((unsigned char)c)) {
+            size_t j = i;
+            while (j < len && dec_is_ident_char((unsigned char)t[j])) j++;
+            int member = (i > 0 && t[i - 1] == '.')
+                      || (i >= 2 && t[i - 2] == '-' && t[i - 1] == '>');
+            if (!member && j - i == nlen && !memcmp(t + i, name, nlen)) {
+                memcpy(nt + w, repl, rlen);
+                w += rlen;
+            } else {
+                memcpy(nt + w, t + i, j - i);
+                w += j - i;
+            }
+            i = j - 1;
+            continue;
+        }
+        nt[w++] = c;
+    }
+    nt[w] = 0;
+    free(*text);
+    *text = nt;
+    (void)first;
+    return 1;
+}
+
+static int dec_parse_temp_def(const char *text, size_t *name_off,
+                              size_t *name_len, size_t *rhs_off,
+                              size_t *rhs_len)
+{
+    if (!text)
+        return 0;
+    int pre = dec_is_type_prefix(text);
+    if (pre <= 0)
+        return 0;
+    size_t len = strlen(text);
+    if (len < (size_t)pre + 4 || text[len - 1] != ';')
+        return 0;
+    const char *name = text + pre;
+    const char *eq = strstr(name, " = ");
+    if (!eq || eq <= name)
+        return 0;
+    size_t nl = (size_t)(eq - name);
+    if (nl > 64 || !dec_name_is_temp(name, nl))
+        return 0;
+    for (size_t i = 0; i < nl; ++i)
+        if (!dec_is_ident_char((unsigned char)name[i]))
+            return 0;
+    *name_off = (size_t)(name - text);
+    *name_len = nl;
+    *rhs_off = (size_t)(eq + 3 - text);
+    *rhs_len = len - *rhs_off - 1;
+    return 1;
+}
+
+static int dec_rhs_needs_parens(const char *rhs, size_t len)
+{
+    int depth = 0;
+    int prev_operand = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = rhs[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            for (++i; i < len; ++i) {
+                if (rhs[i] == '\\') { i++; continue; }
+                if (rhs[i] == q) break;
+            }
+            prev_operand = 1;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && rhs[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(rhs[i] == '*' && rhs[i + 1] == '/'); ++i)
+                ;
+            i++;
+            continue;
+        }
+        if (c == '(' || c == '[') { depth++; prev_operand = 0; continue; }
+        if (c == ')' || c == ']') { if (depth > 0) depth--; prev_operand = 1; continue; }
+        if (depth > 0)
+            continue;
+        if (c == ' ' || c == '\t')
+            continue;
+        if (c == '-' && i + 1 < len && rhs[i + 1] == '>') {
+            i++;
+            prev_operand = 1;
+            continue;
+        }
+        int op = (c == '?' || c == '+' || c == '-' || c == '*' || c == '/'
+                  || c == '%' || c == '&' || c == '|' || c == '^'
+                  || c == '<' || c == '>' || c == '=');
+        if (op) {
+            if (prev_operand)
+                return 1;
+            continue;
+        }
+        prev_operand = 1;
+    }
+    return 0;
+}
+
+static int dec_line_is_ignorable(const char *t)
+{
+    if (!t)
+        return 1;
+    while (*t == ' ' || *t == '\t')
+        t++;
+    size_t n = strlen(t);
+    while (n && (t[n - 1] == ' ' || t[n - 1] == '\t' || t[n - 1] == '\n'))
+        n--;
+    if (!n)
+        return 1;
+    if (n >= 4 && !strncmp(t, "/*", 2) && t[n - 2] == '*' && t[n - 1] == '/')
+        return 1;
+    if (n >= 17 && !strncmp(t, "__readfsqword(", 14) && t[n - 2] == ')'
+        && t[n - 1] == ';')
+        return 1;
+    return 0;
+}
+
+static int dec_use_is_whole_expr(const char *t, size_t at, size_t vlen)
+{
+    size_t len = strlen(t);
+    size_t before = at;
+    while (before && (t[before - 1] == ' ' || t[before - 1] == '\t'))
+        before--;
+    if (before && !(t[before - 1] == '=' || (before >= 6
+        && !strncmp(t + before - 6, "return", 6))))
+        return 0;
+    size_t after = at + vlen;
+    while (after < len && (t[after] == ' ' || t[after] == '\t'))
+        after++;
+    return after < len && (t[after] == ';' || t[after] == '{');
+}
+
+static int dec_fold_one_temp(size_t i, size_t name_off, size_t name_len,
+                             size_t rhs_off, size_t rhs_len)
+{
+    const char *name = s_lines[i].text + name_off;
+    const char *rhs = s_lines[i].text + rhs_off;
+    size_t occ = 0, use_line = (size_t)-1, use_pos = 0;
+    for (size_t j = 0; j < s_nlines; ++j) {
+        if (j == i || !s_lines[j].text || s_lines[j].is_label)
+            continue;
+        size_t pos = 0;
+        size_t c = dec_count_ident_in(s_lines[j].text, strlen(s_lines[j].text),
+                                      name, name_len, &pos);
+        if (!c)
+            continue;
+        occ += c;
+        if (use_line == (size_t)-1) {
+            use_line = j;
+            use_pos = pos;
+        }
+    }
+    if (occ != 1 || use_line <= i || !s_lines[use_line].text)
+        return 0;
+    if (s_lines[use_line].indent != s_lines[i].indent)
+        return 0;
+    int rhs_call = dec_text_has_call(rhs, rhs_len);
+    if (use_line != i + 1) {
+        if (rhs_call)
+            return 0; /* keep call-site provenance and ordering */
+        for (size_t k = i + 1; k < use_line; ++k)
+            if (!dec_line_is_ignorable(s_lines[k].text))
+                return 0;
+    } else if (rhs_call) {
+        const char *ut0 = s_lines[use_line].text;
+        if (!dec_use_is_whole_expr(ut0, use_pos, name_len)
+            || dec_text_has_closed_call(ut0, use_pos))
+            return 0; /* keep side effects in source order */
+    }
+    char *ut = s_lines[use_line].text;
+    int parens = dec_rhs_needs_parens(rhs, rhs_len)
+        && !dec_use_is_whole_expr(ut, use_pos, name_len);
+    size_t ulen = strlen(ut);
+    size_t out_len = ulen - name_len + rhs_len + (parens ? 2 : 0);
+    char *nt = malloc(out_len + 1);
+    if (!nt)
+        return 0;
+    memcpy(nt, ut, use_pos);
+    size_t w = use_pos;
+    if (parens)
+        nt[w++] = '(';
+    memcpy(nt + w, rhs, rhs_len);
+    w += rhs_len;
+    if (parens)
+        nt[w++] = ')';
+    memcpy(nt + w, ut + use_pos + name_len, ulen - use_pos - name_len);
+    w += ulen - use_pos - name_len;
+    nt[w] = 0;
+    free(ut);
+    s_lines[use_line].text = nt;
+    return 1;
+}
+
 static void dec_fold_call_temps(void)
 {
     if (!s_lines || s_nlines < 2)
         return;
-    size_t w = 0;
-    for (size_t i = 0; i < s_nlines; ++i) {
-        SDecLine cur = s_lines[i];
-        if (i + 1 < s_nlines) {
-            SDecLine *next = &s_lines[i + 1];
-            size_t len = strlen(cur.text);
-            char *sp = strchr(cur.text, ' ');
-            char *eq = strstr(cur.text, " = ");
-            if (sp && eq && eq > sp && len > 2 && cur.text[len - 1] == ';'
-                && !strncmp(next->text, "return ", 7)
-                && next->indent == cur.indent) {
-                size_t vlen = (size_t)(eq - (sp + 1));
-                const char *rv = next->text + 7;
-                if (strlen(rv) == vlen + 1 && !strncmp(rv, sp + 1, vlen)
-                    && rv[vlen] == ';') {
-                    size_t rhs_len = len - (size_t)(eq + 3 - cur.text);
-                    char *nt = malloc(rhs_len + 8);
-                    if (nt) {
-                        memcpy(nt, "return ", 7);
-                        memcpy(nt + 7, eq + 3, rhs_len);
-                        nt[7 + rhs_len] = 0;
-                        free(cur.text);
-                        cur.text = nt;
-                        cur.va = next->va;
-                        free(next->text);
-                        next->text = NULL;
-                        s_lines[w++] = cur;
-                        i++;
-                        continue;
-                    }
-                }
+    for (int pass = 0; pass < 4; ++pass) {
+        int changed = 0;
+        size_t w = 0;
+        for (size_t i = 0; i < s_nlines; ++i) {
+            SDecLine cur = s_lines[i];
+            if (!cur.text || cur.is_label || cur.is_goto) {
+                s_lines[w++] = cur;
+                continue;
             }
-            if (sp && eq && eq > sp && len > 2 && cur.text[len - 1] == ';'
-                && next->indent == cur.indent && next->text
-                && !strncmp(sp + 1, "tmp_0x", 6)) {
-                const char *vname = sp + 1;
-                size_t vlen = (size_t)(eq - vname);
-                size_t occ = 0, at = 0;
-                size_t nl = strlen(next->text);
-                for (size_t k = 0; k + vlen <= nl; ) {
-                    if ((k == 0 || !dec_is_ident_char((unsigned char)next->text[k - 1]))
-                        && !dec_is_ident_char((unsigned char)next->text[k + vlen])
-                        && !strncmp(next->text + k, vname, vlen)) {
-                        occ++;
-                        at = k;
-                        k += vlen;
-                    } else {
-                        k++;
-                    }
-                }
-                char last = nl ? next->text[nl - 1] : 0;
-                int elsewhere = 0;
-                if (occ == 1) {
-                    for (size_t sj = 0; sj < s_nlines && !elsewhere; ++sj) {
-                        if (sj == i || sj == i + 1 || !s_lines[sj].text)
-                            continue;
-                        const char *st = s_lines[sj].text;
-                        size_t sl = strlen(st);
-                        for (size_t k = 0; k + vlen <= sl; ++k) {
-                            if ((k == 0 || !dec_is_ident_char((unsigned char)st[k - 1]))
-                                && !dec_is_ident_char((unsigned char)st[k + vlen])
-                                && !strncmp(st + k, vname, vlen)) {
-                                elsewhere = 1;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (occ == 1 && !elsewhere && (last == ';' || last == '{')
-                    && !next->is_label) {
-                    size_t rhs_len = len - (size_t)(eq + 3 - cur.text) - 1;
-                    size_t out_len = nl - vlen + rhs_len + 3;
-                    char *nt = malloc(out_len + 1);
-                    if (nt) {
-                        memcpy(nt, next->text, at);
-                        nt[at] = '(';
-                        memcpy(nt + at + 1, eq + 3, rhs_len);
-                        nt[at + 1 + rhs_len] = ')';
-                        memcpy(nt + at + 2 + rhs_len, next->text + at + vlen,
-                               nl - (at + vlen) + 1);
-                        free(next->text);
-                        next->text = nt;
-                        free(cur.text);
-                        s_lines[w++] = *next;
-                        i++;
-                        continue;
-                    }
-                }
+            size_t noff = 0, nlen = 0, roff = 0, rlen = 0;
+            if (dec_parse_temp_def(cur.text, &noff, &nlen, &roff, &rlen)
+                && dec_fold_one_temp(i, noff, nlen, roff, rlen)) {
+                free(cur.text);
+                changed = 1;
+                continue;
             }
+            s_lines[w++] = cur;
         }
-        s_lines[w++] = cur;
+        s_nlines = w;
+        if (!changed)
+            break;
     }
-    s_nlines = w;
 }
 
 static void dec_prune_dead_temp_assignments(void)
@@ -9737,44 +10606,124 @@ static void dec_prune_dead_temp_assignments(void)
         SDecLine *l = &s_lines[i];
         if (!l->text || l->is_label || l->is_goto)
             continue;
-        int pre = dec_is_type_prefix(l->text);
-        if (pre <= 0)
+        size_t noff = 0, nlen = 0, roff = 0, rlen = 0;
+        if (!dec_parse_temp_def(l->text, &noff, &nlen, &roff, &rlen))
             continue;
-        char *eq = strstr(l->text + pre, " = ");
-        if (!eq)
-            continue;
-        char *vname = l->text + pre;
-        if (strncmp(vname, "tmp_0x", 6) != 0)
-            continue;
-        size_t vlen = (size_t)(eq - vname);
-        if (!vlen || vlen > 64)
-            continue;
+        const char *name = l->text + noff;
         int used = 0;
         for (size_t j = 0; j < s_nlines && !used; ++j) {
             if (j == i || !s_lines[j].text)
                 continue;
-            const char *t = s_lines[j].text;
-            size_t tl = strlen(t);
-            for (size_t k = 0; k + vlen <= tl; ++k) {
-                if ((k == 0 || !dec_is_ident_char((unsigned char)t[k - 1]))
-                    && !dec_is_ident_char((unsigned char)t[k + vlen])
-                    && !strncmp(t + k, vname, vlen)) {
-                    used = 1;
-                    break;
-                }
-            }
+            if (dec_count_ident_in(s_lines[j].text, strlen(s_lines[j].text),
+                                   name, nlen, NULL))
+                used = 1;
         }
         if (used)
             continue;
-        /* Keep the call/expression for its side effects, drop the dead temp. */
-        char *rhs = eq + 3;
-        size_t rlen = strlen(rhs);
-        char *nt = malloc(rlen + 1);
+        /* Keep the call/expression for its side effects, drop the dead type. */
+        char *nt = malloc(rlen + 2);
         if (!nt)
             continue;
-        memcpy(nt, rhs, rlen + 1);
+        memcpy(nt, l->text + roff, rlen);
+        nt[rlen] = ';';
+        nt[rlen + 1] = 0;
         free(l->text);
         l->text = nt;
+    }
+}
+
+static const char *dec_temp_type_base(const char *text, size_t type_len)
+{
+    while (type_len && (text[type_len - 1] == ' ' || text[type_len - 1] == '\t'))
+        type_len--;
+    struct { const char *ty; const char *name; } map[] = {
+        {"HDC", "hdc"}, {"HWND", "hwnd"}, {"HINSTANCE", "hInstance"},
+        {"HMODULE", "hModule"}, {"HICON", "hIcon"}, {"HCURSOR", "hCursor"},
+        {"HBRUSH", "hBrush"}, {"HFONT", "font"}, {"HGDIOBJ", "hObject"},
+        {"HMENU", "hMenu"}, {"HANDLE", "hHandle"}, {"HBITMAP", "hBitmap"},
+        {"HPEN", "hPen"}, {"HKEY", "hKey"}, {"HMONITOR", "hMonitor"},
+        {"RECT", "rc"}, {"PAINTSTRUCT", "ps"}, {"POINT", "pt"},
+        {"MSG", "msg"}, {"WNDCLASSEXW", "wc"}, {"BOOL", "ok"},
+        {"DWORD", "dw"}, {"UINT", "u"}, {"LRESULT", "lresult"},
+        {"LPARAM", "lParam"}, {"WPARAM", "wParam"}, {"void*", "ptr"},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; ++i) {
+        if (strlen(map[i].ty) == type_len
+            && !strncmp(text, map[i].ty, type_len))
+            return map[i].name;
+    }
+    return NULL;
+}
+
+static void dec_rename_single_use_temps(void)
+{
+    if (!s_lines || s_nlines < 1 || !g_dec_ctx)
+        return;
+    for (size_t i = 0; i < s_nlines; ++i) {
+        if (!s_lines[i].text || s_lines[i].is_label || s_lines[i].is_goto)
+            continue;
+        size_t noff = 0, nlen = 0, roff = 0, rlen = 0;
+        if (!dec_parse_temp_def(s_lines[i].text, &noff, &nlen, &roff, &rlen))
+            continue;
+        char oldname[80];
+        if (nlen >= sizeof oldname)
+            continue;
+        memcpy(oldname, s_lines[i].text + noff, nlen);
+        oldname[nlen] = 0;
+        const char *name = oldname;
+        if (strncmp(name, "tmp_0x", 6))
+            continue;
+        size_t occ = 0, use_line = (size_t)-1, use_pos = 0;
+        for (size_t j = 0; j < s_nlines; ++j) {
+            if (j == i || !s_lines[j].text || s_lines[j].is_label)
+                continue;
+            size_t pos = 0;
+            size_t c = dec_count_ident_in(s_lines[j].text,
+                                          strlen(s_lines[j].text),
+                                          name, nlen, &pos);
+            if (c) {
+                occ += c;
+                if (use_line == (size_t)-1) {
+                    use_line = j;
+                    use_pos = pos;
+                }
+            }
+        }
+        if (occ != 1 || use_line == (size_t)-1)
+            continue;
+        char repl[40];
+        const char *base = dec_temp_type_base(s_lines[i].text, noff);
+        uint16_t tries = 0;
+        while (tries < 1024) {
+            if (base) {
+                if (tries == 0)
+                    snprintf(repl, sizeof repl, "%s", base);
+                else
+                    snprintf(repl, sizeof repl, "%s_%u", base,
+                             (unsigned)tries + 1);
+            } else {
+                snprintf(repl, sizeof repl, "v%u",
+                         (unsigned)g_dec_ctx->vname_next++);
+            }
+            int clash = 0;
+            for (size_t j = 0; j < s_nlines && !clash; ++j) {
+                if (!s_lines[j].text)
+                    continue;
+                if (dec_count_ident_in(s_lines[j].text,
+                                       strlen(s_lines[j].text),
+                                       repl, strlen(repl), NULL))
+                    clash = 1;
+            }
+            if (!clash)
+                break;
+            tries++;
+        }
+        if (tries >= 1024)
+            continue;
+        size_t rl = strlen(repl);
+        if (dec_replace_ident(&s_lines[use_line].text, name, nlen, repl, rl))
+            dec_replace_ident(&s_lines[i].text, name, nlen, repl, rl);
+        (void)use_pos;
     }
 }
 
@@ -9786,11 +10735,9 @@ static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *d
             if (!(dcx->promoted & (1u << c)) || !dcx->preg_init[c])
                 continue;
             const DecNode *init = &dcx->nodes[dcx->preg_init[c]];
-            if ((init->kind == DEX_REG || init->kind == DEX_ARG)
-                && init->reg < 16
-                && !(dec_signature_param_mask & (1u << init->reg))
-                && !dec_alias_name[init->reg])
-                continue;
+            if (init->kind == DEX_REG || init->kind == DEX_PREG
+                || init->kind == DEX_TEMP)
+                continue; /* uninitialized incoming register, not a value */
             Buf line = {0};
             dec_expr_emit_prec(dcx, &line, dcx->preg[c], 0, 0);
             buf_lit(&line, " = ");
@@ -10912,6 +11859,105 @@ static void dec_verify_merge_ir(const DecVerify *v, IRResult *ir)
     }
 }
 
+/* Recover a minimal field struct for an untyped pointer argument that is
+   dereferenced at multiple constant offsets. Conservative: requires at least
+   two distinct offsets, a direct unmodified argument base, and no DWARF/PE
+   struct metadata. */
+static void dec_infer_generic_structs(const CFG *cfg, uint64_t func_addr,
+                                      int have_dwarf)
+{
+    memset(dec_gen_struct, 0, sizeof dec_gen_struct);
+    dec_gen_struct_used = 0;
+    if (!cfg || have_dwarf || G.image_format == IMAGE_FMT_PE
+        || !cfg->nblocks || !cfg_ensure_handle())
+        return;
+    uint16_t written = 0;
+    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+        const RBlock *b = &cfg->blocks[bi];
+        for (uint32_t k = 0; k < b->insn_count; ++k) {
+            const RInsn *ri = &cfg->insns[b->first_insn + k];
+            const uint8_t *cp = ri->bytes;
+            size_t clen = ri->size;
+            uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            if (!ci->detail)
+                continue;
+            uint16_t use = 0, def = 0;
+            dec_insn_use_def(ci, &use, &def);
+            written = (uint16_t)(written | def);
+        }
+    }
+    for (int ai = 0; ai < dec_arg_count; ++ai) {
+        int c = dec_arg_regs[ai];
+        if (c < 0 || c >= 16 || (written & (1u << c)))
+            continue;
+        DecGenStruct gs;
+        memset(&gs, 0, sizeof gs);
+        for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+            const RBlock *b = &cfg->blocks[bi];
+            for (uint32_t k = 0; k < b->insn_count; ++k) {
+                const RInsn *ri = &cfg->insns[b->first_insn + k];
+                const uint8_t *cp = ri->bytes;
+                size_t clen = ri->size;
+                uint64_t a = ri->va;
+                if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                    continue;
+                const cs_insn *ci = G.cfg_insn;
+                if (!ci->detail)
+                    continue;
+                if (ci->id == X86_INS_LEA)
+                    continue;
+                const cs_x86 *x = &ci->detail->x86;
+                for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+                    const cs_x86_op *op = &x->operands[oi];
+                    if (op->type != X86_OP_MEM
+                        || op->mem.base == X86_REG_INVALID
+                        || op->mem.index != X86_REG_INVALID
+                        || reg_canon_idx(op->mem.base) != c)
+                        continue;
+                    int64_t disp = op->mem.disp;
+                    if (disp < 0 || disp > 0x10000)
+                        continue;
+                    unsigned sz = op->size;
+                    if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+                        continue;
+                    int found = -1;
+                    for (int fi = 0; fi < gs.nfields; ++fi)
+                        if (gs.fields[fi].off == (uint32_t)disp) {
+                            found = fi;
+                            break;
+                        }
+                    if (found >= 0) {
+                        if (sz > gs.fields[found].size)
+                            gs.fields[found].size = (uint8_t)sz;
+                    } else if (gs.nfields < DEC_GEN_MAX_FIELDS) {
+                        gs.fields[gs.nfields].off = (uint32_t)disp;
+                        gs.fields[gs.nfields].size = (uint8_t)sz;
+                        gs.nfields++;
+                    }
+                }
+            }
+        }
+        if (gs.nfields < 2)
+            continue;
+        for (int i = 1; i < gs.nfields; ++i) {
+            DecGenField f = gs.fields[i];
+            int j = i;
+            while (j > 0 && gs.fields[j - 1].off > f.off) {
+                gs.fields[j] = gs.fields[j - 1];
+                j--;
+            }
+            gs.fields[j] = f;
+        }
+        gs.valid = 1;
+        snprintf(gs.tname, sizeof gs.tname, "sub_%llx_arg%d",
+                 (unsigned long long)func_addr, ai);
+        dec_gen_struct[c] = gs;
+    }
+}
+
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
     if (G.arch != REX_ARCH_X86_64)
@@ -10930,6 +11976,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     memset(dec_alias_struct, 0, sizeof dec_alias_struct);
     memset(dec_alias_width, 0, sizeof dec_alias_width);
     memset(dec_xmm_alias_name, 0, sizeof dec_xmm_alias_name);
+    dec_win_typedef_mask = 0;
     dec_ret_type[0] = 0;
     dec_nlocals = 0;
     RexFunc fcopy;
@@ -11025,6 +12072,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         ensure_dwarf_loaded();
         sp = dwarf_subprogram_at(fcopy.addr);
     }
+    dec_infer_generic_structs(&cfg, fcopy.addr, sp != NULL);
     if (sp) {
         const RexDwarfType *meta = dwarf_metadata_type(sp);
         Buf rtype = {0};
@@ -11222,7 +12270,17 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
                 buf_ch(&sig, ' ');
                 buf_lit(&sig, pe_names[ai]);
             } else {
-                if (is_ptr || arg_pointer[ai]) {
+                int gc = dec_arg_regs[ai];
+                const DecGenStruct *gs = (gc >= 0 && gc < 16
+                                          && dec_gen_struct[gc].valid)
+                                       ? &dec_gen_struct[gc] : NULL;
+                if (gs) {
+                    aty = gs->tname;
+                    asize = 8;
+                    dec_gen_struct_used |= 1u << gc;
+                    buf_lit(&sig, gs->tname);
+                    buf_lit(&sig, "* ");
+                } else if (is_ptr || arg_pointer[ai]) {
                     aty = "void*";
                     asize = 8;
                     buf_lit(&sig, "void* ");
@@ -11245,7 +12303,17 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             }
             const char *mty = aty;
             unsigned msize = asize;
-            if (is_ptr) {
+            int gc_v = dec_arg_regs[ai];
+            const DecGenStruct *gs_v = (G.image_format != IMAGE_FMT_PE
+                                       && gc_v >= 0 && gc_v < 16
+                                       && dec_gen_struct[gc_v].valid)
+                                      ? &dec_gen_struct[gc_v] : NULL;
+            char gty_v[56];
+            if (gs_v) {
+                snprintf(gty_v, sizeof gty_v, "%s*", gs_v->tname);
+                mty = gty_v;
+                msize = 8;
+            } else if (is_ptr) {
                 mty = dec_ty_name(ft);
                 msize = 8;
             } else if (ft == DTY_BOOL) {
@@ -11376,6 +12444,8 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     dec_emit_eh_annotations(&cfg);
     dec_fold_call_temps();
     dec_prune_dead_temp_assignments();
+    dec_fold_call_temps();
+    dec_rename_single_use_temps();
     dec_prepend_local_decls(dcx);
     DecUncRow *unc_map = dec_build_unc_map(&cfg, have_dec_ir ? &dec_ir : NULL);
     DecVerify dec_verify;
