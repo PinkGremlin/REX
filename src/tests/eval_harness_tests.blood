@@ -1,0 +1,112 @@
+namespace rex
+
+priv const EVAL_TIMEOUT: u64 = 30_000_000_000
+
+priv fn probe_toolchain() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let py = std.sys.command("python3")
+    py.args = [
+        "-c",
+        "import shutil,sys; sys.exit(0 if (shutil.which('clang') or shutil.which('gcc')) else 3)",
+    ]
+    py.timeout_ns = EVAL_TIMEOUT
+    let out = std.sys.Process.run_status(py)?
+    out.status == .Code(0)
+}
+
+@tag("integration")
+test "fidelity harness quick mode reports metrics and regression gates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-fidelity")?
+        defer dir.close_quiet()
+        let available: bool = try {
+            probe_toolchain()?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if available {
+                let json_path = dir.join("fidelity.json")?
+                let md_path = dir.join("fidelity.md")?
+                let run = std.sys.command("python3")
+                run.args = [
+                    "bench/fidelity.py", "--quick", "--runs", "2",
+                    "--json", json_path.clone(), "--markdown", md_path.clone(),
+                ]
+                run.timeout_ns = EVAL_TIMEOUT
+                let out = std.sys.Process.run_status(run)?
+                assert out.status == .Code(0) && out.stderr.is_empty()
+                assert out.stdout.contains("REX fidelity evaluation")
+                let text = std.sys.Fs.read_text(json_path)?
+                let j = std.json.Cursor.new(text)
+                assert j.field("schema_version")?.as_u64()? == 1
+                assert j.field("mode")?.as_str()? == "quick"
+                assert j.field("runs")?.as_u64()? == 2
+                let counts = j.field("counts")?
+                assert counts.field("cases")?.as_u64()? >= 1
+                assert counts.field("functions_evaluated")?.as_u64()? > 0
+                let metrics = j.field("metrics")?
+                assert metrics.field("target_found_rate")?.as_f64()? >= 0.95
+                assert metrics.field("decompile_success_rate")?.as_f64()? >= 0.95
+                assert metrics.field("argument_completeness")?.as_f64()? >= 0.90
+                assert metrics.field("unresolved_call_rate")?.as_f64()? <= 0.35
+                assert metrics.field("type_coverage")?.as_f64()? >= 0.85
+                assert metrics.field("goto_rate")?.as_f64()? <= 0.12
+                assert metrics.field("unstructured_rate")?.as_f64()? <= 0.30
+                assert metrics.field("duplication_rate")?.as_f64()? <= 0.15
+                assert metrics.field("lift_coverage")?.as_f64()? >= 0.95
+                assert metrics.field("unsupported_rate")?.as_f64()? <= 0.03
+                assert metrics.field("verification_failure_rate")?.as_f64()? <= 0.30
+                assert metrics.field("determinism_rate")?.as_f64()? >= 1.0
+                assert metrics.field("format_query_success_rate")?.as_f64()? >= 0.98
+                assert metrics.field("format_uniform_rate")?.as_f64()? >= 0.95
+                assert metrics.field("crosscheck_consistency")?.as_f64()? >= 0.85
+                assert metrics.field("emulate_success_rate")?.as_f64()? >= 0.85
+                assert metrics.field("decompile_check_rate")?.as_f64()? >= 0.90
+
+                let gates = j.field("gates")?
+                let gate_count: u64 = 0
+                while gates.next_elem()? is .Some(gate) {
+                    assert gate.field("passed")?.as_bool()? == true
+                    gate_count += 1
+                }
+                assert gate_count >= 15
+
+                let cases = j.field("cases")?
+                let case_count: u64 = 0
+                while cases.next_elem()? is .Some(item) {
+                    if case_count == 0 {
+                        assert item.field("format")?.as_str()? == "ELF"
+                        assert item.field("language")?.as_str()? == "c"
+                        assert item.field("targets_decompiled")?.as_u64()? > 0
+                    }
+                    case_count += 1
+                }
+                assert case_count >= 1
+
+                let md = std.sys.Fs.read_text(md_path)?
+                assert md.contains("Aggregate fidelity metrics")
+                assert md.contains("argument_completeness")
+                assert md.contains("All regression gates passed.")
+
+                let fail_path = dir.join("fidelity-fail.json")?
+                let fail_run = std.sys.command("python3")
+                fail_run.args = [
+                    "bench/fidelity.py", "--quick", "--runs", "1",
+                    "--json", fail_path.clone(), "--threshold", "lift_coverage=1.01",
+                ]
+                fail_run.timeout_ns = EVAL_TIMEOUT
+                let fail_out = std.sys.Process.run_status(fail_run)?
+                assert fail_out.status == .Code(1)
+                let fail_text = std.sys.Fs.read_text(fail_path)?
+                let fj = std.json.Cursor.new(fail_text)
+                let fgates = fj.field("gates")?
+                let saw_failure = false
+                while fgates.next_elem()? is .Some(gate) {
+                    if gate.field("name")?.as_str()? == "lift_coverage" {
+                        assert gate.field("passed")?.as_bool()? == false
+                        saw_failure = true
+                    }
+                }
+                assert saw_failure
+        }
+    }
+}
