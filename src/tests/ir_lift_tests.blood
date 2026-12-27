@@ -1,0 +1,455 @@
+namespace rex
+
+priv const IRL_TIMEOUT: u64 = 10_000_000_000
+
+priv fn irl_run(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = IRL_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn irl_has_str(out: std.sys.Output, needle: str) -> bool {
+    out.stdout.contains(needle)
+}
+
+@tag("integration")
+test "IR lift front end models flags implicit operands segments strings traps and unsupported" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-irlift-front")?
+        defer dir.close_quiet()
+        let asm = dir.join("front.s")?
+        let obj = dir.join("front.o")?
+        let source = r#".text
+.globl lift_forms
+.type lift_forms,@function
+lift_forms:
+    push %rbp
+    mov %rsp, %rbp
+    mov %rdi, %rax
+    mov %gs:0x10, %rcx
+    mov %fs:(%rax), %rdx
+    rep movsb
+    rep stosq
+    cmpxchg %rdx, (%rsi)
+    xchg %rax, %rbx
+    mul %rcx
+    imul %rdx
+    div %rsi
+    shl %cl, %rax
+    mov $5, %eax
+    add $3, %eax
+    xor %eax, %eax
+    lea -16(%rbp), %rdi
+    call lift_target
+    pop %rbp
+    ret
+.size lift_forms,.-lift_forms
+.globl lift_target
+.type lift_target,@function
+lift_target:
+    ret
+.size lift_target,.-lift_target
+.globl lift_int3
+.type lift_int3,@function
+lift_int3:
+    int3
+.size lift_int3,.-lift_int3
+.globl lift_ud2
+.type lift_ud2,@function
+lift_ud2:
+    ud2
+.size lift_ud2,.-lift_ud2
+.globl lift_hlt
+.type lift_hlt,@function
+lift_hlt:
+    hlt
+.size lift_hlt,.-lift_hlt
+.globl lift_bad
+.type lift_bad,@function
+lift_bad:
+    wrmsr
+    ret
+.size lift_bad,.-lift_bad
+"#
+        std.sys.write_text(asm, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-c", asm.clone(), "-o", obj.clone()]
+        cc.timeout_ns = IRL_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let fq = irl_run(["funcs", obj.clone(), "--name", "lift_forms"])?
+        let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let ir1 = irl_run(["ir", obj.clone(), "--va", va.clone(), "--limit", "128"])?
+        assert ir1.status == .Code(0) && ir1.stderr.is_empty()
+        let ir2 = irl_run(["ir", obj.clone(), "--va", va.clone(), "--limit", "128"])?
+        assert ir2.status == .Code(0) && ir2.stderr.is_empty()
+        assert ir1.stdout == ir2.stdout
+        let ij = std.json.Cursor.new(ir1.stdout)
+        let lc = ij.field("lift_coverage")?
+        assert lc.field("complete")?.as_bool()? == true
+        assert lc.field("instructions_lifted")?.as_u64()? >= 15
+        assert lc.field("instructions_unsupported")?.as_u64()? == 0
+        assert ij.field("verification")?.field("failed")?.as_bool()? == false
+        assert ij.field("verification")?.field("checks_run")?.as_u64()? >= 10
+
+        let saw_push = false
+        let saw_gs = false
+        let saw_rep = false
+        let saw_cmpxchg = false
+        let saw_mul = false
+        let saw_shl = false
+        let saw_folded = false
+        let saw_operand_info = false
+        let saw_expr = false
+        let items = ij.field("items")?
+        while items.next_elem()? is .Some(it) {
+            let mn = it.field("mnemonic")?.as_str()?
+            if mn == "push" {
+                let raw = std.text.from_utf8_slice(it.field("implicit_uses")?.raw())?
+                let rawd = std.text.from_utf8_slice(it.field("implicit_defs")?.raw())?
+                assert raw.contains("rsp") && rawd.contains("rsp")
+                assert it.field("semantic")?.as_str()? == "stack"
+                assert it.field("mem_class")?.as_str()? == "local"
+                saw_push = true
+            }
+            if mn == "mov" {
+                let sgo = it.opt_field("segment")?
+                if sgo is .Some(seg) {
+                    if seg.as_str()? == "GS" {
+                        assert it.field("mem_class")?.as_str()? == "tls"
+                        assert it.field("segment_relative")?.as_bool()? == true
+                        saw_gs = true
+                    }
+                }
+            }
+            if mn == "rep movsb" {
+                assert it.field("semantic")?.as_str()? == "string"
+                assert it.field("lift")?.as_str()? == "full"
+                assert it.field("rep_prefix")?.as_str()? == "rep"
+                let iu = std.text.from_utf8_slice(it.field("implicit_uses")?.raw())?
+                let idf = std.text.from_utf8_slice(it.field("implicit_defs")?.raw())?
+                assert iu.contains("rsi") && iu.contains("rdi") && iu.contains("rcx")
+                assert idf.contains("rsi") && idf.contains("rdi") && idf.contains("rcx")
+                let fr = std.text.from_utf8_slice(it.field("flags_read")?.raw())?
+                assert fr.contains("DF")
+                saw_rep = true
+            }
+            if mn == "cmpxchg" {
+                let iu = std.text.from_utf8_slice(it.field("implicit_uses")?.raw())?
+                let fw = std.text.from_utf8_slice(it.field("flags_written")?.raw())?
+                assert iu.contains("rax")
+                assert fw.contains("ZF") && fw.contains("CF")
+                saw_cmpxchg = true
+            }
+            if mn == "mul" {
+                let iu = std.text.from_utf8_slice(it.field("implicit_uses")?.raw())?
+                let idf = std.text.from_utf8_slice(it.field("implicit_defs")?.raw())?
+                assert iu.contains("rax") && idf.contains("rax") && idf.contains("rdx")
+                saw_mul = true
+            }
+            if mn == "shl" {
+                let iu = std.text.from_utf8_slice(it.field("implicit_uses")?.raw())?
+                assert iu.contains("rcx")
+                saw_shl = true
+            }
+            if mn == "add" && it.opt_field("const_folded")? is .Some(_) {
+                assert it.field("const")?.as_str()? == "0x8"
+                saw_folded = true
+            }
+            if it.opt_field("operand_info")? is .Some(_) { saw_operand_info = true }
+            if it.opt_field("expr")? is .Some(_) { saw_expr = true }
+            if it.opt_field("type_source")? is .Some(_) { }
+        }
+        assert saw_push && saw_gs && saw_rep && saw_cmpxchg && saw_mul && saw_shl
+        assert saw_folded && saw_operand_info && saw_expr
+
+        let iq = irl_run(["funcs", obj.clone(), "--name", "lift_int3"])?
+        let iva = std.json.Cursor.new(iq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let iir = irl_run(["ir", obj.clone(), "--va", iva, "--limit", "16"])?
+        assert iir.status == .Code(0)
+        assert irl_has_str(iir, "\"exception_kind\":\"breakpoint\"")
+        assert irl_has_str(iir, "\"semantic\":\"system\"")
+        let uq = irl_run(["funcs", obj.clone(), "--name", "lift_ud2"])?
+        let uva = std.json.Cursor.new(uq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let uir = irl_run(["ir", obj.clone(), "--va", uva, "--limit", "16"])?
+        assert uir.status == .Code(0)
+        assert irl_has_str(uir, "\"exception_kind\":\"undefined\"")
+        let hq = irl_run(["funcs", obj.clone(), "--name", "lift_hlt"])?
+        let hva = std.json.Cursor.new(hq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let hir = irl_run(["ir", obj.clone(), "--va", hva, "--limit", "16"])?
+        assert hir.status == .Code(0)
+        assert irl_has_str(hir, "\"exception_kind\":\"halt\"")
+
+        let bq = irl_run(["funcs", obj.clone(), "--name", "lift_bad"])?
+        let bva = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let bir = irl_run(["ir", obj.clone(), "--va", bva.clone(), "--limit", "16"])?
+        assert bir.status == .Code(0) && bir.stderr.is_empty()
+        let bij = std.json.Cursor.new(bir.stdout)
+        assert bij.field("lift_coverage")?.field("complete")?.as_bool()? == false
+        assert bij.field("lift_coverage")?.field("instructions_unsupported")?.as_u64()? >= 1
+        assert irl_has_str(bir, "\"mnemonic\":\"wrmsr\"")
+        assert bij.field("verification")?.field("failed")?.as_bool()? == true
+        let low = irl_run(["ir", obj, "--va", bva, "--limit", "1"])?
+        assert low.status == .Code(0)
+        let lj = std.json.Cursor.new(low.stdout)
+        assert lj.field("truncated")?.as_bool()? == true
+        assert lj.field("stop_reason")?.as_str()? == "line_limit"
+    }
+}
+
+@tag("integration")
+test "IR semantic passes infer memory SSA types fields arrays calls and bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-irlift-sem")?
+        defer dir.close_quiet()
+        let src = dir.join("sem.c")?
+        let bin = dir.join("sem")?
+        let csrc = r#"#include <stdlib.h>
+struct S { int a; long b; int c; int d; };
+__attribute__((noinline)) int sum_fields(struct S *p) { return p->a + (int)p->b + p->c + p->d; }
+__attribute__((noinline)) int idxarr(int *p, int i) { return p[i]; }
+__attribute__((noinline)) int add(int a, int b) { return a + b; }
+__attribute__((noinline)) int constfold(int x) { int a = 5; int b = a + 7; int c = b * 2; return c + x; }
+__attribute__((noinline)) int uses_calls(int x) { int local[4]; local[0]=x; return add(local[0], 3) + sum_fields((struct S*)local); }
+__attribute__((noinline)) int heap_use(int n) { int *p = malloc((unsigned long)n * sizeof(int)); if (!p) return 0; p[0] = n; int v = p[0]; free(p); return v; }
+int main(int argc, char **argv) { struct S s={argc, argc, 2, 3}; return sum_fields(&s)+idxarr(&argc,0)+constfold(argc)+uses_calls(argc)+heap_use(argc); }
+"#
+        std.sys.write_text(src, csrc)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-no-pie", "-fno-omit-frame-pointer", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = IRL_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let fq = irl_run(["funcs", bin.clone(), "--name", "sum_fields"])?
+        let fva = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let fir = irl_run(["ir", bin.clone(), "--va", fva, "--limit", "200"])?
+        assert fir.status == .Code(0) && fir.stderr.is_empty()
+        let fj = std.json.Cursor.new(fir.stdout)
+        assert fj.field("verification")?.field("failed")?.as_bool()? == false
+        assert fj.field("analysis_passes")?.field("typed_rows")?.as_u64()? >= 8
+        assert fj.field("memory_ssa")?.field("versions")?.as_u64()? >= 1
+        assert fj.field("memory_ssa")?.field("writes")?.as_u64()? >= 1
+        assert fj.field("pass_bounds")?.field("bounded")?.as_bool()? == false
+        assert fj.field("pass_bounds")?.field("max_expr_nodes")?.as_u64()? > 0
+        assert fj.field("return_type")?.as_str()? == "u32"
+        let saw_f8 = false
+        let saw_f16 = false
+        let fields = fj.field("fields")?
+        while fields.next_elem()? is .Some(f) {
+            let off = f.field("offset")?.as_u64()?
+            if off == 8 { saw_f8 = true }
+            if off == 16 { saw_f16 = true }
+            assert f.field("type")?.as_str()? != ""
+            assert f.field("count")?.as_u64()? >= 1
+        }
+        assert saw_f8 && saw_f16
+        let saw_ptr_arg = false
+        let args = fj.field("arguments")?
+        while args.next_elem()? is .Some(a) {
+            if a.field("reg")?.as_str()? == "rdi" {
+                assert a.field("type")?.as_str()? == "ptr"
+                assert a.field("source")?.as_str()? == "deref"
+                saw_ptr_arg = true
+            }
+        }
+        assert saw_ptr_arg
+        let saw_type_source = false
+        let saw_operand_info = false
+        let saw_expr = false
+        let items = fj.field("items")?
+        while items.next_elem()? is .Some(it) {
+            if it.opt_field("type_source")? is .Some(_) { saw_type_source = true }
+            if it.opt_field("operand_info")? is .Some(_) { saw_operand_info = true }
+            if it.opt_field("expr")? is .Some(_) { saw_expr = true }
+        }
+        assert saw_type_source && saw_operand_info && saw_expr
+
+        let iq = irl_run(["funcs", bin.clone(), "--name", "idxarr"])?
+        let iva = std.json.Cursor.new(iq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let iir = irl_run(["ir", bin.clone(), "--va", iva, "--limit", "200"])?
+        assert iir.status == .Code(0)
+        let ij = std.json.Cursor.new(iir.stdout)
+        let saw_array = false
+        let arrays = ij.field("arrays")?
+        while arrays.next_elem()? is .Some(a) {
+            if a.field("stride")?.as_u64()? == 4
+                && a.field("elem_width")?.as_u64()? == 32 {
+                assert a.field("count")?.as_u64()? >= 1
+                saw_array = true
+            }
+        }
+        assert saw_array
+
+        let cq = irl_run(["funcs", bin.clone(), "--name", "constfold"])?
+        let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let cir = irl_run(["ir", bin.clone(), "--va", cva, "--limit", "200"])?
+        assert cir.status == .Code(0)
+        let cj = std.json.Cursor.new(cir.stdout)
+        let ap = cj.field("analysis_passes")?
+        assert ap.field("const_folds")?.as_u64()? >= 2
+        assert ap.field("const_propagations")?.as_u64()? >= 1
+        assert ap.field("value_numbers_total")?.as_u64()? >= 8
+
+        let uq = irl_run(["funcs", bin.clone(), "--name", "uses_calls"])?
+        let uva = std.json.Cursor.new(uq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let u1 = irl_run(["ir", bin.clone(), "--va", uva.clone(), "--limit", "256"])?
+        let u2 = irl_run(["ir", bin.clone(), "--va", uva.clone(), "--limit", "256"])?
+        assert u1.status == .Code(0) && u2.status == .Code(0)
+        assert u1.stdout == u2.stdout
+        let uj = std.json.Cursor.new(u1.stdout)
+        let uap = uj.field("analysis_passes")?
+        assert uap.field("calls_total")?.as_u64()? >= 2
+        assert uap.field("calls_resolved")?.as_u64()? >= 2
+        assert uap.field("calls_arity_known")?.as_u64()? >= 1
+        assert uap.field("address_taken_slots")?.as_u64()? >= 1
+        assert uap.field("escaped_slots")?.as_u64()? >= 1
+        assert uj.field("inferred_prototypes")?.raw()?.len() > 2
+        let saw_taken = false
+        let slots = uj.field("stack_slots")?
+        while slots.next_elem()? is .Some(s) {
+            if s.field("address_taken")?.as_bool()? == true
+                && s.field("escaped")?.as_bool()? == true {
+                saw_taken = true
+            }
+        }
+        assert saw_taken
+        let low = irl_run(["ir", bin.clone(), "--va", uva.clone(), "--limit", "2"])?
+        assert low.status == .Code(0)
+        let lj = std.json.Cursor.new(low.stdout)
+        assert lj.field("truncated")?.as_bool()? == true
+        assert lj.field("stop_reason")?.as_str()? == "line_limit"
+        let count: u64 = 0
+        let litems = lj.field("items")?
+        while litems.next_elem()? is .Some(_) { count = count + 1 }
+        assert count == 2
+        let zero = irl_run(["ir", bin.clone(), "--va", uva.clone(), "--limit", "0"])?
+        assert zero.status == .Code(0) && zero.stdout.contains("\"items\"")
+
+        let hq = irl_run(["funcs", bin.clone(), "--name", "heap_use"])?
+        let hva = std.json.Cursor.new(hq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let hir = irl_run(["ir", bin.clone(), "--va", hva, "--limit", "256"])?
+        assert hir.status == .Code(0)
+        let hj = std.json.Cursor.new(hir.stdout)
+        assert hj.field("analysis_passes")?.field("alias_heap")?.as_u64()? >= 1
+        assert hj.field("analysis_passes")?.field("calls_resolved")?.as_u64()? >= 2
+        assert hj.field("analysis_passes")?.field("prototype_calls")?.as_u64()? >= 1
+        assert hj.field("memory_ssa")?.field("phis")?.as_u64()? >= 1
+
+        let missing = irl_run(["ir", bin.clone(), "--va", "0x0", "--limit", "8"])?
+        assert missing.status != .Code(0)
+        assert missing.stderr.contains("\"status\":\"rejected\"")
+        let notelf = dir.join("notelf.bin")?
+        std.sys.write_text(notelf, "not an elf")?
+        let bad = irl_run(["ir", notelf, "--va", "0x1000", "--limit", "8"])?
+        assert bad.status != .Code(0)
+        assert bad.stderr.contains("\"status\":\"rejected\"")
+    }
+}
+
+@tag("integration")
+test "IR analysis passes report CSE dead code constants arity and deterministic bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-irlift-pass")?
+        defer dir.close_quiet()
+        let asm = dir.join("pass.s")?
+        let obj = dir.join("pass.o")?
+        let source = r#".text
+.globl cse_test
+.type cse_test,@function
+cse_test:
+    mov %rdi, %rax
+    add $3, %rax
+    mov %rax, %rcx
+    mov %rdi, %rax
+    add $3, %rax
+    add %rcx, %rax
+    ret
+.size cse_test,.-cse_test
+.globl dead_test
+.type dead_test,@function
+dead_test:
+    mov $1, %eax
+    mov $2, %ecx
+    add $4, %eax
+    ret
+.size dead_test,.-dead_test
+.globl call_add_test
+.type call_add_test,@function
+call_add_test:
+    mov $1, %edi
+    mov $2, %esi
+    call add_target
+    ret
+.size call_add_test,.-call_add_test
+.globl add_target
+.type add_target,@function
+add_target:
+    mov %edi, %eax
+    add %esi, %eax
+    ret
+.size add_target,.-add_target
+"#
+        std.sys.write_text(asm, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-c", asm.clone(), "-o", obj.clone()]
+        cc.timeout_ns = IRL_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let cq = irl_run(["funcs", obj.clone(), "--name", "cse_test"])?
+        let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let cir = irl_run(["ir", obj.clone(), "--va", cva, "--limit", "64"])?
+        assert cir.status == .Code(0)
+        let cj = std.json.Cursor.new(cir.stdout)
+        assert cj.field("analysis_passes")?.field("value_numbers_redundant")?.as_u64()? >= 1
+        let saw_dup = false
+        let citems = cj.field("items")?
+        while citems.next_elem()? is .Some(it) {
+            if it.opt_field("value_number_duplicate")? is .Some(_) {
+                assert it.field("value_number")?.as_u64()? > 0
+                saw_dup = true
+            }
+        }
+        assert saw_dup
+
+        let dq = irl_run(["funcs", obj.clone(), "--name", "dead_test"])?
+        let dva = std.json.Cursor.new(dq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let dir2 = irl_run(["ir", obj.clone(), "--va", dva, "--limit", "64"])?
+        assert dir2.status == .Code(0)
+        let dj = std.json.Cursor.new(dir2.stdout)
+        assert dj.field("analysis_passes")?.field("dead_defs")?.as_u64()? >= 1
+        assert dj.field("analysis_passes")?.field("const_folds")?.as_u64()? >= 1
+        let saw_dead = false
+        let ditems = dj.field("items")?
+        while ditems.next_elem()? is .Some(it) {
+            if it.opt_field("dead_def")? is .Some(_) { saw_dead = true }
+        }
+        assert saw_dead
+
+        let aq = irl_run(["funcs", obj.clone(), "--name", "call_add_test"])?
+        let ava = std.json.Cursor.new(aq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let air = irl_run(["ir", obj.clone(), "--va", ava.clone(), "--limit", "64"])?
+        assert air.status == .Code(0)
+        let aj = std.json.Cursor.new(air.stdout)
+        let ap = aj.field("analysis_passes")?
+        assert ap.field("calls_total")?.as_u64()? >= 1
+        assert ap.field("calls_resolved")?.as_u64()? >= 1
+        assert ap.field("calls_arity_known")?.as_u64()? >= 1
+        assert aj.field("inferred_prototypes")?.raw()?.len() > 2
+        let saw_call_arity = false
+        let aitems = aj.field("items")?
+        while aitems.next_elem()? is .Some(it) {
+            if it.field("semantic")?.as_str()? == "call" {
+                assert it.field("call_arity")?.as_u64()? == 2
+                assert it.field("call_arity_source")?.as_str()? == "callsite"
+                saw_call_arity = true
+            }
+        }
+        assert saw_call_arity
+        assert aj.field("verification")?.field("checks_run")?.as_u64()? >= 10
+        assert aj.field("verification")?.field("failed")?.as_bool()? == false
+        assert aj.field("pass_bounds")?.field("bounded")?.as_bool()? == false
+        let rerun = irl_run(["ir", obj, "--va", ava, "--limit", "64"])?
+        assert rerun.stdout == air.stdout
+    }
+}
