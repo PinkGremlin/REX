@@ -63,7 +63,7 @@ never executes the input.
 | Windows static formats | PE32/PE32+ deep metadata (Rich header, resources/version/manifest, delay imports, load config/CFG, debug/RSDS, TLS, `.pdata` unwind, certificates, forwarded/ordinal exports), COFF objects/import libraries/archives, .NET CLR metadata and CIL, standalone PDB symbols/types/lines, and Windows API prototypes in the decompiler |
 | Mach-O static analysis | Thin/fat headers, segments/sections, dylibs, symbols, GOT/PLT, function starts, build/source versions, header security flags, dyld export trie, bind/weak/lazy imports, chained-fixup imports, relocations, code signature/UUID, catalog views (`sections`/`symbols`/`imports`/`functions`) and paginated Objective-C 2.0 metadata (`objc`/`objc_info`: classes, superclasses, methods including relative lists, metaclass class methods, ivars, properties, protocols, categories, selector refs and chained-fixup pointer decoding) |
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`), persistent cross-binary BSim fingerprint DBs (`bsim build`/`bsim`, `similar --db`), and FLIRT-style signatures (`sig`) with 8192-byte full-length wildcard patterns, length ranges, CRC32/tail checks, arbitrary `??` patterns, and both REXSIG3 text and native REXSIGB1 binary databases |
-| IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
+| IR and dataflow | Compact per-function semantic IR (`ir`/`dataflow`) with register/flags defs/uses, implicit operands, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension/type propagation, memory access class (local/global/heap/aliased) and block-local memory SSA versions, stack-slot widths/types/address-taken state, struct field offsets, pointer-argument and return-width inference (used by the decompiler), value numbering, constant-fold/dead-def/unreachable accounting, resolved IAT/GOT/branch/import indirect call targets with import/library names and prototype arity, per-call `call_confidence`, `receiver_origins`/`vtable_slot` dispatch evidence, measurable `lift_coverage` (full/partial/unsupported mnemonics), and self-verification failures with per-row `semantic`/`lift`/`type`/`confidence`/`provenance` |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with bounded value/expression recovery (args, stack slots, fields, derefs, arithmetic, scalar SSE/floating point, division/bit ops, call args/results), call-temp folding into calls, argument-count trimming, forwarded parameter and variadic-format inference, materialized multi-write locals, direct epilogue returns and branch-join values, structured `variables` metadata (`arg_index`, `stack_offset`, type/size), use-based pointer/narrow/bool type inference (prototype, format-string, frame-slot alias and bounded direct-callee summaries), DWARF names/types, compiler ABI clear-run suppression, hidden extern globals and local-call prototypes, per-line VA provenance, paged/resumable output, bulk `decompile_all`, string/immediate annotations and return casts. DecBench comparison and wrapper: [`DecBench.md`](DecBench.md), `bench/rex_decbench_wrapper.py` |
 | Bytecode analysis | `bytecode` lists and decodes JVM class, DEX and WebAssembly methods/functions: instruction stream with offsets/bytes/operands and resolved constant-pool/member references, CFG blocks/edges/switch and exception-handler recovery, and bounded heuristic pseudocode, with the same JSON through CLI and MCP |
@@ -643,10 +643,21 @@ flags, constant/origin/width/sign-extension facts, stack-slot widths and struct
 field offsets, alias classes (`stack:*`, `global:*`, escaped), pointer-argument
 inference (also used by the decompiler), return-width inference (used for
 fallback decompiler signatures and return casts), and resolved constant
-indirect-call targets. CFG/dataflow lifting runs a deterministic worklist
-merge over CFG edges; constant/stack propagation resolves simple indirect calls
-and pointer parameters, and join blocks conservatively widen conflicting
-constants/origins.
+indirect-call targets plus PE IAT/delay and ELF/Mach-O import slots with
+import/library names and prototype arity. Every row also carries a semantic
+class, full/partial/unsupported lift status with confidence and assumptions,
+inferred type, memory access/class and `mem_in`/`mem_out` versions, program
+value number, constant-fold/dead-def/unreachable flags, segment/implicit
+operand hints and address-taken stack markers. Top-level `lift_coverage`
+reports measurable unsupported mnemonics, `analysis_passes` reports
+reachability/call resolution/value-numbering/count metrics, and `verification`
+lists structural failures (unreachable blocks, uninitialized stack reads,
+unsupported lifts). Decompile JSON carries the same metrics, per-line
+`provenance`/`confidence`, verification failures (which automatically downgrade
+status and confidence), and the deterministic `naming_policy`. CFG/dataflow
+lifting runs a deterministic worklist merge over CFG edges; constant/stack
+propagation resolves simple indirect calls and pointer parameters, and join
+blocks conservatively widen conflicting constants/origins.
 
 Indirect-call resolution and switch hardening: `callgraph`, `index`/`graph`
 and `refs` resolve indirect calls with explicit confidence levels
