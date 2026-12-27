@@ -31,12 +31,65 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   regression coverage for PE/Mach-O uniform queries, pagination/filtering,
   adjacent PDB lines, Go/BTF/CTF section parsing, fat Mach-O slices and CLI/MCP
   parity.
+- Intent search queries through CLI and MCP:
+  - `search_constants` / CLI `search-constants`: scans decoded executable
+    instructions for immediates and memory displacements matching hex,
+    decimal or named constants (FNV offset/prime, CRC32 polynomial/common
+    magic), reporting VA, section, function/name, instruction context,
+    operand index/kind/width and matched value with pagination.
+  - `search_instructions` / CLI `search-instructions`: mnemonic/operand
+    wildcard (`?`/`*`) search with `->NAME` import-resolution patterns (for
+    example `call ->CreateFileW`) across PE IAT/imports, ELF PLT/GOT and
+    Mach-O binds/stubs, returning instruction bytes/text and resolved import
+    name/library/slot.
+  - `find_string` / CLI `find-string`: one-call string-to-function join that
+    finds genuine ASCII and UTF-16LE strings matching a substring in
+    non-executable file-backed sections, expands them at NUL/nonprintable
+    boundaries, and reports VA/file offset/section/encoding/length/preview
+    plus RIP-relative/immediate/absolute code references and data pointers
+    with containing function name/address.
+  - `caller_args` / CLI `caller-args`: resolves function/import call sites
+    (including indirect calls through import slots) and recovers argument
+    values for SysV x64 and MS x64 registers from preceding instructions and
+    bounded basic-block predecessor dataflow as constants, decoded string
+    pointers, stack locals or unknown, with per-arg and per-site
+    confidence/partial markers.
+- First-class import-slot model (`src/native/analysis/03b_imports.inc`,
+  lazily built and sorted by slot VA) covering PE IAT/delay imports, ELF
+  GOT/PLT/dynsym imports and Mach-O dyld binds/GOT/stubs/undefined symbols.
+  `find_function` (alias `lookup_symbol`) searches code, import and data
+  entities with exact-first then substring matching, `ignore_case`, kind
+  filter and pagination, exposing import library, ordinal/hint, slot/RVA/stub
+  metadata and noting that import slots are addressable by refs/callers.
+  `refs`/`find_xrefs` and `callers` now resolve IAT/GOT/bind slot targets
+  (by VA or name) to call/indirect references through the slot or PLT stub;
+  `callers` also accepts function/import names.
+- Function listing filters: `list_functions`/`funcs` accept substring and
+  ignore-case options (`--substring`, `--ignore-case`) while preserving the
+  unfiltered fast path.
+- Genuine string segmentation: native `strings` now scans only
+  non-executable file-backed sections when executable sections exist
+  (whole-file for raw/non-object inputs), segments at NUL/nonprintable
+  boundaries, detects ASCII and UTF-16LE with an `encoding` field, and emits
+  VA/file offset/section/length/preview; `search --string` matches both
+  encodings genuinely using the same section filtering. `wstrings` and raw
+  behavior are preserved.
+- Structured invalid-input diagnostics now include optional `hint` and
+  `accepted` fields (odd-length/invalid hex bytes, bad search/signature/
+  foreign modes, unknown query operation and unknown MCP tool) while keeping
+  existing error codes stable.
+- Graph cache format version 6 classifies import-slot nodes/call-through
+  references and preserves dependency-resolved import display names; README
+  documents the internal import lookup helpers.
+- Added native CLI/MCP parity tests for intent search, string segmentation and
+  encoding, import slots in refs/callers/caller args, substring function
+  filters, pagination and malformed-input hints.
 
 ### Fixed
 
 - `go` and MCP `go_symbols` now advance past the second page, including when filtering by name.
 
-### Added
+### Added (prior unreleased)
 
 - Coverage honesty and provenance: `analyze` now reports a `coverage` block
   with executable/covered/unexplored byte totals, unexplored ranges with

@@ -53,9 +53,9 @@ never executes the input.
 | Address mapping | Virtual address ↔ file offset, with zero-fill, unmapped and ambiguous distinctions |
 | Disassembly | Intel-syntax instructions with address, file offset, original bytes and operands |
 | Sections and symbols | Paginated sections, symbols, defined functions and dynamic imports |
-| Strings | Printable ASCII and UTF-16LE runs with offsets, preview truncation and boundary information |
+| Strings | Section-aware ASCII and UTF-16LE string segmentation in non-executable file-backed sections (whole-file for raw/non-object files) with file offset, VA, section, encoding, length, preview and boundary information |
 | Static ELF model | Summary/security hardening, segments, relocations, dynamic tags, notes, PLT/GOT and raw byte reads |
-| Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
+| Search | Genuine ASCII/UTF-16LE substring search, symbol/import names, raw hex bytes, instruction-pattern search with wildcards and `->import` resolution, constant/immediate/displacement search and string-to-reference accounting |
 | Functions and CFG | Multi-evidence discovery from symbols/FDEs/entry/init/ctor arrays/PLT plus relocations, bounded aligned data/vtable pointers, Go `.gopclntab` names, recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, per-source discovery diagnostics, cross-block jump-table recovery (4/8-byte plus byte/word relative-base and PIC base+index variants, bounded computed-goto propagation), unresolved jump evidence (`unresolved_jump_sites`), paged CFG, call graph with resolution confidence and reverse `callers` |
 | References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles plus vtable-dispatch `virtual_call` hits, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`, `import`, `library`), relocation/pointer data refs, paged persistent whole-program reference-graph cache (`index`/`graph`) across sessions with `virtual_call`/`vtable_reference`/`dependency_import` edges, per-function BSim fingerprints, cache-reusing `refs` provenance, and bounded dependency resolution (`deps`/`resolve`) with `/etc/ld.so.cache`, `$LIB`/`$PLATFORM`, shared-library symbol/version matching and diagnostics |
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, external `.gnu_debuglink` files, and standalone PDB 7.0 streams/modules/sections/symbols/aggregate fields/enumerators/C13 source lines |
@@ -140,9 +140,9 @@ is reserved for MCP messages and diagnostics go to stderr.
 | `detect_format`, `pe_info`, `macho_info`, `objc_info`, `coff_info`, `clr_info`, `pdb_info`, `archive_members`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, Windows/Mach-O/container metadata, Objective-C metadata, PDB/CLR/COFF analysis, archive/package catalogs and bytecode listing/disassembly/CFG/pseudocode |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
 | `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Format-native metadata model for ELF, PE and Mach-O (hardening, sections/segments, relocations, imports/exports/dylibs, notes/debug directory, resolved PLT stubs) |
-| `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
+| `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions (with substring/ignore_case filters), per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump/import-slot call sites (target by VA or name) |
 | `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
-| `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
+| `read_bytes`, `search`, `wstrings`, `search_constants`, `search_instructions`, `find_string`, `find_function`, `lookup_symbol`, `caller_args` | Bounded byte reads, string/symbol/hex search, UTF-16LE string pages, constant/instruction intent search, one-call string→function joins, first-class code/import/data symbol lookup and call-site argument recovery |
 | `line`, `dwarf`, `decompile`, `decompile_all`, `inline` | DWARF or PDB C13 source-line lookup, DWARF units/types/variables/ranges/locations, pageable heuristic C-like pseudocode (single function or function pages) and reconstructed inlined call frames |
 | `analyze`, `vtables`, `demangle`, `signatures`, `similar_functions`, `bsim_build`, `build_index`, `reference_graph`, `ir_function`, `dataflow_function`, `dependencies`, `resolve_imports`, `diff_binaries`, `annotate`, `list_annotations`, `delete_annotation`, `patch_preview`, `patch_apply`, `emulate_function`, `debug_run`, `cache_gc`, `query`, `btf`, `ctf`, `go_symbols`, `core_dump`, `debug_info`, `inspect_foreign` | Coverage, RTTI/vtables, demangling/signatures, similarity/BSim, persistent graph cache, IR/dataflow, dependency resolution, diff/patch/annotation workflows, bounded emulation/debug launch, cache GC, capability-scoped queries and additional metadata readers |
 | `coverage_gaps`, `list_store`, `read_artifact`, `read_decompilation`, `start_sweep`, `sweep_job_status`, `read_sweep_page`, `cancel_sweep` | Page through unexplored executable ranges with reasons, list/reload SHA-256-identified durable artifacts and cache files, and run resumable detached sweep jobs with progress, paged results and replayable `next_call` continuations |
@@ -212,9 +212,15 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex search ./program --symbol main
 ./build/rex search ./program --bytes 4889e5
 ./build/rex wstrings ./program --limit 16
+./build/rex search-constants ./program --value FNV_OFFSET --limit 8
+./build/rex search-instructions ./program --pattern 'call ->CreateFileW'
+./build/rex find-string ./program --substring usage --limit 8
+./build/rex find-function ./program --substring puts --kind import --ignore-case
+./build/rex caller-args ./program --name puts --limit 8
 
 # Functions, CFG, call graph and references
 ./build/rex funcs ./program --limit 16
+./build/rex funcs ./program --name handler --substring --ignore-case
 ./build/rex func ./program --va 0x401000
 ./build/rex cfg ./program --va 0x401000 --limit 128
 ./build/rex callgraph ./program --va 0x401000 --depth 2 --limit 64
@@ -309,7 +315,7 @@ src/serialize.blood         Compact JSON serializers and escaping
 src/mcp/server.blood        Stdio JSON-RPC MCP server and tool dispatch
 src/native/rex_common.h     Shared SIMD, JSON, mapping-cache and UTF-8 helpers
 src/native/x86.c            Capstone decode, disassembly and xref fast paths
-src/native/strings.c        SIMD string scanner and JSON row emitter
+src/native/strings.c        Section-aware ASCII/UTF-16LE string scanner and JSON row emitter
 src/native/symbols.c        Symbol-table scanner and JSON row emitter
 src/native/elf.c            Inspect/sections fast paths, native output and MCP I/O
 src/native/analysis.c       Unity entry point for the static analysis engine
@@ -330,6 +336,17 @@ The Blood implementation is the reference path. The native C fast paths must
 match its output byte-for-byte; parity tests cover strings, escaping, window
 crossings, symbols, functions, imports, sections, disassembly, pagination and
 name filters.
+
+The first-class import-slot model lives in `src/native/analysis/03b_imports.inc`
+and is lazily built and sorted by slot VA from PE IAT/delay imports, ELF
+GOT/PLT/dynsym imports, and Mach-O dyld binds/GOT/stubs/undefined symbols.
+Import rows carry library, ordinal/hint, slot and RVA metadata; slots are
+addressable by `refs`/`find_xrefs` and `callers`. Unity-build internal lookup
+helpers (not exported as a public ABI) are `ensure_imports_loaded()`,
+`import_find_slot()`, `import_find_stub()`, `import_find_name_exact()`,
+`import_find_name_substr()`, `imp_source_name()` and
+`imp_emit_import_fields()`; they are shared by `find_function`,
+`search_instructions`, `search_constants`, `caller_args`, `refs` and `callers`.
 
 Bulk `strings`, symbol, section, inspect and disassembly queries use native
 fast paths that keep file mappings cached, write compact JSON directly into
@@ -679,7 +696,7 @@ edges from CFG instructions, switch tables, relocations, data pointers, vtable
 methods, virtual calls, exception edges and dependency-import edges) under
 `$REX_CACHE_DIR`, `$XDG_CACHE_HOME/rex` or `~/.cache/rex`, validated against
 file identity (dev/inode/size/mtime/ctime) and mmap-loaded for low-memory
-queries. Cache format version 5 stores nodes, edges, outgoing indexes, names and
+queries. Cache format version 6 stores nodes, edges, outgoing indexes, names and
 function fingerprints in bounded pages (65,536 nodes / 131,072 edges / 2 MiB
 names / 4,096 fingerprints per page), raising effective limits to 4M nodes,
 8M edges, 128 MiB names and 1M fingerprints with `paged:true`, `pages`,
