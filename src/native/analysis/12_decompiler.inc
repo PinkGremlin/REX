@@ -894,6 +894,12 @@ typedef struct {
     int failed;
 } DecCtx;
 
+static void arch_render_block(const CFG *cfg, const RBlock *block,
+                              DecBlockRender *br, DecCtx *cx);
+static void arch_prepend_decls(DecCtx *cx);
+static int emit_arch_decompile_query(Buf *out, uint64_t va,
+                                     uint64_t line_start, uint64_t line_limit);
+
 static DecCtx *g_dec_ctx;
 static uint8_t dec_xmm_used[16];
 static uint8_t dec_xmm_param_mask;
@@ -5016,6 +5022,8 @@ static int dec_block_is_abi_trap(const CFG *cfg, int bi);
 
 static int dec_block_is_ret_only(const CFG *cfg, int bi)
 {
+    if (G.arch != REX_ARCH_X86_64)
+        return 0;
     if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
         return 0;
     const RBlock *b = &cfg->blocks[bi];
@@ -5540,6 +5548,10 @@ static int dec_preceding_eax_zero(const CFG *cfg, const RBlock *block,
 static void dec_render_block(const CFG *cfg, const RBlock *block,
                              DecBlockRender *br, DecCtx *cx)
 {
+    if (G.arch != REX_ARCH_X86_64) {
+        arch_render_block(cfg, block, br, cx);
+        return;
+    }
     Buf line = {0}, tmp1 = {0}, tmp2 = {0}, condb = {0};
     memset(br, 0, sizeof *br);
     br->switch_jt = -1;
@@ -6613,7 +6625,7 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
             uint64_t bva = br.branch_va ? br.branch_va : block->start;
             int t_ret = t >= 0 && si->ret_only[t];
             int f_ret = f >= 0 && si->ret_only[f];
-            if (br.branch_direct && (t_ret || f_ret)) {
+            if (G.arch == REX_ARCH_X86_64 && br.branch_direct && (t_ret || f_ret)) {
                 Buf ret = {0}, line = {0};
                 dec_branch_return_line(si->dcx, b, &ret);
                 const Buf *cond = t_ret ? &br.cond : &br.cond_neg;
@@ -7217,6 +7229,10 @@ static void dec_prepend_local_decls(DecCtx *cx)
 {
     if (!cx || !s_lines)
         return;
+    if (G.arch != REX_ARCH_X86_64) {
+        arch_prepend_decls(cx);
+        return;
+    }
     char **extra = NULL;
     size_t nextra = 0, capextra = 0;
     for (uint16_t j = 0; j < cx->njoins; ++j) {
@@ -7856,6 +7872,8 @@ static void dec_emit_var_json(Buf *out, int *first, const char *name,
 
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
+    if (G.arch != REX_ARCH_X86_64)
+        return emit_arch_decompile_query(out, va, line_start, line_limit);
     dec_abi_init();
     dec_signature_param_mask = 0;
     dec_xmm_param_mask = 0;

@@ -22,6 +22,7 @@
 #include "analysis/11_dwarf.inc"
 #include "analysis/18_indirect.inc"
 #include "analysis/12_decompiler.inc"
+#include "analysis/23_arch_decompiler.inc"
 #include "analysis/14_libs.inc"
 #include "analysis/15_similar.inc"
 #include "analysis/16_graph.inc"

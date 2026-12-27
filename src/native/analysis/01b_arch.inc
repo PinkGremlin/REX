@@ -170,9 +170,21 @@ static int arch_insn_is_jump(const cs_insn *ci)
     if (insn_has_group(ci, CS_GRP_JUMP)) return 1;
     if (G.arch == REX_ARCH_ARM || G.arch == REX_ARCH_AARCH64) {
         const char *m = ci->mnemonic;
-        return m[0] == 'b' && m[1] != 0 && m[1] != 'l' && m[1] != 'i' /* b, bx, bcc, b.w, cbz-like */
-            || !strcmp(m, "cbz") || !strcmp(m, "cbnz") || !strcmp(m, "tbz")
-            || !strcmp(m, "tbnz") || !strcmp(m, "br");
+        if (!strcmp(m, "b") || !strcmp(m, "b.w") || !strcmp(m, "bx")
+            || !strcmp(m, "br") || !strcmp(m, "cbz") || !strcmp(m, "cbnz")
+            || !strcmp(m, "tbz") || !strcmp(m, "tbnz") || !strcmp(m, "tbb")
+            || !strcmp(m, "tbh"))
+            return 1;
+        if (G.arch == REX_ARCH_ARM) {
+            static const char *const cc[] = {
+                "beq","bne","bcs","bhs","bcc","blo","bmi","bpl","bvs","bvc",
+                "bhi","bls","bge","blt","bgt","ble","bal"
+            };
+            for (size_t i = 0; i < sizeof cc / sizeof cc[0]; ++i)
+                if (!strcmp(m, cc[i])) return 1;
+            return 0;
+        }
+        return !strncmp(m, "b.", 2);
     }
     return 0;
 }
@@ -186,9 +198,13 @@ static int arch_insn_is_ret(const cs_insn *ci)
             || ci->id == X86_INS_IRET || ci->id == X86_INS_IRETD
             || ci->id == X86_INS_IRETQ;
     if (G.arch == REX_ARCH_ARM) {
-        if (!strcmp(ci->mnemonic, "pop") && strstr(ci->op_str, "pc"))
+        if (!strncmp(ci->mnemonic, "pop", 3) && strstr(ci->op_str, "pc"))
             return 1;
-        return !strcmp(ci->mnemonic, "bx") && !strcmp(ci->op_str, "lr");
+        if (!strcmp(ci->mnemonic, "bx") && !strcmp(ci->op_str, "lr"))
+            return 1;
+        if (!strcmp(ci->mnemonic, "mov") && !strcmp(ci->op_str, "pc, lr"))
+            return 1;
+        return 0;
     }
     if (G.arch == REX_ARCH_AARCH64)
         return !strcmp(ci->mnemonic, "ret");
@@ -247,21 +263,21 @@ static int arch_insn_imm_target(const cs_insn *ci, uint64_t *target)
     }
     if (G.arch == REX_ARCH_ARM) {
         const cs_arm *a = &ci->detail->arm;
-        if (a->op_count < 1)
-            return 0;
-        if (a->operands[0].type == ARM_OP_IMM) {
-            *target = (uint64_t)a->operands[0].imm & ~1ull;
-            return 1;
+        for (int i = (int)a->op_count - 1; i >= 0; --i) {
+            if (a->operands[i].type == ARM_OP_IMM) {
+                *target = (uint64_t)a->operands[i].imm & ~1ull;
+                return 1;
+            }
         }
         return 0;
     }
     if (G.arch == REX_ARCH_AARCH64) {
         const cs_arm64 *a = &ci->detail->arm64;
-        if (a->op_count < 1)
-            return 0;
-        if (a->operands[0].type == ARM64_OP_IMM) {
-            *target = (uint64_t)a->operands[0].imm;
-            return 1;
+        for (int i = (int)a->op_count - 1; i >= 0; --i) {
+            if (a->operands[i].type == ARM64_OP_IMM) {
+                *target = (uint64_t)a->operands[i].imm;
+                return 1;
+            }
         }
         return 0;
     }

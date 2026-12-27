@@ -3751,6 +3751,51 @@ test "decompiler preserves arguments across PLT and unlocked libc calls" {
 }
 
 @tag("integration")
+test "ARM, AArch64 and x86-32 ELF code analysis and decompilation work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-arch")?
+        defer dir.close_quiet()
+        let csrc = dir.join("arch.c")?
+        std.sys.write_text(csrc, "int add(int a, int b) { return a + b; }\nint sum3(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) s += p[i]; return s; }\n")?
+        let targets = [
+            ("arm.o", ["--target=armv7-linux-gnueabihf", "-O1", "-c"]),
+            ("a64.o", ["--target=aarch64-linux-gnu", "-O1", "-c"]),
+            ("x86.o", ["--target=i386-linux-gnu", "-O1", "-c"]),
+        ]
+        for item in targets {
+            let (name, flags) = item
+            let obj = dir.join(name)?
+            let cc = std.sys.command("clang")
+            let args = Vec.with_capacity<str>(6)
+            for f in flags { args.push(f.clone()) }
+            args.push(csrc.clone()); args.push("-o"); args.push(obj.clone())
+            cc.args = move args
+            cc.timeout_ns = CHILD_TIMEOUT
+            let built = try { std.sys.Process.run_status(cc)? } catch {
+                std.sys.IoError { .. } => return (),
+            }
+            if built.status != .Code(0) { return () }
+            let h = run_rex(["inspect", obj.clone()])?
+            assert h.status == .Code(0) && h.stderr.is_empty()
+            assert h.stdout.contains("\"format\":\"ELF")
+            let fq = run_rex(["funcs", obj.clone(), "--name", "add"])?
+            assert fq.status == .Code(0) && fq.stderr.is_empty()
+            let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let di = run_rex(["disasm", obj.clone(), "--va", va.clone(), "--count", "2"])?
+            assert di.status == .Code(0) && di.stdout.contains("\"instructions\"")
+            let cfg = run_rex(["cfg", obj.clone(), "--va", va.clone()])?
+            assert cfg.status == .Code(0) && cfg.stdout.contains("\"blocks_total\"")
+            let dec = run_rex(["decompile", obj, "--va", va])?
+            assert dec.status == .Code(0) && dec.stderr.is_empty()
+            let j = std.json.Cursor.new(dec.stdout)
+            assert j.field("signature")?.as_str()?.contains("add(")
+            assert dec.stdout.contains("return ")
+            assert j.field("lines_emitted")?.as_u64()? > 0
+        }
+    }
+}
+
+@tag("integration")
 test "multi-format readers cover PE, Mach-O, APK, DEX, Java and WASM" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-formats")?

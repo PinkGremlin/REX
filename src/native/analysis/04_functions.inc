@@ -261,6 +261,40 @@ static int discover_validate_code_start(uint64_t va)
     return discover_decode_terminal(va, 12);
 }
 
+/* ARM EHABI index table: each 8-byte entry is encoded relative to its own
+   address (PREL31) and identifies a function start even without symbols. */
+static void collect_arm_exidx_functions(RexFunc **arr, size_t *n, size_t *cap,
+                                        FuncAddrSet *seen)
+{
+    if (G.arch != REX_ARCH_ARM)
+        return;
+    load_sections();
+    if (!G.sec_valid || !G.secs)
+        return;
+    for (size_t si = 0; si < G.shnum; ++si) {
+        const RexSec *sec = &G.secs[si];
+        int is_exidx = sec->type == 0x70000001u
+            || (sec->name_len == 10 && memcmp(sec->name, ".ARM.exidx", 10) == 0);
+        if (!is_exidx || sec->size < 8 || sec->off > G.size
+            || sec->size > G.size - sec->off)
+            continue;
+        uint64_t count = sec->size / 8;
+        if (count > 65536) count = 65536;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint8_t *p = G.map + sec->off + i * 8;
+            uint32_t w = rex_rd32(p);
+            int32_t off = (int32_t)(w << 1) >> 1;
+            uint64_t entry_va = sec->addr + i * 8;
+            uint64_t fn = (entry_va + (int64_t)off) & ~1ull;
+            if (!analyze_is_code_va(fn))
+                continue;
+            if (!func_addr_set_add(seen, fn))
+                continue;
+            func_add(arr, n, cap, fn, 0, NULL, 0, FUNC_SRC_EH_FRAME, 0, 0);
+        }
+    }
+}
+
 static void collect_go_pclntab_functions(RexFunc **arr, size_t *n, size_t *cap,
                                          FuncAddrSet *seen)
 {
@@ -704,6 +738,11 @@ static void ensure_funcs_loaded(void)
             func_add(&arr, &n, &cap, G.fdes[i].start, G.fdes[i].end,
                      NULL, 0, FUNC_SRC_EH_FRAME, 0, 0);
         }
+    }
+    {
+        FuncAddrSet exseen = {0};
+        collect_arm_exidx_functions(&arr, &n, &cap, &exseen);
+        func_addr_set_free(&exseen);
     }
     if (G.e_entry)
         func_add(&arr, &n, &cap, G.e_entry, 0, NULL, 0, FUNC_SRC_ENTRY, 0, 0);
