@@ -2368,7 +2368,7 @@ test "IR SSA def-use liveness types and field aliases work" {
         assert dec.status == .Code(0) && dec.stderr.is_empty()
         let sig = std.json.Cursor.new(dec.stdout).field("signature")?.as_str()?
         assert sig.starts_with("u32 add(")
-        assert dec.stdout.contains("return (i32)(rdi) + (i32)(rsi);")
+        assert dec.stdout.contains("return rdi + rsi;")
     }
 }
 
@@ -3564,7 +3564,7 @@ varargs_stub:
         let tva = std.json.Cursor.new(tq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
         let table = run_rex(["decompile", object.clone(), "--va", tva])?
         assert table.status == .Code(0) && table.stderr.is_empty()
-        assert table.stdout.contains("if ((u64)((i32)(rdi)) > (u64)(0x3)) return 0xffffffff;")
+        assert table.stdout.contains("if ((u64)(rdi) > (u64)(0x3)) return 0xffffffff;")
         assert table.stdout.contains("*(u8*)") && table.stdout.contains(rova)
         assert !table.stdout.contains("goto *") && !table.stdout.contains("return rax;")
 
@@ -3595,6 +3595,119 @@ varargs_stub:
         assert vdec.stdout.contains("\"signature\":\"u64 varargs_stub(void)\"")
         assert vdec.stdout.contains("return 0x5;")
         assert !vdec.stdout.contains("unsupported: movaps") && !vdec.stdout.contains("if (")
+    }
+}
+
+@tag("integration")
+test "decompiler infers use types, prototypes and ABI clears" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-types")?
+        defer dir.close_quiet()
+        let csrc = dir.join("types.c")?
+        let cbin = dir.join("types")?
+        let cb = std.bytes.Bytes.new()
+        cb.push_str("#include <stdio.h>\n")
+        cb.push_str("__attribute__((noinline)) static int rd(FILE *f){return getc(f);}\n")
+        cb.push_str("__attribute__((noinline)) int grab(FILE *f, char *buf, int n){int c; while((c=rd(f))!=-1){if(n<=1)break; *buf++=(char)c; --n;} return c;}\n")
+        cb.push_str("__attribute__((noinline)) int show(FILE *f, const char *s, unsigned long n){return fprintf(f, \"%s %lu\", s, n);}\n")
+        cb.push_str("__attribute__((noinline)) int shortmsg(void){return puts(\"%s\");}\n")
+        cb.push_str("int main(void){return 0;}\n")
+        std.sys.Fs.write(csrc, std.bytes.Bytes.into_vec(move cb))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", "-fno-inline", "-o", cbin.clone(), csrc.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert built.status == .Code(0)
+
+        let gq = run_rex(["funcs", cbin.clone(), "--name", "grab"])?
+        let gaddr = std.json.Cursor.new(gq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let gdec = run_rex(["decompile", cbin.clone(), "--va", gaddr])?
+        assert gdec.status == .Code(0) && gdec.stderr.is_empty()
+        let gj = std.json.Cursor.new(gdec.stdout)
+        assert gj.field("variables")?.index(0)?.field("type")?.as_str()? == "FILE*"
+        assert gj.field("variables")?.index(1)?.field("type")?.as_str()? == "u8*"
+        assert gj.field("variables")?.index(2)?.field("type")?.as_str()? == "u32"
+        assert gdec.stdout.contains("rd(rdi)")
+
+        let sq = run_rex(["funcs", cbin.clone(), "--name", "show"])?
+        let saddr = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let sdec = run_rex(["decompile", cbin.clone(), "--va", saddr])?
+        assert sdec.status == .Code(0) && sdec.stderr.is_empty()
+        assert sdec.stdout.contains("\"signature\":\"u64 show(void* rdi, void* rsi, u64 rdx)\"")
+        assert sdec.stdout.contains("fprintf(rdi,") && sdec.stdout.contains("rsi, rdx);")
+        let sj = std.json.Cursor.new(sdec.stdout)
+        assert sj.field("variables")?.index(0)?.field("type")?.as_str()? == "FILE*"
+        assert sj.field("variables")?.index(1)?.field("type")?.as_str()? == "u8*"
+        assert sj.field("variables")?.index(2)?.field("type")?.as_str()? == "u64"
+
+        let mq = run_rex(["funcs", cbin, "--name", "shortmsg"])?
+        let maddr = std.json.Cursor.new(mq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let mdec = run_rex(["decompile", dir.join("types")?, "--va", maddr])?
+        assert mdec.status == .Code(0) && mdec.stderr.is_empty()
+        assert mdec.stdout.contains("return puts(") && mdec.stdout.contains("%s")
+        assert !mdec.stdout.contains("puts(0x")
+
+        let asm = r#".text
+.globl abi_clear_void
+.type abi_clear_void,@function
+abi_clear_void:
+    push %rbp
+    mov %rsp,%rbp
+    mov $7,%eax
+    pop %rbp
+    fldz
+    fldz
+    fldz
+    fldz
+    fstp %st(0)
+    fstp %st(0)
+    fstp %st(0)
+    fstp %st(0)
+    xor %eax,%eax
+    xor %edx,%edx
+    pxor %xmm0,%xmm0
+    pxor %xmm1,%xmm1
+    ret
+.size abi_clear_void,.-abi_clear_void
+.globl narrow_arg
+.type narrow_arg,@function
+narrow_arg:
+    push %rbp
+    mov %rsp,%rbp
+    mov %edi,%eax
+    mov %ax,-4(%rbp)
+    mov $3,%eax
+    pop %rbp
+    ret
+.size narrow_arg,.-narrow_arg
+"#
+        let asmsrc = dir.join("types.s")?
+        let object = dir.join("types.o")?
+        std.sys.write_text(asmsrc, asm)?
+        let ac = std.sys.command("clang")
+        ac.args = ["-c", asmsrc, "-o", object.clone()]
+        ac.timeout_ns = CHILD_TIMEOUT
+        let abuilt = try { std.sys.Process.run_status(ac)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert abuilt.status == .Code(0)
+        let cq = run_rex(["funcs", object.clone(), "--name", "abi_clear_void"])?
+        let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let cdec = run_rex(["decompile", object.clone(), "--va", cva])?
+        assert cdec.status == .Code(0) && cdec.stderr.is_empty()
+        assert cdec.stdout.contains("\"signature\":\"void abi_clear_void(void)\"")
+        assert cdec.stdout.contains("return;")
+        assert !cdec.stdout.contains("unsupported: fldz")
+        assert !cdec.stdout.contains("unsupported: fstp")
+        assert !cdec.stdout.contains("unsupported: pxor")
+        let nq = run_rex(["funcs", object, "--name", "narrow_arg"])?
+        let nva = std.json.Cursor.new(nq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let ndec = run_rex(["decompile", dir.join("types.o")?, "--va", nva])?
+        assert ndec.status == .Code(0) && ndec.stderr.is_empty()
+        assert ndec.stdout.contains("\"signature\":\"u32 narrow_arg(u16 rdi)\"")
+        assert ndec.stdout.contains("\"type\":\"u16\"")
     }
 }
 
