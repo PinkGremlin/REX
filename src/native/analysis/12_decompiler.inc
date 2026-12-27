@@ -1935,13 +1935,57 @@ typedef struct {
 } DecKnownArity;
 
 static const DecKnownArity dec_known_arity_table[] = {
+    { "__asprintf_chk", 3, 1 },
+    { "__dprintf_chk", 3, 1 },
     { "__errno_location", 0, 0 },
+    { "__execl_chk", 2, 1 },
+    { "__execle_chk", 2, 1 },
+    { "__execlp_chk", 2, 1 },
+    { "__execv_chk", 2, 0 },
+    { "__execvp_chk", 2, 0 },
+    { "__fdelt_chk", 1, 0 },
+    { "__fgets_chk", 4, 0 },
+    { "__fgets_unlocked_chk", 4, 0 },
+    { "__fprintf_chk", 3, 1 },
+    { "__fread_chk", 5, 0 },
+    { "__fread_unlocked_chk", 5, 0 },
+    { "__getcwd_chk", 3, 0 },
+    { "__longjmp_chk", 2, 0 },
+    { "__memcpy_chk", 4, 0 },
+    { "__memmove_chk", 4, 0 },
+    { "__memset_chk", 4, 0 },
+    { "__open64_2", 2, 0 },
+    { "__open_2", 2, 0 },
+    { "__poll_chk", 3, 0 },
+    { "__ppoll_chk", 4, 0 },
+    { "__printf_chk", 2, 1 },
+    { "__read_chk", 4, 0 },
+    { "__readlink_chk", 4, 0 },
+    { "__readlinkat_chk", 5, 0 },
+    { "__realpath_chk", 3, 0 },
+    { "__recv_chk", 5, 0 },
+    { "__recvfrom_chk", 6, 0 },
+    { "__snprintf_chk", 5, 1 },
+    { "__sprintf_chk", 4, 1 },
     { "__stack_chk_fail", 0, 0 },
+    { "__strcat_chk", 3, 0 },
+    { "__strcpy_chk", 3, 0 },
+    { "__strlen_chk", 2, 0 },
+    { "__strncat_chk", 4, 0 },
+    { "__strncpy_chk", 4, 0 },
+    { "__syslog_chk", 3, 1 },
+    { "__vasprintf_chk", 4, 0 },
+    { "__vdprintf_chk", 4, 0 },
+    { "__vfprintf_chk", 4, 0 },
+    { "__vprintf_chk", 3, 0 },
+    { "__vsnprintf_chk", 6, 0 },
+    { "__vsprintf_chk", 5, 0 },
     { "_exit", 1, 0 },
     { "abort", 0, 0 },
     { "accept", 3, 0 },
     { "access", 2, 0 },
     { "aligned_alloc", 2, 0 },
+    { "asprintf", 2, 1 },
     { "atof", 1, 0 },
     { "atoi", 1, 0 },
     { "atol", 1, 0 },
@@ -1954,22 +1998,29 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "calloc", 2, 0 },
     { "chdir", 1, 0 },
     { "clearerr", 1, 0 },
+    { "clearerr_unlocked", 1, 0 },
+    { "clock", 0, 0 },
     { "clock_gettime", 2, 0 },
     { "close", 1, 0 },
     { "closedir", 1, 0 },
     { "connect", 3, 0 },
+    { "copy_file_range", 6, 0 },
     { "dcgettext", 3, 0 },
     { "dirname", 1, 0 },
     { "dlclose", 1, 0 },
     { "dlerror", 0, 0 },
     { "dlopen", 2, 0 },
     { "dlsym", 2, 0 },
+    { "dprintf", 2, 1 },
     { "dup", 1, 0 },
     { "dup2", 2, 0 },
+    { "epoll_create", 1, 0 },
+    { "epoll_create1", 1, 0 },
     { "epoll_ctl", 4, 0 },
     { "epoll_wait", 4, 0 },
     { "err", 2, 1 },
     { "errx", 2, 1 },
+    { "eventfd", 2, 0 },
     { "execl", 2, 1 },
     { "execlp", 2, 1 },
     { "execv", 2, 1 },
@@ -1977,32 +2028,50 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "fclose", 1, 0 },
     { "fcntl", 2, 1 },
     { "feof", 1, 0 },
+    { "feof_unlocked", 1, 0 },
     { "ferror", 1, 0 },
+    { "ferror_unlocked", 1, 0 },
     { "fflush", 1, 0 },
+    { "fflush_unlocked", 1, 0 },
     { "fgetc", 1, 0 },
+    { "fgetc_unlocked", 1, 0 },
     { "fgets", 3, 0 },
+    { "fgets_unlocked", 3, 0 },
     { "fileno", 1, 0 },
+    { "fileno_unlocked", 1, 0 },
+    { "flockfile", 1, 0 },
     { "fopen", 2, 0 },
     { "fork", 0, 0 },
     { "fprintf", 2, 1 },
     { "fputc", 2, 0 },
+    { "fputc_unlocked", 2, 0 },
     { "fputs", 2, 0 },
+    { "fputs_unlocked", 2, 0 },
     { "fread", 4, 0 },
+    { "fread_unlocked", 4, 0 },
     { "free", 1, 0 },
     { "freeaddrinfo", 1, 0 },
     { "freopen", 3, 0 },
     { "fscanf", 2, 1 },
     { "fseek", 3, 0 },
     { "fstat", 2, 0 },
+    { "ftrylockfile", 1, 0 },
+    { "funlockfile", 1, 0 },
     { "fwrite", 4, 0 },
+    { "fwrite_unlocked", 4, 0 },
     { "gai_strerror", 1, 0 },
     { "getaddrinfo", 4, 0 },
     { "getc", 1, 0 },
+    { "getc_unlocked", 1, 0 },
+    { "getchar_unlocked", 0, 0 },
     { "getcwd", 2, 0 },
+    { "getdelim", 4, 0 },
     { "getegid", 0, 0 },
+    { "getentropy", 2, 0 },
     { "getenv", 1, 0 },
     { "geteuid", 0, 0 },
     { "getgid", 0, 0 },
+    { "getline", 3, 0 },
     { "getopt", 3, 0 },
     { "getopt_long", 5, 0 },
     { "getopt_long_only", 5, 0 },
@@ -2010,10 +2079,12 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "getpgrp", 0, 0 },
     { "getpid", 0, 0 },
     { "getppid", 0, 0 },
+    { "getrandom", 3, 0 },
     { "getsockopt", 5, 0 },
     { "gettext", 1, 0 },
     { "gettimeofday", 2, 0 },
     { "getuid", 0, 0 },
+    { "getw", 1, 0 },
     { "gmtime", 1, 0 },
     { "gsignal", 1, 0 },
     { "htonl", 1, 0 },
@@ -2050,18 +2121,29 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "open64", 2, 1 },
     { "opendir", 1, 0 },
     { "pclose", 1, 0 },
+    { "perror", 1, 0 },
     { "pipe", 1, 0 },
     { "poll", 2, 0 },
     { "popen", 2, 0 },
     { "posix_memalign", 3, 0 },
     { "pread", 4, 0 },
+    { "preadv", 4, 0 },
     { "printf", 1, 1 },
+    { "pthread_attr_destroy", 1, 0 },
+    { "pthread_attr_init", 1, 0 },
+    { "pthread_attr_setdetachstate", 2, 0 },
+    { "pthread_attr_setstacksize", 2, 0 },
     { "pthread_cond_broadcast", 1, 0 },
     { "pthread_cond_destroy", 1, 0 },
     { "pthread_cond_init", 2, 0 },
     { "pthread_cond_signal", 2, 0 },
+    { "pthread_cond_timedwait", 3, 0 },
     { "pthread_cond_wait", 2, 0 },
+    { "pthread_condattr_destroy", 1, 0 },
+    { "pthread_condattr_init", 1, 0 },
+    { "pthread_condattr_setclock", 2, 0 },
     { "pthread_create", 4, 0 },
+    { "pthread_detach", 1, 0 },
     { "pthread_exit", 1, 0 },
     { "pthread_getspecific", 1, 0 },
     { "pthread_join", 2, 0 },
@@ -2069,19 +2151,35 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "pthread_mutex_destroy", 1, 0 },
     { "pthread_mutex_init", 1, 0 },
     { "pthread_mutex_lock", 1, 0 },
+    { "pthread_mutex_timedlock", 2, 0 },
     { "pthread_mutex_trylock", 1, 0 },
     { "pthread_mutex_unlock", 1, 0 },
+    { "pthread_mutexattr_destroy", 1, 0 },
     { "pthread_mutexattr_init", 1, 0 },
+    { "pthread_mutexattr_settype", 2, 0 },
+    { "pthread_once", 2, 0 },
+    { "pthread_rwlock_destroy", 1, 0 },
+    { "pthread_rwlock_init", 2, 0 },
+    { "pthread_rwlock_rdlock", 1, 0 },
+    { "pthread_rwlock_unlock", 1, 0 },
+    { "pthread_rwlock_wrlock", 1, 0 },
     { "pthread_self", 0, 0 },
     { "pthread_setspecific", 2, 0 },
+    { "putc", 2, 0 },
+    { "putc_unlocked", 2, 0 },
     { "putchar", 1, 0 },
+    { "putchar_unlocked", 1, 0 },
     { "puts", 1, 0 },
+    { "putw", 2, 0 },
     { "pwrite", 4, 0 },
+    { "pwritev", 4, 0 },
     { "qsort", 4, 0 },
     { "rand", 0, 0 },
     { "read", 3, 0 },
+    { "readv", 3, 0 },
     { "realloc", 2, 0 },
     { "realpath", 2, 0 },
+    { "recv", 4, 0 },
     { "recvfrom", 6, 0 },
     { "regcomp", 3, 0 },
     { "regexec", 5, 0 },
@@ -2091,6 +2189,8 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "scanf", 1, 1 },
     { "sched_yield", 0, 0 },
     { "select", 5, 0 },
+    { "send", 4, 0 },
+    { "sendfile", 4, 0 },
     { "sendto", 6, 0 },
     { "setlocale", 2, 0 },
     { "setsockopt", 5, 0 },
@@ -2099,9 +2199,11 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "sigaddset", 2, 0 },
     { "sigemptyset", 1, 0 },
     { "signal", 2, 0 },
+    { "signalfd", 3, 0 },
     { "sleep", 1, 0 },
     { "snprintf", 3, 1 },
     { "socket", 3, 0 },
+    { "splice", 6, 0 },
     { "sprintf", 2, 1 },
     { "srand", 1, 0 },
     { "sscanf", 2, 1 },
@@ -2130,19 +2232,25 @@ static const DecKnownArity dec_known_arity_table[] = {
     { "sync", 0, 0 },
     { "syscall", 1, 1 },
     { "system", 1, 0 },
+    { "tee", 4, 0 },
     { "textdomain", 1, 0 },
     { "time", 1, 0 },
+    { "timerfd_create", 2, 0 },
     { "tolower", 1, 0 },
     { "toupper", 1, 0 },
     { "unlink", 1, 0 },
     { "usleep", 1, 0 },
+    { "vasprintf", 3, 0 },
+    { "vdprintf", 3, 0 },
     { "vfork", 0, 0 },
     { "vfprintf", 3, 0 },
+    { "vmsplice", 4, 0 },
     { "vprintf", 2, 0 },
     { "vsnprintf", 4, 0 },
     { "warn", 1, 1 },
     { "warnx", 1, 1 },
-    { "write", 3, 0 }
+    { "write", 3, 0 },
+    { "writev", 3, 0 },
 };
 
 static int dec_str_compare(const char *a, size_t alen, const char *b)
@@ -2155,19 +2263,44 @@ static int dec_str_compare(const char *a, size_t alen, const char *b)
     return alen < n ? -1 : 1;
 }
 
-static int dec_known_arity(const uint8_t *name, size_t len, int *max_only)
+static const DecKnownArity *dec_known_bsearch(const char *name, size_t len)
 {
     size_t lo = 0, hi = sizeof dec_known_arity_table / sizeof dec_known_arity_table[0];
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int c = dec_str_compare((const char *)name, len, dec_known_arity_table[mid].name);
-        if (c == 0) {
-            *max_only = dec_known_arity_table[mid].variadic;
-            return dec_known_arity_table[mid].arity;
-        }
+        int c = dec_str_compare(name, len, dec_known_arity_table[mid].name);
+        if (c == 0)
+            return &dec_known_arity_table[mid];
         if (c < 0) hi = mid; else lo = mid + 1;
     }
-    return -1;
+    return NULL;
+}
+
+static int dec_known_arity(const uint8_t *name, size_t len, int *max_only)
+{
+    if (!name || !len)
+        return -1;
+    const char *nm = (const char *)name;
+    const DecKnownArity *e = dec_known_bsearch(nm, len);
+    if (!e) {
+        /* glibc emits ABI-tagged aliases such as __isoc99_sscanf and
+           __isoc23_strtoul; the underlying prototype is unchanged. */
+        static const char *const prefixes[] = {
+            "__isoc99_", "__isoc23_", "__isoc23_", "__isoc94_", "__isoc2a_",
+            "__builtin_", "__GI_", "__REDIRECT_", "__hidden_",
+        };
+        for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0] && !e; ++i) {
+            size_t pl = strlen(prefixes[i]);
+            if (len > pl && !memcmp(nm, prefixes[i], pl))
+                e = dec_known_bsearch(nm + pl, len - pl);
+        }
+        if (!e && len > 4 && !memcmp(nm + len - 4, "_2", 2))
+            e = dec_known_bsearch(nm, len - 2);
+    }
+    if (!e)
+        return -1;
+    *max_only = e->variadic;
+    return e->arity;
 }
 
 /* Resolve the arity of a direct callee that is a thin tail-jump wrapper
@@ -2217,6 +2350,48 @@ static int dec_wrapper_arity(uint64_t target, int *variadic, int depth)
     }
     if (insns)
         cs_free(insns, cnt);
+    return res;
+}
+
+/* True when target's entry is a tail-jump/PLT thunk whose body forwards
+   arguments untouched; scanning that body for argument reads would falsely
+   trim real call arguments. */
+static int dec_thin_wrapper(uint64_t target, int depth)
+{
+    if (!target || depth > 4 || !is_exec_va(target) || !cfg_ensure_handle())
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(target, &off, &avail) || avail < 2)
+        return 0;
+    uint8_t buf[32];
+    size_t len = avail < sizeof buf ? (size_t)avail : sizeof buf;
+    memcpy(buf, G.map + off, len);
+    cs_insn *insns = NULL;
+    size_t cnt = cs_disasm(G.cfg_handle, buf, len, target, 2, &insns);
+    int res = 0;
+    if (insns && cnt >= 1) {
+        const cs_insn *ci = &insns[0];
+        /* endbr64/endbr32/padding before a tail jump is common on CET hosts */
+        if (cnt >= 2 && (!strcmp(ci->mnemonic, "endbr64")
+                         || !strcmp(ci->mnemonic, "endbr32")
+                         || !strcmp(ci->mnemonic, "nop")))
+            ci = &insns[1];
+        if (!strcmp(ci->mnemonic, "jmp") && ci->detail) {
+            const cs_x86 *x = &ci->detail->x86;
+            if (x->op_count >= 1) {
+                if (x->operands[0].type == X86_OP_IMM) {
+                    uint64_t t = (uint64_t)x->operands[0].imm;
+                    res = t != target;
+                } else if (x->operands[0].type == X86_OP_MEM
+                           && x->operands[0].mem.base == X86_REG_RIP) {
+                    res = 1;
+                }
+            }
+        }
+    }
+    if (insns)
+        cs_free(insns, cnt);
+    (void)depth;
     return res;
 }
 
@@ -2313,9 +2488,17 @@ static int dec_call_arity(DecCtx *cx, const DecState *s, int direct,
         else
             argc = known;
     } else if (direct && target && argc > 0) {
-        int callee_n = dec_callee_arg_count(cx, target);
-        if (callee_n >= 0 && callee_n < argc)
-            argc = callee_n;
+        /* PLT/import stubs forward arguments without touching them; scanning
+           the stub body would report zero live argument registers and erase
+           real call arguments. Only trim against a real local function body. */
+        const uint8_t *pnm = NULL;
+        size_t pnl = 0;
+        int is_plt = plt_name_for_va(target, NULL, NULL, &pnm, &pnl);
+        if (!is_plt && !dec_thin_wrapper(target, 0)) {
+            int callee_n = dec_callee_arg_count(cx, target);
+            if (callee_n >= 0 && callee_n < argc)
+                argc = callee_n;
+        }
     }
     (void)cx;
     return argc;

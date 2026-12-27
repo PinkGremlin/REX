@@ -3712,6 +3712,45 @@ narrow_arg:
 }
 
 @tag("integration")
+test "decompiler preserves arguments across PLT and unlocked libc calls" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-arity")?
+        defer dir.close_quiet()
+        let csrc = dir.join("arity.c")?
+        let cbin = dir.join("arity")?
+        let cb = std.bytes.Bytes.new()
+        cb.push_str("#define _GNU_SOURCE\n#include <stdio.h>\n")
+        cb.push_str("__attribute__((noinline)) int check(FILE *f){return ferror_unlocked(f);}\n")
+        cb.push_str("__attribute__((noinline)) int emit(FILE *f, const char *s){return fputs_unlocked(s, f);}\n")
+        cb.push_str("__attribute__((noinline)) int putb(int c, FILE *f){return putc_unlocked(c, f);}\n")
+        cb.push_str("int main(void){return check(stdin) + emit(stdout, \"x\");}\n")
+        std.sys.Fs.write(csrc, std.bytes.Bytes.into_vec(move cb))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", "-fno-inline", "-o", cbin.clone(), csrc.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert built.status == .Code(0)
+        let cq = run_rex(["funcs", cbin.clone(), "--name", "check"])?
+        let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let cdec = run_rex(["decompile", cbin.clone(), "--va", cva])?
+        assert cdec.status == .Code(0) && cdec.stderr.is_empty()
+        assert cdec.stdout.contains("ferror_unlocked(rdi)")
+        let eq = run_rex(["funcs", cbin.clone(), "--name", "emit"])?
+        let eva = std.json.Cursor.new(eq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let edec = run_rex(["decompile", cbin.clone(), "--va", eva])?
+        assert edec.status == .Code(0) && edec.stderr.is_empty()
+        assert edec.stdout.contains("fputs_unlocked(rsi, rdi)")
+        let pq = run_rex(["funcs", cbin, "--name", "putb"])?
+        let pva = std.json.Cursor.new(pq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let pdec = run_rex(["decompile", dir.join("arity")?, "--va", pva])?
+        assert pdec.status == .Code(0) && pdec.stderr.is_empty()
+        assert pdec.stdout.contains("putc_unlocked(") && pdec.stdout.contains("rsi)")
+    }
+}
+
+@tag("integration")
 test "multi-format readers cover PE, Mach-O, APK, DEX, Java and WASM" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-formats")?
