@@ -5236,9 +5236,10 @@ static void dec_ty_callee_summary(uint64_t target, uint8_t out[6])
                 if (!G.cfg_insn->detail)
                     continue;
                 const cs_x86 *cx = &G.cfg_insn->detail->x86;
+                int is_lea = G.cfg_insn->id == X86_INS_LEA;
                 for (uint8_t oi = 0; oi < cx->op_count; ++oi) {
                     const cs_x86_op *op = &cx->operands[oi];
-                    if (op->type != X86_OP_MEM
+                    if (is_lea || op->type != X86_OP_MEM
                         || op->mem.base == X86_REG_INVALID)
                         continue;
                     int bc = reg_canon_idx(op->mem.base);
@@ -8304,7 +8305,8 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
                     for (int ai = 0; ai < dec_arg_count; ++ai) {
                         if (bi == arg_canon[ai]) { arg_pointer[ai] = 1; break; }
                     }
-                if (op->mem.index == X86_REG_INVALID && op->mem.disp != 0) {
+                if (!is_lea && op->mem.index == X86_REG_INVALID
+                    && op->mem.disp != 0) {
                     int ok = (bi == 6 && op->mem.disp < 0)
                           || (bi == 7 && op->mem.disp > -0x20001 && op->mem.disp < 0x20001);
                     if (ok) {

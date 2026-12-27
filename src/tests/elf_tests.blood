@@ -1428,6 +1428,23 @@ test "demangle, vtables, stripped RTTI and signatures work" {
         let go2 = run_rex(["demangle", "pkg.foo%2ebar.abi0"])?
         assert go2.status == .Code(0) && go2.stderr.is_empty()
         assert std.json.Cursor.new(go2.stdout).field("output")?.as_str()? == "pkg.foo.bar"
+        let ms1 = run_rex(["demangle", "?add@S@ns@@QEAAHHH@Z"])?
+        assert ms1.status == .Code(0) && ms1.stderr.is_empty()
+        assert std.json.Cursor.new(ms1.stdout).field("demangled")?.as_bool()? == true
+        assert std.json.Cursor.new(ms1.stdout).field("output")?.as_str()? == "public: int __cdecl ns::S::add(int, int)"
+        let ms2 = run_rex(["demangle", "?take@@YAHPEAUS@@U1@AEBU1@@Z"])?
+        assert ms2.status == .Code(0) && ms2.stderr.is_empty()
+        assert std.json.Cursor.new(ms2.stdout).field("output")?.as_str()? == "int __cdecl take(struct S *, struct S, struct S const &)"
+        let ms3 = run_rex(["demangle", "?var@@3HA"])?
+        assert std.json.Cursor.new(ms3.stdout).field("output")?.as_str()? == "int var"
+        let ms4 = run_rex(["demangle", "??0S@@QEAA@XZ"])?
+        assert std.json.Cursor.new(ms4.stdout).field("output")?.as_str()? == "public: __cdecl S::S(void)"
+        let ms5 = run_rex(["demangle", "??HS@@QEAAHH@Z"])?
+        assert std.json.Cursor.new(ms5.stdout).field("output")?.as_str()? == "public: int __cdecl S::operator+(int)"
+        let msbad = run_rex(["demangle", "?bad@@YAX"])?
+        assert msbad.status == .Code(0) && msbad.stderr.is_empty()
+        assert std.json.Cursor.new(msbad.stdout).field("demangled")?.as_bool()? == false
+        assert std.json.Cursor.new(msbad.stdout).field("output")?.as_str()? == "?bad@@YAX"
 
         let dir = std.r#test.TempDir.with_prefix("rex-cpp")?
         defer dir.close_quiet()
@@ -4525,11 +4542,21 @@ bs = 512
 pstreams = [bytearray() for _ in range(7)]
 pstreams[1] += struct.pack('<III', 20000404, 0x12345678, 1) + bytes.fromhex('00112233445566778899aabbccddeeff')
 tpi_records = bytearray()
-payload = struct.pack('<HHIII', 2, 0, 0x1001, 0, 0) + struct.pack('<H', 8) + b'Vec\0'
-tpi_records += struct.pack('<HH', len(payload)+2, 0x1505) + payload
-payload = struct.pack('<HHIII', 3, 0, 0x1002, 0, 0) + struct.pack('<HI', 0x8004, 16) + b'Big\0'
-tpi_records += struct.pack('<HH', len(payload)+2, 0x1504) + payload
-tpi_hdr = struct.pack('<IIIIIHHII', 20040203, 56, 0x1000, 0x1002, len(tpi_records), 0xffff, 0xffff, 4, 0x1000) + struct.pack('<iI', 0, 0)*3
+def trec(kind, payload): tpi_records.extend(struct.pack('<HH', len(payload)+2, kind) + payload)
+def fmember(name, typ, off):
+    b = struct.pack('<HHI', 0x150d, 3, typ) + struct.pack('<H', off) + name.encode() + b'\0'
+    return b + b'\xf1' * ((4 - len(b) % 4) % 4)
+def fenum(name, value):
+    num = struct.pack('<H', value) if value >= 0 else struct.pack('<Hh', 0x8001, value)
+    b = struct.pack('<HH', 0x1502, 3) + num + name.encode() + b'\0'
+    return b + b'\xf1' * ((4 - len(b) % 4) % 4)
+trec(0x1203, fmember('x', 0x74, 0) + fmember('y', 0x74, 4))
+trec(0x1505, struct.pack('<HHIII', 2, 0, 0x1000, 0, 0) + struct.pack('<H', 8) + b'Vec\0')
+trec(0x1203, fmember('field', 0x74, 0) + fmember('pad', 0x74, 4))
+trec(0x1504, struct.pack('<HHIII', 2, 0, 0x1002, 0, 0) + struct.pack('<HI', 0x8004, 16) + b'Big\0')
+trec(0x1203, fenum('RED', 1) + fenum('GREEN', 2) + fenum('NEG', -1))
+trec(0x1507, struct.pack('<HHII', 3, 0, 0x74, 0x1004) + b'Color\0')
+tpi_hdr = struct.pack('<IIIIIHHII', 20040203, 56, 0x1000, 0x1006, len(tpi_records), 0xffff, 0xffff, 4, 0x1000) + struct.pack('<iI', 0, 0)*3
 assert len(tpi_hdr) == 56
 pstreams[2] += tpi_hdr + tpi_records
 sh = bytearray(40); sh[0:6] = b'.text\0'
@@ -4768,7 +4795,13 @@ print('generated in', out)
         assert pdbq.stdout.contains("\"name\":\"g_count\"") && pdbq.stdout.contains("\"rva\":\"0x1100\"")
         assert pdbq.stdout.contains("\"name\":\"Vec\"") && pdbq.stdout.contains("\"size\":\"0x8\"")
         assert pdbq.stdout.contains("\"name\":\"Big\"") && pdbq.stdout.contains("\"size\":\"0x10\"")
-        assert pdbq.stdout.contains("\"symbols_total\":3") && pdbq.stdout.contains("\"types_emitted\":2")
+        assert pdbq.stdout.contains("\"kind\":\"member\",\"name\":\"x\",\"type_index\":\"0x74\",\"type\":\"int\",\"offset\":\"0x0\"")
+        assert pdbq.stdout.contains("\"kind\":\"member\",\"name\":\"y\",\"type_index\":\"0x74\",\"type\":\"int\",\"offset\":\"0x4\"")
+        assert pdbq.stdout.contains("\"kind\":\"member\",\"name\":\"field\"")
+        assert pdbq.stdout.contains("\"kind\":\"enumerator\",\"name\":\"RED\",\"value\":1")
+        assert pdbq.stdout.contains("\"kind\":\"enumerator\",\"name\":\"NEG\",\"value\":-1")
+        assert pdbq.stdout.contains("\"underlying_type\":\"0x74\",\"underlying_type_name\":\"int\"")
+        assert pdbq.stdout.contains("\"symbols_total\":3") && pdbq.stdout.contains("\"types_emitted\":3")
         let pdbf = run_rex(["pdb", pdbp.clone(), "--name", "g_", "--limit", "5"])?
         assert pdbf.status == .Code(0) && pdbf.stdout.contains("\"symbols_matched\":1")
         assert pdbf.stdout.contains("\"name\":\"g_count\"")

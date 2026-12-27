@@ -594,7 +594,7 @@ static int pdb_cv_numeric(const uint8_t *p, size_t n, size_t *pos, uint64_t *out
     *pos += 2;
     if (leaf < 0x8000u) { *out = leaf; return 1; }
     switch (leaf) {
-    case 0x8000: if (*pos + 1 > n) return 0; *out = p[(*pos)++]; return 1;
+    case 0x8000: if (*pos + 1 > n) return 0; *out = (uint64_t)(int64_t)(int8_t)p[(*pos)++]; return 1;
     case 0x8001: if (*pos + 2 > n) return 0; *out = (uint64_t)(int64_t)(int16_t)rex_rd16(p + *pos); *pos += 2; return 1;
     case 0x8002: if (*pos + 2 > n) return 0; *out = rex_rd16(p + *pos); *pos += 2; return 1;
     case 0x8003: if (*pos + 4 > n) return 0; *out = (uint64_t)(int64_t)(int32_t)rex_rd32(p + *pos); *pos += 4; return 1;
@@ -609,6 +609,29 @@ static int pdb_cv_numeric(const uint8_t *p, size_t n, size_t *pos, uint64_t *out
     }
 }
 
+#define PDB_TYPE_EMIT_MAX 256u
+#define PDB_FIELD_EMIT_MAX 32u
+#define PDB_FIELDLIST_STORE_MAX 16384u
+
+typedef struct {
+    uint32_t rel;
+    uint64_t off;
+    uint32_t len;
+} PdbFieldListRec;
+
+typedef struct {
+    uint32_t type_index;
+    uint64_t record_index;
+    uint16_t kind;
+    uint16_t members;
+    uint16_t properties;
+    uint32_t field_list;
+    uint32_t underlying_type;
+    uint64_t size;
+    char *name;
+    size_t name_len;
+} PdbTypeOut;
+
 static const char *pdb_type_kind_name(uint16_t k)
 {
     switch (k) {
@@ -619,6 +642,296 @@ static const char *pdb_type_kind_name(uint16_t k)
     case 0x1519: return "interface";
     default: return NULL;
     }
+}
+
+static const char *pdb_access_name(uint16_t attrs)
+{
+    switch (attrs & 3u) {
+    case 1: return "private";
+    case 2: return "protected";
+    case 3: return "public";
+    default: return "none";
+    }
+}
+
+static const char *pdb_simple_base_name(uint32_t k)
+{
+    switch (k) {
+    case 0x0003: return "void";
+    case 0x0008: return "HRESULT";
+    case 0x0010: return "signed char";
+    case 0x0020: return "unsigned char";
+    case 0x0070: return "char";
+    case 0x0071: return "wchar_t";
+    case 0x007a: return "char16_t";
+    case 0x007b: return "char32_t";
+    case 0x007c: return "char8_t";
+    case 0x0068: return "int8_t";
+    case 0x0069: return "uint8_t";
+    case 0x0011: case 0x0072: return "short";
+    case 0x0021: case 0x0073: return "unsigned short";
+    case 0x0012: return "long";
+    case 0x0022: return "unsigned long";
+    case 0x0013: case 0x0076: return "__int64";
+    case 0x0023: case 0x0077: return "unsigned __int64";
+    case 0x0014: case 0x0078: return "__int128";
+    case 0x0024: case 0x0079: return "unsigned __int128";
+    case 0x0074: return "int";
+    case 0x0075: return "unsigned int";
+    case 0x0040: case 0x0045: return "float";
+    case 0x0041: return "double";
+    case 0x0042: return "long double";
+    case 0x0043: return "__float128";
+    case 0x0044: return "_Float48";
+    case 0x0046: return "_Float16";
+    case 0x0030: case 0x0031: case 0x0032:
+    case 0x0033: case 0x0034: return "bool";
+    default: return NULL;
+    }
+}
+
+static size_t pdb_type_label(const PdbTypeOut *tos, size_t nto, uint32_t ti,
+                             char *dst, size_t cap)
+{
+    if (!dst || cap < 2) return 0;
+    dst[0] = 0;
+    if (!ti) return 0;
+    size_t l = 0;
+    if (ti < 0x1000u) {
+        const char *bn = pdb_simple_base_name(ti & 0xffu);
+        if (!bn) return 0;
+        l = strlen(bn);
+        if (l >= cap) l = cap - 1;
+        memcpy(dst, bn, l);
+        dst[l] = 0;
+        if (((ti >> 8) & 7u) != 0) {
+            if (l + 2 < cap) { dst[l++] = ' '; dst[l++] = '*'; dst[l] = 0; }
+        }
+        return l;
+    }
+    for (size_t i = 0; i < nto; ++i) {
+        if (tos[i].type_index != ti) continue;
+        const char *kn = pdb_type_kind_name(tos[i].kind);
+        if (!kn) return 0;
+        size_t kl = strlen(kn);
+        l = kl < cap - 1 ? kl : cap - 1;
+        memcpy(dst, kn, l);
+        if (l + 1 < cap) dst[l++] = ' ';
+        size_t take = tos[i].name_len;
+        if (take > cap - 1 - l) take = cap - 1 - l;
+        memcpy(dst + l, tos[i].name, take);
+        l += take;
+        dst[l] = 0;
+        return l;
+    }
+    return 0;
+}
+
+static const PdbFieldListRec *pdb_fieldlist_find(const PdbFieldListRec *fls,
+                                                 size_t nfls, uint32_t rel)
+{
+    size_t lo = 0, hi = nfls;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (fls[mid].rel < rel) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < nfls && fls[lo].rel == rel) return &fls[lo];
+    return NULL;
+}
+
+static void pdb_emit_type_fields(Buf *out, const PdbFile *p, uint32_t tpi_stream,
+                                 const PdbTypeOut *t, const PdbTypeOut *tos,
+                                 size_t nto, const PdbFieldListRec *fls,
+                                 size_t nfls, uint32_t idx_begin,
+                                 uint8_t *fbuf, int *tf)
+{
+    buf_key(out, "field_items", tf);
+    buf_ch(out, '[');
+    int first = 1, trunc = 0, incomplete = 0;
+    uint64_t total = 0, emitted = 0;
+    uint32_t flti = t->field_list;
+    if (flti >= idx_begin) {
+        uint32_t rel = flti - idx_begin;
+        const PdbFieldListRec *fl = pdb_fieldlist_find(fls, nfls, rel);
+        if (fl && fl->len >= 2 && fl->len <= 65536
+            && pdb_stream_read(p, tpi_stream, fl->off, fbuf, fl->len)) {
+            uint32_t flen = fl->len;
+            size_t pos = 0;
+            while (pos <= flen) {
+                pos = (pos + 3u) & ~(size_t)3u;
+                if (pos + 2 > flen) break;
+                uint16_t leaf = rex_rd16(fbuf + pos);
+                const uint8_t *nm = NULL;
+                size_t nl = 0;
+                const char *fkind = NULL;
+                int has_type = 0, has_offset = 0, has_value = 0, value_signed = 0;
+                int has_group = 0;
+                uint32_t ftype = 0, overloads = 0, mlist = 0;
+                uint64_t foff = 0, fval = 0;
+                uint16_t fattr = 0;
+                size_t next = 0;
+                if (leaf == 0x150d) { /* LF_MEMBER */
+                    if (pos + 8 > flen) { incomplete = 1; break; }
+                    fattr = rex_rd16(fbuf + pos + 2);
+                    ftype = rex_rd32(fbuf + pos + 4);
+                    size_t q = pos + 8;
+                    if (!pdb_cv_numeric(fbuf, flen, &q, &foff)) { incomplete = 1; break; }
+                    if (q >= flen) { incomplete = 1; break; }
+                    const uint8_t *z = memchr(fbuf + q, 0, flen - q);
+                    if (!z) { incomplete = 1; break; }
+                    nm = fbuf + q;
+                    nl = (size_t)(z - nm);
+                    next = ((size_t)(z - fbuf) + 1u + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "member";
+                    has_type = 1;
+                    has_offset = 1;
+                } else if (leaf == 0x150e) { /* LF_STMEMBER */
+                    if (pos + 8 > flen) { incomplete = 1; break; }
+                    fattr = rex_rd16(fbuf + pos + 2);
+                    ftype = rex_rd32(fbuf + pos + 4);
+                    size_t q = pos + 8;
+                    if (q >= flen) { incomplete = 1; break; }
+                    const uint8_t *z = memchr(fbuf + q, 0, flen - q);
+                    if (!z) { incomplete = 1; break; }
+                    nm = fbuf + q;
+                    nl = (size_t)(z - nm);
+                    next = ((size_t)(z - fbuf) + 1u + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "static_member";
+                    has_type = 1;
+                } else if (leaf == 0x1502) { /* LF_ENUMERATE */
+                    if (pos + 4 > flen) { incomplete = 1; break; }
+                    fattr = rex_rd16(fbuf + pos + 2);
+                    size_t q = pos + 4;
+                    uint16_t nleaf = (q + 2 <= flen) ? rex_rd16(fbuf + q) : 0;
+                    if (!pdb_cv_numeric(fbuf, flen, &q, &fval)) { incomplete = 1; break; }
+                    value_signed = nleaf == 0x8000 || nleaf == 0x8001
+                                || nleaf == 0x8003 || nleaf == 0x8009;
+                    if (q >= flen) { incomplete = 1; break; }
+                    const uint8_t *z = memchr(fbuf + q, 0, flen - q);
+                    if (!z) { incomplete = 1; break; }
+                    nm = fbuf + q;
+                    nl = (size_t)(z - nm);
+                    next = ((size_t)(z - fbuf) + 1u + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "enumerator";
+                    has_value = 1;
+                } else if (leaf == 0x1511) { /* LF_ONEMETHOD */
+                    if (pos + 8 > flen) { incomplete = 1; break; }
+                    fattr = rex_rd16(fbuf + pos + 2);
+                    ftype = rex_rd32(fbuf + pos + 4);
+                    size_t q = pos + 8;
+                    if (((fattr >> 2) & 7u) >= 4u) {
+                        if (q + 4 > flen) { incomplete = 1; break; }
+                        q += 4;
+                    }
+                    if (q >= flen) { incomplete = 1; break; }
+                    const uint8_t *z = memchr(fbuf + q, 0, flen - q);
+                    if (!z) { incomplete = 1; break; }
+                    nm = fbuf + q;
+                    nl = (size_t)(z - nm);
+                    next = ((size_t)(z - fbuf) + 1u + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "method";
+                    has_type = 1;
+                } else if (leaf == 0x150f) { /* LF_METHOD */
+                    if (pos + 8 > flen) { incomplete = 1; break; }
+                    overloads = rex_rd16(fbuf + pos + 2);
+                    mlist = rex_rd32(fbuf + pos + 4);
+                    size_t q = pos + 8;
+                    if (q >= flen) { incomplete = 1; break; }
+                    const uint8_t *z = memchr(fbuf + q, 0, flen - q);
+                    if (!z) { incomplete = 1; break; }
+                    nm = fbuf + q;
+                    nl = (size_t)(z - nm);
+                    next = ((size_t)(z - fbuf) + 1u + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "method_group";
+                    has_group = 1;
+                } else if (leaf == 0x1400 || leaf == 0x151a) { /* LF_BCLASS / LF_BINTERFACE */
+                    if (pos + 8 > flen) { incomplete = 1; break; }
+                    fattr = rex_rd16(fbuf + pos + 2);
+                    ftype = rex_rd32(fbuf + pos + 4);
+                    size_t q = pos + 8;
+                    if (!pdb_cv_numeric(fbuf, flen, &q, &foff)) { incomplete = 1; break; }
+                    next = (q + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "base";
+                    has_type = 1;
+                    has_offset = 1;
+                } else if (leaf == 0x1409) { /* LF_VFUNCTAB */
+                    if (pos + 8 > flen) { incomplete = 1; break; }
+                    ftype = rex_rd32(fbuf + pos + 4);
+                    next = (pos + 8u + 3u) & ~(size_t)3u;
+                    if (next > flen) next = flen;
+                    fkind = "vftable_ptr";
+                    has_type = 1;
+                } else {
+                    incomplete = 1;
+                    break;
+                }
+                if (next <= pos && flen > pos) { incomplete = 1; break; }
+                total++;
+                if (emitted >= PDB_FIELD_EMIT_MAX) {
+                    trunc = 1;
+                    pos = next;
+                    continue;
+                }
+                if (!first) buf_ch(out, ',');
+                first = 0;
+                emitted++;
+                buf_ch(out, '{');
+                int of = 1;
+                buf_key(out, "kind", &of);
+                buf_json_cstr(out, fkind, strlen(fkind));
+                if (nm)
+                    buf_str_field(out, "name", nm, nl, &of);
+                if (has_type) {
+                    buf_hex_field(out, "type_index", ftype, &of);
+                    char tbuf[192];
+                    size_t tl = pdb_type_label(tos, nto, ftype, tbuf, sizeof tbuf);
+                    if (tl) buf_str_field(out, "type", (const uint8_t *)tbuf, tl, &of);
+                }
+                if (has_offset)
+                    buf_hex_field(out, "offset", foff, &of);
+                if (has_value) {
+                    if (value_signed) buf_i64_field(out, "value", (int64_t)fval, &of);
+                    else buf_dec_field(out, "value", fval, &of);
+                }
+                if (has_group) {
+                    buf_dec_field(out, "overloads", overloads, &of);
+                    buf_hex_field(out, "method_list", mlist, &of);
+                }
+                if (fkind && strcmp(fkind, "vftable_ptr") != 0
+                    && strcmp(fkind, "method_group") != 0) {
+                    buf_hex_field(out, "attributes", fattr, &of);
+                    buf_key(out, "access", &of);
+                    const char *ac = pdb_access_name(fattr);
+                    buf_json_cstr(out, ac, strlen(ac));
+                }
+                if (strcmp(fkind, "method") == 0) {
+                    static const char *mkinds[7] = {
+                        "vanilla", "virtual", "static", "friend",
+                        "introducing_virtual", "pure_virtual",
+                        "pure_introducing_virtual"
+                    };
+                    uint16_t mk = (fattr >> 2) & 7u;
+                    buf_key(out, "method_kind", &of);
+                    const char *mkname = mk < 7 ? mkinds[mk] : "unknown";
+                    buf_json_cstr(out, mkname, strlen(mkname));
+                }
+                buf_ch(out, '}');
+                pos = next;
+            }
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "fields_total", total, tf);
+    buf_dec_field(out, "fields_emitted", emitted, tf);
+    buf_bool_field(out, "fields_truncated", trunc, tf);
+    if (incomplete) buf_bool_field(out, "fields_incomplete", 1, tf);
 }
 
 static void pdb_emit_types(Buf *out, const PdbFile *p, uint32_t tpi_stream, int *f)
@@ -651,12 +964,16 @@ static void pdb_emit_types(Buf *out, const PdbFile *p, uint32_t tpi_stream, int 
     if ((uint64_t)hdr_size + rec_bytes > p->streams[tpi_stream].size)
         rec_bytes = (uint32_t)(p->streams[tpi_stream].size - hdr_size);
     uint8_t *rec = malloc(65536);
+    PdbTypeOut *tos = calloc(PDB_TYPE_EMIT_MAX, sizeof *tos);
+    PdbFieldListRec *fls = NULL;
+    size_t nfls = 0, flcap = 0;
     PdbRd r;
-    if (!rec || !pdb_rd_init(&r, p, tpi_stream) || !pdb_rd_seek(&r, hdr_size)) {
+    if (!rec || !tos || !pdb_rd_init(&r, p, tpi_stream) || !pdb_rd_seek(&r, hdr_size)) {
         parse_err = 1;
     } else {
         uint64_t end = (uint64_t)hdr_size + rec_bytes;
         while (r.pos + 4 <= end && r.pos + 4 <= r.size) {
+            uint64_t rec_off = r.pos;
             uint16_t rlen = 0, kind = 0;
             if (!pdb_rd_u16(&r, &rlen) || !pdb_rd_u16(&r, &kind)) {
                 parse_err = 1;
@@ -673,59 +990,122 @@ static void pdb_emit_types(Buf *out, const PdbFile *p, uint32_t tpi_stream, int 
                 rec_index++;
                 continue;
             }
+            if (kind == 0x1203) { /* LF_FIELDLIST: remember bounded payload location */
+                if (nfls < PDB_FIELDLIST_STORE_MAX) {
+                    if (nfls == flcap) {
+                        size_t ncap = flcap ? flcap * 2 : 64;
+                        if (ncap > PDB_FIELDLIST_STORE_MAX) ncap = PDB_FIELDLIST_STORE_MAX;
+                        PdbFieldListRec *nf = realloc(fls, ncap * sizeof *fls);
+                        if (nf) { fls = nf; flcap = ncap; }
+                    }
+                    if (nfls < flcap) {
+                        fls[nfls].rel = (uint32_t)rec_index;
+                        fls[nfls].off = rec_off + 4;
+                        fls[nfls].len = (uint32_t)plen;
+                        nfls++;
+                    }
+                }
+                if (!pdb_rd_skip(&r, plen)) { parse_err = 1; break; }
+                rec_index++;
+                continue;
+            }
             if (!pdb_rd_read(&r, rec, plen)) { parse_err = 1; break; }
             uint64_t this_idx = rec_index++;
             all_records++;
             const char *kname = pdb_type_kind_name(kind);
             if (!kname) continue;
             total++;
-            if (emitted >= 256) continue;
+            if (emitted >= PDB_TYPE_EMIT_MAX) {
+                trunc = 1;
+                continue;
+            }
             size_t pos = 0;
             uint64_t size_val = 0;
             uint16_t count = 0, opts = 0;
+            uint32_t field_list = 0;
+            if (plen < 8) { parse_err = 1; continue; }
+            count = rex_rd16(rec);
+            opts = rex_rd16(rec + 2);
+            field_list = rex_rd32(rec + 4);
+            uint32_t underlying = 0;
             if (kind == 0x1507) {
-                if (plen < 4) { parse_err = 1; continue; }
-                count = rex_rd16(rec);
-                opts = rex_rd16(rec + 2);
                 if (plen < 12) { parse_err = 1; continue; }
+                underlying = rex_rd32(rec + 4);
+                field_list = rex_rd32(rec + 8);
                 pos = 12;
             } else if (kind == 0x1506) {
-                if (plen < 4) { parse_err = 1; continue; }
-                count = rex_rd16(rec);
-                opts = rex_rd16(rec + 2);
-                if (plen < 8) { parse_err = 1; continue; }
                 pos = 8;
                 if (!pdb_cv_numeric(rec, plen, &pos, &size_val)) { parse_err = 1; continue; }
             } else {
-                if (plen < 4) { parse_err = 1; continue; }
-                count = rex_rd16(rec);
-                opts = rex_rd16(rec + 2);
                 if (plen < 16) { parse_err = 1; continue; }
                 pos = 16;
                 if (!pdb_cv_numeric(rec, plen, &pos, &size_val)) { parse_err = 1; continue; }
             }
             size_t nl = 0;
             while (pos + nl < plen && rec[pos + nl]) nl++;
-            if (pos + nl >= plen) { parse_err = 1; continue; }
-            const uint8_t *nm = rec + pos;
-            if (!first) buf_ch(out, ',');
-            first = 0;
+            if (pos + nl >= plen || nl > 4096) { parse_err = 1; continue; }
+            PdbTypeOut *t = &tos[emitted];
+            char *nmcopy = malloc(nl + 1);
+            if (!nmcopy) { parse_err = 1; break; }
+            memcpy(nmcopy, rec + pos, nl);
+            nmcopy[nl] = 0;
+            t->type_index = idx_begin + (uint32_t)this_idx;
+            t->record_index = this_idx;
+            t->kind = kind;
+            t->members = count;
+            t->properties = opts;
+            t->field_list = field_list;
+            t->underlying_type = underlying;
+            t->size = size_val;
+            t->name = nmcopy;
+            t->name_len = nl;
             emitted++;
-            buf_ch(out, '{');
-            int tf = 1;
-            buf_hex_field(out, "type_index", idx_begin + (uint32_t)this_idx, &tf);
-            buf_dec_field(out, "record_index", this_idx, &tf);
-            buf_key(out, "kind", &tf);
-            buf_json_cstr(out, kname, strlen(kname));
-            buf_hex_field(out, "record_kind", kind, &tf);
-            buf_str_field(out, "name", nm, nl, &tf);
-            buf_dec_field(out, "members", count, &tf);
-            buf_hex_field(out, "properties", opts, &tf);
-            if (kind != 0x1507)
-                buf_hex_field(out, "size", size_val, &tf);
-            buf_ch(out, '}');
         }
     }
+    /* Emit buffered types with bounded field-list resolution. */
+    for (uint64_t i = 0; i < emitted; ++i) {
+        const PdbTypeOut *t = &tos[i];
+        const char *kname = pdb_type_kind_name(t->kind);
+        if (!first) buf_ch(out, ',');
+        first = 0;
+        buf_ch(out, '{');
+        int tf = 1;
+        buf_hex_field(out, "type_index", t->type_index, &tf);
+        buf_dec_field(out, "record_index", t->record_index, &tf);
+        buf_key(out, "kind", &tf);
+        buf_json_cstr(out, kname, strlen(kname));
+        buf_hex_field(out, "record_kind", t->kind, &tf);
+        buf_str_field(out, "name", (const uint8_t *)t->name, t->name_len, &tf);
+        buf_dec_field(out, "members", t->members, &tf);
+        buf_hex_field(out, "properties", t->properties, &tf);
+        if (t->kind != 0x1507)
+            buf_hex_field(out, "size", t->size, &tf);
+        if (t->kind == 0x1507 && t->underlying_type) {
+            buf_hex_field(out, "underlying_type", t->underlying_type, &tf);
+            char ubuf[192];
+            size_t ul = pdb_type_label(tos, (size_t)emitted, t->underlying_type,
+                                       ubuf, sizeof ubuf);
+            if (ul) buf_str_field(out, "underlying_type_name",
+                                  (const uint8_t *)ubuf, ul, &tf);
+        }
+        if (t->field_list)
+            buf_hex_field(out, "field_list", t->field_list, &tf);
+        if (rec && t->field_list)
+            pdb_emit_type_fields(out, p, tpi_stream, t, tos, (size_t)emitted,
+                                 fls, nfls, idx_begin, rec, &tf);
+        else {
+            buf_key(out, "field_items", &tf);
+            buf_lit(out, "[]");
+            buf_dec_field(out, "fields_total", 0, &tf);
+            buf_dec_field(out, "fields_emitted", 0, &tf);
+            buf_bool_field(out, "fields_truncated", 0, &tf);
+        }
+        buf_ch(out, '}');
+    }
+    for (uint64_t i = 0; i < emitted; ++i)
+        free(tos[i].name);
+    free(tos);
+    free(fls);
     free(rec);
     buf_ch(out, ']');
     buf_bool_field(out, "types_present", 1, f);
@@ -733,6 +1113,7 @@ static void pdb_emit_types(Buf *out, const PdbFile *p, uint32_t tpi_stream, int 
     buf_dec_field(out, "types_emitted", emitted, f);
     buf_dec_field(out, "type_records_total", all_records, f);
     buf_bool_field(out, "types_truncated", total > emitted || trunc, f);
+    if (nfls) buf_dec_field(out, "type_field_lists", nfls, f);
     if (parse_err) buf_bool_field(out, "types_parse_error", 1, f);
     buf_hex_field(out, "type_index_begin", idx_begin, f);
     buf_hex_field(out, "type_index_end", idx_end, f);

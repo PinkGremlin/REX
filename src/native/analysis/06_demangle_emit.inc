@@ -948,6 +948,16 @@ static int demangle_symbol(const uint8_t *src, size_t len, Buf *out)
 {
     if (!src || len == 0)
         return 0;
+    if (src[0] == '?' && len >= 4) {
+        Buf ms = {0};
+        if (msvc_demangle(src, len, &ms) && ms.len) {
+            buf_put(out, ms.data, ms.len);
+            free(ms.data);
+            return 1;
+        }
+        free(ms.data);
+        return 0;
+    }
     if (len >= 2 && src[0] == '_' && src[1] == 'R')
         return rust_v0_demangle(src, len, out);
     if (len >= 3 && src[0] == '_' && src[1] == '_' && src[2] == 'R')
@@ -1046,7 +1056,8 @@ static void emit_demangled_field(Buf *out, const uint8_t *name, size_t name_len,
 {
     if (!name || name_len < 3)
         return;
-    int interesting = (name[0] == '_' && (name[1] == 'Z' || name[1] == 'R'))
+    int interesting = (name[0] == '?')
+        || (name[0] == '_' && (name[1] == 'Z' || name[1] == 'R'))
         || (name_len >= 2 && name[0] == '_' && name[1] == '_');
     if (!interesting) {
         for (size_t i = 0; i < name_len; ++i) {

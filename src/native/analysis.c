@@ -14,6 +14,7 @@
 #include "analysis/04_functions.inc"
 #include "analysis/04_graph_types.inc"
 #include "analysis/05_cfg.inc"
+#include "analysis/06a_msvc_demangle.inc"
 #include "analysis/06_demangle_emit.inc"
 #include "analysis/17_ir.inc"
 #include "analysis/07_function_queries.inc"
