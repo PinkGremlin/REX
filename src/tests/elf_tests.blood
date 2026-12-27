@@ -1248,9 +1248,9 @@ test "CFG recovers switch jump tables" {
         assert dec.stdout.contains("case 0:")
         assert dec.stdout.contains("case 1:")
         assert dec.stdout.contains("case 2:")
-        assert dec.stdout.contains("eax = 0xb;")
-        assert dec.stdout.contains("eax = 0x16;")
-        assert dec.stdout.contains("eax = 0x21;")
+        assert dec.stdout.contains("return 0xb;")
+        assert dec.stdout.contains("return 0x16;")
+        assert dec.stdout.contains("return 0x21;")
     }
 }
 
@@ -1327,7 +1327,8 @@ test "compiled C fixture exposes debug lines, DWARF types and pseudocode" {
         assert dec.stdout.contains("p->x")
         assert dec.stdout.contains("p->y")
         assert dec.stdout.contains("p->name[0]")
-        assert dec.stdout.contains("(gc)")
+        assert dec.stdout.contains(" + gc;")
+        assert dec.stdout.contains("return ")
     }
 }
 
@@ -1508,8 +1509,8 @@ test "external debuglink, inline DIEs and stack locals work" {
         let laddr = std.json.Cursor.new(lf.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
         let dec = run_rex(["decompile", bin.clone(), "--va", laddr.clone()])?
         assert dec.status == .Code(0) && dec.stderr.is_empty()
-        assert dec.stdout.contains("local_")
-        assert dec.stdout.contains("return (int)rax;")
+        assert dec.stdout.contains("return (i32)(x + 0x1) + (x + x);")
+        assert !dec.stdout.contains("local_")
 
         let oc = std.sys.command("objcopy")
         oc.args = ["--only-keep-debug", bin.clone(), dbg.clone()]
@@ -1783,6 +1784,71 @@ test "multi-evidence discovery recovers data pointers and reports sources" {
         assert aj.field("function_bytes")?.as_str()?.starts_with("0x")
         assert aj.field("data_bytes_scanned")?.as_str()?.starts_with("0x")
         assert aj.field("data_scan_limited")?.as_bool()? == false
+    }
+}
+
+@tag("integration")
+test "decompiler expression folding, locals, conditions and calls recover values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-dec-values")?
+        defer dir.close_quiet()
+        let src = dir.join("vals.c")?
+        let bin = dir.join("vals")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("typedef struct { int x; long y; } P;\n")
+        source.push_str("int use(P *p) { return p->x + (int)p->y; }\n")
+        source.push_str("int add(int a, int b) { return a + b; }\n")
+        source.push_str("int branchy(int x) { if (x < 0) return -1; else return 1; }\n")
+        source.push_str("int loopfn(int n) { int s = 0; for (int i = 0; i < n; ++i) s += i * 3 + 1; return s; }\n")
+        source.push_str("__attribute__((noinline)) int target(void) { return 7; }\n")
+        source.push_str("__attribute__((noinline)) int call_fn(void) { return target(); }\n")
+        source.push_str("int main(void) { P p = {1, 2}; return use(&p) + add(1, 2) + branchy(-1) + loopfn(3) + call_fn(); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-g", "-no-pie", "-fno-omit-frame-pointer", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let uq = run_rex(["funcs", bin.clone(), "--name", "use"])?
+        let uaddr = std.json.Cursor.new(uq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let udec = run_rex(["decompile", bin.clone(), "--va", uaddr])?
+        assert udec.status == .Code(0) && udec.stderr.is_empty()
+        assert udec.stdout.contains("return p->x + (i32)(p->y);")
+        assert !udec.stdout.contains("local_8")
+
+        let aq = run_rex(["funcs", bin.clone(), "--name", "add"])?
+        let aaddr = std.json.Cursor.new(aq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let adec = run_rex(["decompile", bin.clone(), "--va", aaddr])?
+        assert adec.status == .Code(0) && adec.stderr.is_empty()
+        assert adec.stdout.contains("return a + b;")
+
+        let lq = run_rex(["funcs", bin.clone(), "--name", "loopfn"])?
+        let laddr = std.json.Cursor.new(lq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let ldec = run_rex(["decompile", bin.clone(), "--va", laddr])?
+        assert ldec.status == .Code(0) && ldec.stderr.is_empty()
+        assert ldec.stdout.contains("local_8 = 0x0;")
+        assert ldec.stdout.contains("while (1)")
+        assert ldec.stdout.contains("local_8 = local_12 * 0x3 + 0x1 + local_8;")
+
+        let bq = run_rex(["funcs", bin.clone(), "--name", "branchy"])?
+        let baddr = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let bdec = run_rex(["decompile", bin.clone(), "--va", baddr])?
+        assert bdec.status == .Code(0) && bdec.stderr.is_empty()
+        assert bdec.stdout.contains("if ((i64)(x) >= (i64)(0x0)) {")
+        assert bdec.stdout.contains("return local_4;")
+
+        let cq = run_rex(["funcs", bin.clone(), "--name", "call_fn"])?
+        let caddr = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let cdec = run_rex(["decompile", bin.clone(), "--va", caddr])?
+        assert cdec.status == .Code(0) && cdec.stderr.is_empty()
+        assert cdec.stdout.contains("return target();")
+
+        let mq = run_rex(["funcs", bin.clone(), "--name", "main"])?
+        let maddr = std.json.Cursor.new(mq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let mdec = run_rex(["decompile", bin.clone(), "--va", maddr])?
+        assert mdec.status == .Code(0) && mdec.stderr.is_empty()
+        assert mdec.stdout.contains("branchy(0xffffffff);")
+        assert mdec.stdout.contains("use(&local_32);")
     }
 }
 
@@ -2263,7 +2329,7 @@ test "IR SSA def-use liveness types and field aliases work" {
         assert dec.status == .Code(0) && dec.stderr.is_empty()
         let sig = std.json.Cursor.new(dec.stdout).field("signature")?.as_str()?
         assert sig.starts_with("u32 add(")
-        assert dec.stdout.contains("return (u32)rax;")
+        assert dec.stdout.contains("return (i32)(rdi) + (i32)(rsi);")
     }
 }
 
