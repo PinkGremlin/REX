@@ -873,7 +873,7 @@ static uint8_t arch_ir_semantic(const cs_insn *ci, const RInsn *ri,
 {
     if (lift_status == IR_LIFT_UNSUPPORTED) return IR_SEM_UNSUPPORTED;
     if (G.arch == REX_ARCH_X86_32)
-        return irp_semantic(ri->mnemonic);
+        return irp_semantic(ri->mnemonic, ri->operands);
     if (arch_insn_is_call(ci) || !strcmp(base, "bl")
         || !strcmp(base, "blx") || !strcmp(base, "blr"))
         return IR_SEM_CALL;

@@ -1,6 +1,6 @@
 namespace rex
 
-priv const DQ_TIMEOUT: u64 = 30_000_000_000
+priv const DQH_TIMEOUT: u64 = 30_000_000_000
 
 priv fn dq_probe_toolchain() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     let py = std.sys.command("python3")
@@ -8,7 +8,7 @@ priv fn dq_probe_toolchain() -> bool needs { std.sys.Process } fails { std.sys.I
         "-c",
         "import shutil,sys; sys.exit(0 if (shutil.which('clang') or shutil.which('gcc')) else 3)",
     ]
-    py.timeout_ns = DQ_TIMEOUT
+    py.timeout_ns = DQH_TIMEOUT
     let out = std.sys.Process.run_status(py)?
     out.status == .Code(0)
 }
@@ -31,7 +31,7 @@ test "decompilation quality harness quick mode reports readability metrics and g
                 "bench/decomp_quality.py", "--quick", "--runs", "2",
                 "--json", json_path.clone(), "--markdown", md_path.clone(),
             ]
-            run.timeout_ns = DQ_TIMEOUT
+            run.timeout_ns = DQH_TIMEOUT
             let out = std.sys.Process.run_status(run)?
             assert out.status == .Code(0) && out.stderr.is_empty()
             assert out.stdout.contains("REX decompilation quality evaluation")
@@ -128,7 +128,7 @@ test "decompilation quality harness quick mode reports readability metrics and g
                 "--json", fail_path.clone(),
                 "--threshold", "machine_identifier_rate=0.0",
             ]
-            fail_run.timeout_ns = DQ_TIMEOUT
+            fail_run.timeout_ns = DQH_TIMEOUT
             let fail_out = std.sys.Process.run_status(fail_run)?
             assert fail_out.status == .Code(1)
             let fail_text = std.sys.Fs.read_text(fail_path)?
