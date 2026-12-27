@@ -69,6 +69,8 @@ static void emit_calls_limit(Buf *out, const CFG *cfg, size_t max)
             buf_hex_field(out, "target", c->target, &f);
             buf_key(out, "kind", &f);
             buf_json_cstr(out, c->tail ? "tail_call" : "call", c->tail ? 9 : 4);
+            buf_key(out, "confidence", &f);
+            buf_json_cstr(out, "exact", 5);
             const uint8_t *nm = NULL;
             size_t nl = 0;
             if (find_name_for_target(c->target, &nm, &nl)) {
@@ -80,11 +82,18 @@ static void emit_calls_limit(Buf *out, const CFG *cfg, size_t max)
             buf_key(out, "kind", &f);
             buf_json_cstr(out, c->tail ? "tail_import_call" : "import_call",
                           c->tail ? 16 : 11);
+            buf_key(out, "confidence", &f);
+            buf_json_cstr(out, "exact", 5);
             buf_key(out, "name", &f);
             buf_json_str(out, c->name, c->name_len);
         } else {
             buf_key(out, "kind", &f);
             buf_json_cstr(out, "indirect", 8);
+            buf_key(out, "confidence", &f);
+            buf_json_cstr(out, "unknown", 7);
+            buf_bool_field(out, "unresolved", 1, &f);
+            buf_key(out, "reason", &f);
+            buf_json_cstr(out, "unresolved_indirect", 19);
         }
         buf_ch(out, '}');
     }
@@ -121,6 +130,41 @@ static void emit_cfg_instructions(Buf *out, const CFG *cfg, uint32_t first, uint
         buf_ch(out, '}');
     }
     buf_ch(out, ']');
+}
+
+static int cfg_emit_unresolved_evidence(Buf *out, const CFG *cfg, int *first)
+{
+    size_t active = 0;
+    for (size_t i = 0; i < cfg->nunresolved_jumps; ++i)
+        if (!cfg->unresolved_jumps[i].resolved)
+            active++;
+    if (!active && !cfg->unresolved_truncated)
+        return 0;
+    buf_key(out, "unresolved_jump_sites", first);
+    buf_ch(out, '[');
+    int emitted = 0;
+    for (size_t i = 0; i < cfg->nunresolved_jumps && emitted < 64; ++i) {
+        const RUnresolvedJump *u = &cfg->unresolved_jumps[i];
+        if (u->resolved)
+            continue;
+        if (emitted) buf_ch(out, ',');
+        emitted++;
+        buf_ch(out, '{');
+        int uf = 1;
+        buf_hex_field(out, "site", u->site, &uf);
+        buf_hex_field(out, "block", u->block, &uf);
+        buf_key(out, "mnemonic", &uf);
+        buf_json_cstr(out, u->mnemonic, strlen(u->mnemonic));
+        buf_key(out, "operands", &uf);
+        buf_json_cstr(out, u->operands, strlen(u->operands));
+        buf_key(out, "reason", &uf);
+        buf_json_cstr(out, u->reason, strlen(u->reason));
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    if (cfg->unresolved_truncated)
+        buf_bool_field(out, "unresolved_jumps_truncated", 1, first);
+    return 1;
 }
 
 static int cfg_block_order_compare(const void *a, const void *b)
@@ -274,6 +318,7 @@ static void emit_cfg_json(Buf *out, const RexFunc *f, const CFG *cfg,
     buf_json_cstr(out, cfg->stop_reason, strlen(cfg->stop_reason));
     buf_bool_field(out, "indirect_calls", cfg->has_indirect_call, &first);
     buf_bool_field(out, "unresolved_jumps", cfg->has_unresolved_jump, &first);
+    cfg_emit_unresolved_evidence(out, cfg, &first);
     buf_ch(out, '}');
 }
 
@@ -845,6 +890,7 @@ static int emit_func_query(Buf *out, uint64_t va, int full_cfg,
         buf_json_cstr(out, cfg.stop_reason, strlen(cfg.stop_reason));
         buf_bool_field(out, "indirect_calls", cfg.has_indirect_call, &first);
         buf_bool_field(out, "unresolved_jumps", cfg.has_unresolved_jump, &first);
+        cfg_emit_unresolved_evidence(out, &cfg, &first);
         buf_ch(out, '}');
     }
     cfg_free(&cfg);
@@ -865,11 +911,14 @@ typedef struct {
     uint64_t from;
     uint64_t to;
     uint64_t site;
+    uint64_t vtable;
+    uint32_t slot;
     uint8_t has_target;
     uint8_t tail;
     uint8_t import;
     uint8_t indirect_resolved;
     uint8_t suppressed;
+    uint8_t confidence;
     const uint8_t *name;
     size_t name_len;
 } GraphEdge;
@@ -923,6 +972,7 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             if (c->direct && c->target) {
                 e.has_target = 1;
                 e.to = c->target;
+                e.confidence = ICONF_EXACT;
                 int found = -1;
                 for (size_t ni = 0; ni < nnodes; ++ni) {
                     if (nodes[ni].addr == e.to && !nodes[ni].import) { found = (int)ni; break; }
@@ -941,6 +991,7 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
                 e.has_target = 1;
                 e.to = c->target;
                 e.import = 1;
+                e.confidence = ICONF_EXACT;
                 e.name = c->name;
                 e.name_len = c->name_len;
                 int found = -1;
@@ -965,23 +1016,23 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             }
             edges[nedges++] = e;
         }
-        IRResult ir;
-        if (ir_analyze_cfg(&cfg, node.addr, &ir) == AN_OK) {
-            for (size_t ri = 0; ri < ir.nrows; ++ri) {
-                const IRRow *row = &ir.rows[ri];
-                if (!row->has_call_target || !row->indirect_call_target)
-                    continue;
-                uint64_t target = row->call_target;
-                if (!target || row->insn_idx >= cfg.ninsns)
+        VCallResult vcalls;
+        if (analysis_resolve_indirect_calls(&cfg, node.addr, &vcalls) == AN_OK) {
+            for (size_t vi = 0; vi < vcalls.nitems; ++vi) {
+                const VCallEdge *ve = &vcalls.items[vi];
+                if (!ve->target || !ve->site)
                     continue;
                 if (nedges >= sizeof edges / sizeof edges[0]) { truncated = 1; break; }
                 GraphEdge e;
                 memset(&e, 0, sizeof e);
                 e.from = node.addr;
-                e.site = cfg.insns[row->insn_idx].va;
+                e.site = ve->site;
                 e.has_target = 1;
-                e.to = target;
+                e.to = ve->target;
                 e.indirect_resolved = 1;
+                e.confidence = ve->confidence;
+                e.vtable = ve->vtable;
+                e.slot = ve->slot;
                 for (size_t ex = 0; ex < nedges; ++ex) {
                     GraphEdge *oe = &edges[ex];
                     if (oe->from == e.from && oe->site == e.site
@@ -990,20 +1041,20 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
                 }
                 int found = -1;
                 for (size_t ni = 0; ni < nnodes; ++ni)
-                    if (nodes[ni].addr == target && !nodes[ni].import) { found = (int)ni; break; }
+                    if (nodes[ni].addr == ve->target && !nodes[ni].import) { found = (int)ni; break; }
                 if (found < 0) {
                     if (nnodes >= limit || nnodes >= 2048) {
                         truncated = 1;
                     } else {
                         GraphNode *nn = &nodes[nnodes++];
                         memset(nn, 0, sizeof *nn);
-                        nn->addr = target;
+                        nn->addr = ve->target;
                         nn->depth = node.depth + 1;
                     }
                 }
                 edges[nedges++] = e;
             }
-            ir_result_free(&ir);
+            analysis_vcall_result_free(&vcalls);
         }
         cfg_free(&cfg);
     }
@@ -1069,12 +1120,29 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
             }
         } else if (!e->has_target) {
             buf_json_cstr(out, "indirect", 8);
+            buf_key(out, "confidence", &ef);
+            buf_json_cstr(out, "unknown", 7);
+            buf_bool_field(out, "unresolved", 1, &ef);
+            buf_key(out, "reason", &ef);
+            buf_json_cstr(out, "unresolved_indirect", 19);
         } else if (e->indirect_resolved) {
-            buf_json_cstr(out, "resolved_indirect_call", 22);
+            if (e->confidence == ICONF_VTABLE)
+                buf_json_cstr(out, "virtual_call", 12);
+            else
+                buf_json_cstr(out, "resolved_indirect_call", 22);
         } else if (e->tail) {
             buf_json_cstr(out, "tail_call", 9);
         } else {
             buf_json_cstr(out, "call", 4);
+        }
+        if (e->has_target && e->confidence) {
+            buf_key(out, "confidence", &ef);
+            const char *cs = call_confidence_str(e->confidence);
+            buf_json_cstr(out, cs, strlen(cs));
+        }
+        if (e->vtable) {
+            buf_hex_field(out, "vtable", e->vtable, &ef);
+            buf_dec_field(out, "vtable_slot", e->slot, &ef);
         }
         buf_ch(out, '}');
     }

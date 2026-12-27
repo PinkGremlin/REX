@@ -596,8 +596,11 @@ static void funcs_reset_seen(void);
 
 static void debug_file_cleanup(void);
 
+static void analysis_indirect_cache_reset(void);
+
 static void analysis_reset_indexes(void)
 {
+    analysis_indirect_cache_reset();
     funcs_reset_seen();
     if (G.fn_cache_map) {
         munmap(G.fn_cache_map, G.fn_cache_size);

@@ -11,12 +11,16 @@ typedef struct {
     uint8_t width[16];   /* bits: 8/16/32/64, 0 unknown */
     uint8_t ext[16];     /* 0 none, 1 sign-extended, 2 zero-extended */
     uint32_t ssa[16];    /* reaching definition id, 0 unknown/joined */
+    int8_t vdepth[16];   /* -1 unknown, 0 object/arg ptr, 1 vptr, 2 method */
+    int16_t vslot[16];
     uint8_t nslots;
     int32_t sdisp[IR_MAX_SLOTS];
     uint8_t sis_const[IR_MAX_SLOTS];
     uint64_t scval[IR_MAX_SLOTS];
     uint32_t sorigins[IR_MAX_SLOTS];
     uint8_t sswidth[IR_MAX_SLOTS];
+    int8_t sdepth[IR_MAX_SLOTS];
+    int16_t sslot[IR_MAX_SLOTS];
 } IRState;
 
 typedef struct {
@@ -41,6 +45,11 @@ typedef struct {
     uint8_t is_ret;
     uint8_t ret_width;
     uint8_t ret_ext;
+    uint8_t call_confidence;
+    uint8_t call_vtable_candidate;
+    uint32_t call_origin;
+    int32_t call_slot;
+    uint64_t call_vtable;
 } IRRow;
 
 typedef struct {
@@ -118,15 +127,21 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
         uint8_t dw = dst->width[i] == src->width[i] ? dst->width[i] : 0;
         uint8_t de = dst->ext[i] == src->ext[i] ? dst->ext[i] : 0;
         uint32_t dssa = dst->ssa[i] == src->ssa[i] ? dst->ssa[i] : 0;
+        int8_t ddep = dst->vdepth[i] == src->vdepth[i] ? dst->vdepth[i] : -1;
+        int16_t dslot = (dst->vdepth[i] == src->vdepth[i]
+                         && dst->vslot[i] == src->vslot[i]) ? dst->vslot[i] : 0;
         if (dst->is_const[i] != dc || dst->cval[i] != dv
             || dst->origins[i] != dorig || dst->width[i] != dw
-            || dst->ext[i] != de || dst->ssa[i] != dssa) {
+            || dst->ext[i] != de || dst->ssa[i] != dssa
+            || dst->vdepth[i] != ddep || dst->vslot[i] != dslot) {
             dst->is_const[i] = dc;
             dst->cval[i] = dv;
             dst->origins[i] = dorig;
             dst->width[i] = dw;
             dst->ext[i] = de;
             dst->ssa[i] = dssa;
+            dst->vdepth[i] = ddep;
+            dst->vslot[i] = dslot;
             *changed = 1;
         }
     }
@@ -150,12 +165,20 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
         uint32_t dorig = dst->sorigins[i] | src->sorigins[found];
         uint8_t dw = dst->sswidth[i] == src->sswidth[found]
             ? dst->sswidth[i] : 0;
+        int8_t ddep = dst->sdepth[i] == src->sdepth[found]
+            ? dst->sdepth[i] : -1;
+        int16_t dslot = (dst->sdepth[i] == src->sdepth[found]
+                         && dst->sslot[i] == src->sslot[found])
+            ? dst->sslot[i] : 0;
         if (dst->sis_const[i] != dc || dst->scval[i] != dv
-            || dst->sorigins[i] != dorig || dst->sswidth[i] != dw) {
+            || dst->sorigins[i] != dorig || dst->sswidth[i] != dw
+            || dst->sdepth[i] != ddep || dst->sslot[i] != dslot) {
             dst->sis_const[i] = dc;
             dst->scval[i] = dv;
             dst->sorigins[i] = dorig;
             dst->sswidth[i] = dw;
+            dst->sdepth[i] = ddep;
+            dst->sslot[i] = dslot;
             *changed = 1;
         }
     }
@@ -172,6 +195,8 @@ static void ir_state_merge(IRState *dst, const IRState *src, int *changed)
             dst->scval[i] = 0;
             dst->sorigins[i] = src->sorigins[j];
             dst->sswidth[i] = 0;
+            dst->sdepth[i] = -1;
+            dst->sslot[i] = 0;
             *changed = 1;
         }
     }
@@ -189,7 +214,15 @@ static int ir_slot_get(IRState *s, int32_t disp)
 {
     if (s->nslots >= IR_MAX_SLOTS)
         return -1;
-    return s->nslots++;
+    int i = s->nslots++;
+    s->sdisp[i] = disp;
+    s->sis_const[i] = 0;
+    s->scval[i] = 0;
+    s->sorigins[i] = 0;
+    s->sswidth[i] = 0;
+    s->sdepth[i] = -1;
+    s->sslot[i] = 0;
+    return i;
 }
 
 static uint32_t ir_mem_origins(const IRState *s, const cs_x86_op *op, int canon)
@@ -306,6 +339,8 @@ static void ir_clear_reg(IRState *s, int c)
     s->width[c] = 0;
     s->ext[c] = 0;
     s->ssa[c] = 0;
+    s->vdepth[c] = -1;
+    s->vslot[c] = 0;
 }
 
 static void ir_clear_defs(IRState *s, uint16_t defs)
@@ -337,7 +372,17 @@ static int ir_read_const_mem(uint64_t va, uint8_t size, uint64_t *out)
     uint64_t off = 0, avail = 0;
     if (!va_to_file(va, &off, &avail) || avail < 1)
         return 0;
-    if (size == 8 && avail >= 8) { *out = rex_rd64(G.map + off); return 1; }
+    if (size == 8 && avail >= 8) {
+        uint64_t raw = rex_rd64(G.map + off);
+        if (raw != 0) {
+            *out = raw;
+            return 1;
+        }
+        if (analysis_resolve_data_pointer(va, out))
+            return 1;
+        *out = raw;
+        return 1;
+    }
     if (size == 4 && avail >= 4) { *out = rex_rd32(G.map + off); return 1; }
     if (size == 2 && avail >= 2) { *out = rex_rd16(G.map + off); return 1; }
     if (size == 1) { *out = G.map[off]; return 1; }
@@ -395,6 +440,7 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
     uint8_t fu = 0, fd = 0;
     memset(row, 0, sizeof *row);
     row->insn_idx = idx;
+    row->call_confidence = ICONF_NONE;
     ir_operand_reg_mask(ci, &uses, &defs);
     ir_flags_info(ci, &fu, &fd);
     row->uses = uses;
@@ -454,17 +500,73 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         s->is_const[op0_reg] = cconst;
         s->cval[op0_reg] = cval;
         s->origins[op0_reg] = o;
+        s->vdepth[op0_reg] = -1;
+        s->vslot[op0_reg] = 0;
         ir_row_set_def(s, row, op0_reg, op0_width, ext, 1);
         return;
     }
     if (is_call) {
-        if (op0_reg >= 0 && s->is_const[op0_reg]) {
+        row->call_confidence = ICONF_UNKNOWN;
+        if (x->op_count >= 1 && x->operands[0].type == X86_OP_IMM) {
+            row->has_call_target = 1;
+            row->call_target = (uint64_t)x->operands[0].imm;
+            row->call_confidence = ICONF_EXACT;
+        } else if (op0_reg >= 0 && s->is_const[op0_reg]) {
             row->has_call_target = 1;
             row->indirect_call_target = 1;
             row->call_target = s->cval[op0_reg];
-        } else if (x->op_count >= 1 && x->operands[0].type == X86_OP_IMM) {
-            row->has_call_target = 1;
-            row->call_target = (uint64_t)x->operands[0].imm;
+            row->call_confidence = ICONF_EXACT;
+        } else if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG
+                   && op0_reg >= 0
+                   && (s->origins[op0_reg] & IR_ARG_MASK)
+                   && s->vdepth[op0_reg] == 2) {
+            row->call_vtable_candidate = 1;
+            row->call_origin = s->origins[op0_reg] & IR_ARG_MASK;
+            row->call_slot = s->vslot[op0_reg];
+        } else if (x->op_count >= 1 && x->operands[0].type == X86_OP_MEM) {
+            const cs_x86_op *m = &x->operands[0];
+            uint64_t addr = 0;
+            int have_addr = 0;
+            int bi = -1;
+            if (m->mem.base == X86_REG_RIP) {
+                addr = (uint64_t)(ci->address + ci->size + (uint64_t)m->mem.disp);
+                have_addr = 1;
+            } else if (m->mem.base != X86_REG_INVALID
+                       && m->mem.index == X86_REG_INVALID) {
+                bi = reg_canon_idx(m->mem.base);
+                if (bi >= 0 && s->is_const[bi]) {
+                    addr = s->cval[bi] + (uint64_t)m->mem.disp;
+                    have_addr = 1;
+                }
+            } else if (m->mem.base == X86_REG_INVALID
+                       && m->mem.index == X86_REG_INVALID) {
+                addr = (uint64_t)m->mem.disp;
+                have_addr = 1;
+            }
+            uint64_t tgt = 0;
+            int is_import_slot = have_addr && got_lookup(addr) != NULL;
+            if (!is_import_slot && have_addr
+                && analysis_resolve_data_pointer(addr, &tgt)
+                && is_exec_va(tgt)) {
+                row->has_call_target = 1;
+                row->indirect_call_target = 1;
+                row->call_target = tgt;
+                uint64_t vt = 0;
+                uint32_t slot = 0;
+                if (analysis_vtable_slot_of(addr, &vt, &slot)) {
+                    row->call_confidence = ICONF_VTABLE;
+                    row->call_vtable = vt;
+                    row->call_slot = (int32_t)slot;
+                } else {
+                    row->call_confidence = ICONF_EXACT;
+                }
+            } else if (bi >= 0 && (s->origins[bi] & IR_ARG_MASK)
+                       && s->vdepth[bi] == 1
+                       && m->mem.index == X86_REG_INVALID) {
+                row->call_vtable_candidate = 1;
+                row->call_origin = s->origins[bi] & IR_ARG_MASK;
+                row->call_slot = s->vslot[bi] + (int32_t)m->mem.disp;
+            }
         }
         /* SysV caller-saved registers are clobbered; callee-saved survive. */
         for (int c = 0; c < 16; ++c) {
@@ -495,12 +597,16 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
             s->is_const[op0_reg] = 1;
             s->cval[op0_reg] = (uint64_t)x->operands[1].imm;
             s->origins[op0_reg] = 0;
+            s->vdepth[op0_reg] = -1;
+            s->vslot[op0_reg] = 0;
         } else if (op1_type == X86_OP_REG) {
             int si = reg_canon_idx(x->operands[1].reg);
             if (si >= 0) {
                 s->is_const[op0_reg] = s->is_const[si];
                 s->cval[op0_reg] = s->cval[si];
                 s->origins[op0_reg] = s->origins[si];
+                s->vdepth[op0_reg] = s->vdepth[si];
+                s->vslot[op0_reg] = s->vslot[si];
                 if (!ext && s->width[si] == op0_width)
                     ext = s->ext[si];
             } else {
@@ -511,6 +617,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
             uint32_t o = ir_mem_origins(s, m, 0);
             uint8_t cconst = 0;
             uint64_t cval = 0;
+            int8_t mdepth = -1;
+            int16_t mslot = 0;
             if (m->mem.base != X86_REG_INVALID || m->mem.index != X86_REG_INVALID) {
                 int bi = m->mem.base != X86_REG_RIP ? reg_canon_idx(m->mem.base) : -1;
                 int ii = reg_canon_idx(m->mem.index);
@@ -546,9 +654,35 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                     }
                 }
             }
+            if (m->mem.index == X86_REG_INVALID) {
+                int bcanon = -1;
+                if (m->mem.base == X86_REG_RBP || m->mem.base == X86_REG_RSP) {
+                    int sl = ir_slot_find(s, (int32_t)m->mem.disp);
+                    if (sl >= 0) {
+                        o |= s->sorigins[sl];
+                        mdepth = s->sdepth[sl];
+                        mslot = s->sslot[sl];
+                    }
+                } else if (m->mem.base != X86_REG_INVALID
+                           && m->mem.base != X86_REG_RIP) {
+                    bcanon = reg_canon_idx(m->mem.base);
+                }
+                if (bcanon >= 0 && (s->origins[bcanon] & IR_ARG_MASK)) {
+                    if (s->vdepth[bcanon] == 0 && m->mem.disp == 0
+                        && op0_width == 64) {
+                        mdepth = 1;
+                        mslot = 0;
+                    } else if (s->vdepth[bcanon] == 1 && op0_width == 64) {
+                        mdepth = 2;
+                        mslot = (int16_t)(s->vslot[bcanon] + m->mem.disp);
+                    }
+                }
+            }
             s->is_const[op0_reg] = cconst;
             s->cval[op0_reg] = cval;
             s->origins[op0_reg] = o;
+            s->vdepth[op0_reg] = mdepth;
+            s->vslot[op0_reg] = mslot;
         }
         ir_row_set_def(s, row, op0_reg, op0_width, ext, 1);
         return;
@@ -570,6 +704,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                     s->scval[sl] = s->cval[si];
                     s->sorigins[sl] = s->origins[si];
                     s->sswidth[sl] = mw;
+                    s->sdepth[sl] = s->vdepth[si];
+                    s->sslot[sl] = s->vslot[si];
                 }
             }
         } else if (m->mem.base == X86_REG_RBP && m->mem.index == X86_REG_INVALID
@@ -582,6 +718,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
                 s->scval[sl] = (uint64_t)x->operands[1].imm;
                 s->sorigins[sl] = 0;
                 s->sswidth[sl] = mw;
+                s->sdepth[sl] = -1;
+                s->sslot[sl] = 0;
             }
         }
         return;
@@ -591,6 +729,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         s->is_const[op0_reg] = 1;
         s->cval[op0_reg] = 0;
         s->origins[op0_reg] = 0;
+        s->vdepth[op0_reg] = -1;
+        s->vslot[op0_reg] = 0;
         ir_row_set_def(s, row, op0_reg, op0_width,
                        op0_width == 32 ? 2 : 0, 1);
         return;
@@ -627,6 +767,8 @@ static void ir_transfer(const CFG *cfg, const RInsn *ri, const cs_insn *ci,
         s->is_const[op0_reg] = cconst;
         s->cval[op0_reg] = cval;
         s->origins[op0_reg] = o;
+        s->vdepth[op0_reg] = -1;
+        s->vslot[op0_reg] = 0;
         ir_row_set_def(s, row, op0_reg, op0_width,
                        op0_width == 32 ? 2 : 0, 1);
         return;
@@ -841,8 +983,13 @@ int ir_analyze_cfg_ex(const CFG *cfg, uint64_t func_addr, IRResult *res,
     int bi0 = 0;
     for (size_t i = 0; i < nb; ++i)
         if (cfg->blocks[i].start == func_addr) { bi0 = (int)i; break; }
-    for (int a = 0; a < 6; ++a)
+    for (size_t bi = 0; bi < nb; ++bi)
+        for (int r = 0; r < 16; ++r)
+            ins[bi].vdepth[r] = -1;
+    for (int a = 0; a < 6; ++a) {
         ins[bi0].origins[entry_args[a]] = 1u << entry_args[a];
+        ins[bi0].vdepth[entry_args[a]] = 0;
+    }
     have[bi0] = 1;
     size_t qh = 0, qt = 0, qcap = nb * 8 + 16;
     queue[qt++] = bi0;
@@ -1064,6 +1211,20 @@ static int emit_ir_query(Buf *out, uint64_t va, uint64_t limit)
         }
         if (row->has_call_target)
             buf_hex_field(out, "call_target", row->call_target, &rf);
+        if (row->call_confidence != ICONF_NONE) {
+            const char *cs = call_confidence_str(row->call_confidence);
+            buf_key(out, "call_confidence", &rf);
+            buf_json_cstr(out, cs, strlen(cs));
+        }
+        if (row->call_vtable_candidate) {
+            buf_dec_field(out, "vtable_slot", (uint64_t)(row->call_slot < 0 ? 0 : row->call_slot), &rf);
+            if (row->call_origin) {
+                buf_key(out, "receiver_origins", &rf);
+                ir_emit_mask(out, (uint16_t)row->call_origin);
+            }
+        }
+        if (row->call_vtable)
+            buf_hex_field(out, "vtable", row->call_vtable, &rf);
         if (row->ssa_def) {
             buf_key(out, "ssa_def", &rf);
             buf_ch(out, '{');

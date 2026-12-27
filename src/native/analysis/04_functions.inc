@@ -623,6 +623,15 @@ typedef struct {
 } REhEdge;
 
 typedef struct {
+    uint64_t site;
+    uint64_t block;
+    char mnemonic[32];
+    char operands[128];
+    char reason[32];
+    uint8_t resolved;
+} RUnresolvedJump;
+
+typedef struct {
     RBlock *blocks;
     size_t nblocks, capblocks;
     RInsn *insns;
@@ -647,6 +656,9 @@ typedef struct {
     size_t neh_edges, capeh_edges;
     int eh_parsed;
     int eh_truncated;
+    RUnresolvedJump *unresolved_jumps;
+    size_t nunresolved_jumps, capunresolved_jumps;
+    int unresolved_truncated;
     uint64_t func_start;
     uint64_t func_end;
     uint64_t computed_end;
@@ -666,6 +678,7 @@ static void cfg_free(CFG *cfg)
     }
     free(cfg->jtables);
     free(cfg->eh_edges);
+    free(cfg->unresolved_jumps);
     free(cfg->blocks);
     free(cfg->block_hash_keys);
     free(cfg->block_hash_vals);
@@ -678,6 +691,47 @@ static void cfg_free(CFG *cfg)
     free(cfg->calls);
     memset(cfg, 0, sizeof *cfg);
 }
+
+enum {
+    ICONF_UNKNOWN = 0,
+    ICONF_EXACT = 1,
+    ICONF_VTABLE = 2,
+    ICONF_HEURISTIC = 3,
+    ICONF_NONE = 255,
+};
+
+static const char *call_confidence_str(uint8_t c)
+{
+    switch (c) {
+    case ICONF_EXACT: return "exact";
+    case ICONF_VTABLE: return "vtable";
+    case ICONF_HEURISTIC: return "heuristic";
+    default: return "unknown";
+    }
+}
+
+typedef struct {
+    uint64_t site;
+    uint64_t target;
+    uint64_t vtable;
+    uint32_t slot;
+    uint8_t confidence;
+    uint8_t kind; /* 0 constant, 1 vtable, 2 heuristic table */
+} VCallEdge;
+
+typedef struct {
+    VCallEdge *items;
+    size_t nitems, capitems;
+    int truncated;
+} VCallResult;
+
+static int analysis_resolve_data_pointer(uint64_t va, uint64_t *out);
+static int analysis_vtable_slot_of(uint64_t slot_va, uint64_t *vtable_out,
+                                   uint32_t *slot_out);
+static int analysis_target_in_vtable(uint64_t target);
+static int analysis_resolve_indirect_calls(const CFG *cfg, uint64_t func_addr,
+                                           VCallResult *out);
+static void analysis_vcall_result_free(VCallResult *r);
 
 static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg);
 static int cfg_parse_light(uint64_t start, uint64_t end, CFG *cfg);

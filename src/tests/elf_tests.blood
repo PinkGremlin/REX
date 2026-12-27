@@ -882,6 +882,252 @@ priv fn jump_table_elf() -> std.bytes.Bytes {
     move image
 }
 
+priv fn single_load_base() -> std.bytes.Bytes {
+    let image = fixture_header()
+    image.put_u64_le(32, 64)
+    image.put_u16_le(54, 56)
+    image.put_u16_le(56, 1)
+    while image.len() < 120 { image.push_byte(0) }
+    image.put_u32_le(64, 1)
+    image.put_u32_le(68, 5)
+    image.put_u64_le(72, 0x100)
+    image.put_u64_le(80, 0x400000)
+    image.put_u64_le(96, 0x100)
+    image.put_u64_le(104, 0x100)
+    image.put_u64_le(112, 0x1000)
+    while image.len() < 0x100 { image.push_byte(0) }
+    while image.len() < 0x200 { image.push_byte(0) }
+    move image
+}
+
+priv fn byte_jump_table_elf() -> std.bytes.Bytes {
+    let image = single_load_base()
+    let code = [
+        0x83u8, 0xff, 0x02, 0x77, 0x25, 0x89, 0xf8, 0x48, 0x8d, 0x0d, 0x22, 0x00,
+        0x00, 0x00, 0x48, 0x0f, 0xbe, 0x04, 0x01, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0xb8, 0x0b, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+        0xb8, 0x21, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3,
+        0xe8, 0xee, 0xf4,
+    ]
+    let dst = image.slice_mut(0x100, 0x100 + code.len())
+    for i in 0..code.len() { dst[i] = code[i] }
+    move image
+}
+
+priv fn word_jump_table_elf() -> std.bytes.Bytes {
+    let image = single_load_base()
+    let code = [
+        0x83u8, 0xff, 0x02, 0x77, 0x25, 0x89, 0xf8, 0x48, 0x8d, 0x0d, 0x22, 0x00,
+        0x00, 0x00, 0x48, 0x0f, 0xbf, 0x04, 0x41, 0x48, 0x01, 0xc1, 0xff, 0xe1,
+        0xb8, 0x0b, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+        0xb8, 0x21, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3,
+        0xe8, 0xff, 0xee, 0xff, 0xf4, 0xff,
+    ]
+    let dst = image.slice_mut(0x100, 0x100 + code.len())
+    for i in 0..code.len() { dst[i] = code[i] }
+    move image
+}
+
+priv fn unresolved_jump_elf() -> std.bytes.Bytes {
+    let image = single_load_base()
+    let code = [0xffu8, 0xe0, 0xcc, 0xc3]
+    let dst = image.slice_mut(0x100, 0x100 + code.len())
+    for i in 0..code.len() { dst[i] = code[i] }
+    move image
+}
+
+@tag("integration")
+test "byte and word relative jump tables and unresolved jump evidence work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-jt-wave")?
+        defer dir.close_quiet()
+        let byte_elf = dir.join("bytejt.elf")?
+        let word_elf = dir.join("wordjt.elf")?
+        let bad_elf = dir.join("unj.elf")?
+        std.sys.Fs.write(byte_elf, std.bytes.Bytes.into_vec(byte_jump_table_elf()))?
+        std.sys.Fs.write(word_elf, std.bytes.Bytes.into_vec(word_jump_table_elf()))?
+        std.sys.Fs.write(bad_elf, std.bytes.Bytes.into_vec(unresolved_jump_elf()))?
+
+        for p in [byte_elf.clone(), word_elf.clone()] {
+            let out = run_rex(["cfg", p.clone(), "--va", "0x400000", "--limit", "64"])?
+            assert out.status == .Code(0) && out.stderr.is_empty()
+            let j = std.json.Cursor.new(out.stdout)
+            assert j.field("jump_tables")?.as_u64()? == 1
+            assert j.field("unresolved_jumps")?.as_bool()? == false
+            let blocks = j.field("blocks")?
+            let n: u64 = 0
+            while blocks.next_elem()? is .Some(block) {
+                let edges = block.field("edges")?
+                while edges.next_elem()? is .Some(edge) {
+                    if edge.field("kind")?.as_str()? == "jump_table" { n += 1 }
+                }
+            }
+            assert n == 3
+            let dec = run_rex(["decompile", p.clone(), "--va", "0x400000", "--line-limit", "256"])?
+            assert dec.status == .Code(0) && dec.stderr.is_empty()
+            assert dec.stdout.contains("switch (")
+            assert dec.stdout.contains("case 0:")
+            assert dec.stdout.contains("case 1:")
+            assert dec.stdout.contains("case 2:")
+        }
+
+        let ucfg = run_rex(["cfg", bad_elf.clone(), "--va", "0x400000", "--limit", "16"])?
+        assert ucfg.status == .Code(0) && ucfg.stderr.is_empty()
+        let uj = std.json.Cursor.new(ucfg.stdout)
+        assert uj.field("unresolved_jumps")?.as_bool()? == true
+        let sites = uj.field("unresolved_jump_sites")?
+        let first = sites.index(0)?
+        assert first.field("site")?.as_str()? == "0x400000"
+        assert first.field("mnemonic")?.as_str()? == "jmp"
+        assert first.field("operands")?.as_str()? == "rax"
+        assert first.field("reason")?.as_str()? == "no_table_match"
+        let udec = run_rex(["decompile", bad_elf, "--va", "0x400000"])?
+        assert udec.status == .Code(0) && udec.stderr.is_empty()
+        assert udec.stdout.contains("unresolved_jump")
+    }
+}
+
+@tag("integration")
+test "virtual dispatch, call-table heuristic and unresolved indirect confidence work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-vcall")?
+        defer dir.close_quiet()
+        let vsrc = dir.join("v.cc")?
+        let vbin = dir.join("v")?
+        let cs = std.bytes.Bytes.new()
+        cs.push_str("struct B { virtual int f(int x); virtual int g(int x); virtual ~B(){} };\n")
+        cs.push_str("struct D : B { int f(int x) override { return x+3; } int g(int x) override { return x*5; } };\n")
+        cs.push_str("int B::f(int x){ return x+1; }\n")
+        cs.push_str("int B::g(int x){ return x+2; }\n")
+        cs.push_str("__attribute__((noinline)) int call_ptr(B *b, int x){ return b->g(x); }\n")
+        cs.push_str("int main(int argc, char **argv){ B b; return call_ptr(&b, argc); }\n")
+        std.sys.Fs.write(vsrc, std.bytes.Bytes.into_vec(move cs))?
+        let cxx = std.sys.command("clang++")
+        cxx.args = ["-O0", "-g", "-no-pie", "-fno-omit-frame-pointer", "-o", vbin.clone(), vsrc.clone()]
+        cxx.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cxx)?).status == .Code(0)
+
+        let cq = run_rex(["funcs", vbin.clone(), "--name", "_Z8call_ptrP1Bi"])?
+        let call_addr = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let gq = run_rex(["funcs", vbin.clone(), "--name", "_ZN1B1gEi"])?
+        let g_addr = std.json.Cursor.new(gq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let cg = run_rex(["callgraph", vbin.clone(), "--va", call_addr.clone(), "--depth", "1", "--limit", "32"])?
+        assert cg.status == .Code(0) && cg.stderr.is_empty()
+        let cgj = std.json.Cursor.new(cg.stdout)
+        let cedges = cgj.field("edges")?
+        let saw_vcall = false
+        while cedges.next_elem()? is .Some(edge) {
+            if edge.field("site")?.as_str()? == "0x4011b9" {
+                assert edge.field("to")?.as_str()? == g_addr
+                assert edge.field("kind")?.as_str()? == "virtual_call"
+                assert edge.field("confidence")?.as_str()? == "vtable"
+                assert edge.field("vtable_slot")?.as_u64()? == 8
+                saw_vcall = true
+            }
+        }
+        assert saw_vcall
+
+        let irq = run_rex(["ir", vbin.clone(), "--va", call_addr.clone(), "--limit", "64"])?
+        assert irq.status == .Code(0) && irq.stderr.is_empty()
+        assert irq.stdout.contains("\"vtable_slot\":8")
+        assert irq.stdout.contains("\"receiver_origins\":[\"rdi\"]")
+        assert irq.stdout.contains("\"call_confidence\":\"unknown\"")
+
+        let refs = run_rex(["refs", vbin.clone(), "--va", g_addr.clone(), "--limit", "16"])?
+        assert refs.status == .Code(0) && refs.stderr.is_empty()
+        let ritems = std.json.Cursor.new(refs.stdout).field("items")?
+        let saw_vref = false
+        while ritems.next_elem()? is .Some(item) {
+            if item.field("kind")?.as_str()? == "virtual_call" {
+                assert item.field("role")?.as_str()? == "virtual_call"
+                assert item.field("confidence")?.as_str()? == "vtable"
+                assert item.field("vtable_slot")?.as_u64()? == 8
+                assert item.field("vtable")?.as_str()?.starts_with("0x")
+                assert item.field("function_name")?.as_str()? == "_Z8call_ptrP1Bi"
+                saw_vref = true
+            }
+        }
+        assert saw_vref
+
+        let ix = run_rex(["index", vbin.clone(), "--rebuild"])?
+        assert ix.status == .Code(0) && ix.stderr.is_empty()
+        let gr = run_rex(["graph", vbin.clone(), "--va", call_addr.clone(), "--limit", "64"])?
+        assert gr.status == .Code(0) && gr.stderr.is_empty()
+        let gout = std.json.Cursor.new(gr.stdout).field("outgoing")?
+        let saw_gvc = false
+        let saw_gvt = false
+        while gout.next_elem()? is .Some(edge) {
+            let role = edge.field("role")?.as_str()?
+            if role == "virtual_call" {
+                assert edge.field("to")?.as_str()? == g_addr
+                assert edge.field("confidence")?.as_str()? == "vtable"
+                assert edge.field("vtable_slot")?.as_u64()? == 8
+                saw_gvc = true
+            }
+            if role == "vtable_reference" && edge.field("target_kind")?.as_str()? == "vtable" {
+                saw_gvt = true
+            }
+        }
+        assert saw_gvc && saw_gvt
+
+        let csrc = dir.join("t.c")?
+        let cbin = dir.join("t")?
+        let c = std.bytes.Bytes.new()
+        c.push_str("__attribute__((noinline)) int alpha(int x){return x+1;}\n")
+        c.push_str("__attribute__((noinline)) int beta(int x){return x*3;}\n")
+        c.push_str("static int (*const tbl[])(int) = { alpha, beta };\n")
+        c.push_str("__attribute__((noinline)) int via_table(int i, int x){return tbl[i & 1](x);}\n")
+        c.push_str("__attribute__((noinline)) int unresolved(int (*fp)(int), int x){return fp(x);}\n")
+        c.push_str("int main(int argc, char **argv){return via_table(argc, argc)+unresolved(alpha, argc);}\n")
+        std.sys.Fs.write(csrc, std.bytes.Bytes.into_vec(move c))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-fPIE", "-pie", "-fno-omit-frame-pointer", "-o", cbin.clone(), csrc.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let tq = run_rex(["funcs", cbin.clone(), "--name", "via_table"])?
+        let taddr = std.json.Cursor.new(tq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let aq = run_rex(["funcs", cbin.clone(), "--name", "alpha"])?
+        let aaddr = std.json.Cursor.new(aq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let bq = run_rex(["funcs", cbin.clone(), "--name", "beta"])?
+        let baddr = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let tcg = run_rex(["callgraph", cbin.clone(), "--va", taddr, "--depth", "1", "--limit", "32"])?
+        assert tcg.status == .Code(0) && tcg.stderr.is_empty()
+        let tcedges = std.json.Cursor.new(tcg.stdout).field("edges")?
+        let saw_alpha = false
+        let saw_beta = false
+        while tcedges.next_elem()? is .Some(edge) {
+            assert edge.field("confidence")?.as_str()? == "heuristic"
+            let to = edge.field("to")?.as_str()?
+            if to == aaddr { saw_alpha = true }
+            if to == baddr { saw_beta = true }
+        }
+        assert saw_alpha && saw_beta
+
+        let uq = run_rex(["funcs", cbin.clone(), "--name", "unresolved"])?
+        let uaddr = std.json.Cursor.new(uq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let ucg = run_rex(["callgraph", cbin.clone(), "--va", uaddr.clone(), "--depth", "1", "--limit", "16"])?
+        assert ucg.status == .Code(0) && ucg.stderr.is_empty()
+        let uedges = std.json.Cursor.new(ucg.stdout).field("edges")?
+        let saw_unknown = false
+        while uedges.next_elem()? is .Some(edge) {
+            if edge.field("kind")?.as_str()? == "indirect" {
+                assert edge.field("confidence")?.as_str()? == "unknown"
+                assert edge.field("unresolved")?.as_bool()? == true
+                assert edge.field("reason")?.as_str()? == "unresolved_indirect"
+                saw_unknown = true
+            }
+        }
+        assert saw_unknown
+        let ucfg = run_rex(["cfg", cbin.clone(), "--va", uaddr, "--limit", "16"])?
+        assert ucfg.status == .Code(0) && ucfg.stderr.is_empty()
+        let ucj = std.json.Cursor.new(ucfg.stdout)
+        assert ucj.field("indirect_calls")?.as_bool()? == true
+        assert ucfg.stdout.contains("\"confidence\":\"unknown\"")
+        assert ucfg.stdout.contains("\"unresolved_indirect\"")
+    }
+}
+
 @tag("integration")
 test "CLI exposes summary, segments, search, bytes and analysis queries" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {

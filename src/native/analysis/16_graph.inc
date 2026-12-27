@@ -23,6 +23,8 @@ enum {
     GR_EH_CALL_SITE,
     GR_EH_LANDING_PAD,
     GR_EH_CLEANUP,
+    GR_VIRTUAL_CALL,
+    GR_VTABLE_REF,
 };
 
 typedef struct {
@@ -124,6 +126,8 @@ static const char *graph_role_str(uint32_t role)
     case GR_EH_CALL_SITE: return "eh_call_site";
     case GR_EH_LANDING_PAD: return "eh_landing_pad";
     case GR_EH_CLEANUP: return "eh_cleanup";
+    case GR_VIRTUAL_CALL: return "virtual_call";
+    case GR_VTABLE_REF: return "vtable_reference";
     default: return "reference";
     }
 }
@@ -675,9 +679,10 @@ static int graph_node_add_va(RefGraphBuilder *b, uint64_t va)
     return graph_node_add_known(b, va, kind, name, nl);
 }
 
-static void graph_edge_add(RefGraphBuilder *b, uint64_t source, uint64_t target,
-                           uint64_t func, uint32_t role, int validated,
-                           uint32_t case_index)
+static void graph_edge_add_conf(RefGraphBuilder *b, uint64_t source,
+                                uint64_t target, uint64_t func, uint32_t role,
+                                int validated, uint32_t case_index,
+                                uint8_t confidence)
 {
     if (!source || !target)
         return;
@@ -708,8 +713,17 @@ static void graph_edge_add(RefGraphBuilder *b, uint64_t source, uint64_t target,
     uint32_t info = role & 0xffu;
     if (validated) info |= 1u << 8;
     info |= (case_index & 0xffffu) << 12;
+    info |= ((uint32_t)(confidence & 3u)) << 28;
     e->info = info;
     (void)owner;
+}
+
+static void graph_edge_add(RefGraphBuilder *b, uint64_t source, uint64_t target,
+                           uint64_t func, uint32_t role, int validated,
+                           uint32_t case_index)
+{
+    graph_edge_add_conf(b, source, target, func, role, validated, case_index,
+                        ICONF_UNKNOWN);
 }
 
 static int graph_role_for_target(uint8_t kind)
@@ -890,7 +904,8 @@ static void graph_scan_instruction(RefGraphBuilder *b, uint64_t func, uint64_t f
             if ((is_call || is_uncond) && graph_node_add_va(b, target) >= 0) {
                 /* Tail-call classification needs the caller end; func range
                    is approximated by first instruction block's function start. */
-                graph_edge_add(b, insn_va, target, func, role, 1, 0);
+                graph_edge_add_conf(b, insn_va, target, func, role, 1, 0,
+                                    ICONF_EXACT);
             } else if (!is_call && !is_uncond
                        && graph_node_add_va(b, target) >= 0) {
                 graph_edge_add(b, insn_va, target, func, role, 1, 0);
@@ -1002,24 +1017,27 @@ static void graph_build(RefGraphBuilder *b)
             }
         }
         if (!b->truncated) {
-            IRResult ir;
-            if (ir_analyze_cfg(&cfg, f->addr, &ir) == AN_OK) {
-                for (size_t ri = 0; ri < ir.nrows && !b->truncated; ++ri) {
-                    if (!ir.rows[ri].has_call_target
-                        || !ir.rows[ri].indirect_call_target)
+            VCallResult vc;
+            if (analysis_resolve_indirect_calls(&cfg, f->addr, &vc) == AN_OK) {
+                for (size_t vi = 0; vi < vc.nitems && !b->truncated; ++vi) {
+                    const VCallEdge *ve = &vc.items[vi];
+                    if (!ve->target || !ve->site
+                        || !graph_va_mapped(ve->target))
                         continue;
-                    uint64_t target = ir.rows[ri].call_target;
-                    if (!target || !graph_va_mapped(target))
+                    graph_node_add_va(b, ve->site);
+                    if (graph_node_add_va(b, ve->target) < 0)
                         continue;
-                    uint32_t insn_idx = ir.rows[ri].insn_idx;
-                    if (insn_idx >= cfg.ninsns)
-                        continue;
-                    const RInsn *ri2 = &cfg.insns[insn_idx];
-                    if (graph_node_add_va(b, target) >= 0)
-                        graph_edge_add(b, ri2->va, target, f->addr,
-                                       GR_INDIRECT_CALL, 1, 0);
+                    uint32_t role = ve->confidence == ICONF_VTABLE
+                        ? GR_VIRTUAL_CALL : GR_INDIRECT_CALL;
+                    graph_edge_add_conf(b, ve->site, ve->target, f->addr,
+                                        role, 1, ve->slot, ve->confidence);
+                    if (ve->vtable && graph_va_mapped(ve->vtable)
+                        && graph_node_add_va(b, ve->vtable) >= 0)
+                        graph_edge_add_conf(b, ve->site, ve->vtable, f->addr,
+                                            GR_VTABLE_REF, 1, ve->slot,
+                                            ve->confidence);
                 }
-                ir_result_free(&ir);
+                analysis_vcall_result_free(&vc);
             }
         }
         cfg_free(&cfg);
@@ -1133,7 +1151,7 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
     RefGraphCacheHdr hdr;
     memset(&hdr, 0, sizeof hdr);
     memcpy(hdr.magic, "REXIDX1", 8);
-    hdr.version = 2;
+    hdr.version = 3;
     hdr.header_size = (uint32_t)sizeof hdr;
     hdr.path_hash = graph_path_hash((const uint8_t *)G.path, G.path_len);
     hdr.dev = G.identity_dev;
@@ -1222,7 +1240,7 @@ static int graph_view_open(RefGraphView *v)
     if (m == MAP_FAILED) { close(fd); return 0; }
     const RefGraphCacheHdr *h = (const RefGraphCacheHdr *)m;
     if (st.st_size < (off_t)sizeof *h || memcmp(h->magic, "REXIDX1", 7) != 0
-        || h->version != 2 || h->header_size != sizeof *h
+        || h->version != 3 || h->header_size != sizeof *h
         || h->path_hash != graph_path_hash((const uint8_t *)G.path, G.path_len)
         || h->dev != G.identity_dev || h->ino != G.identity_ino
         || h->src_size != G.size || h->mtime_sec != G.identity_mtime_sec
@@ -1342,8 +1360,17 @@ static void graph_emit_edge(Buf *out, const RefGraphView *v, const RefGraphEdge 
         const char *s = target_kind_str(tn->kind);
         buf_json_cstr(out, s, strlen(s));
     }
-    if ((e->info & 0xffu) == GR_SWITCH_TABLE)
+    uint32_t role_id = e->info & 0xffu;
+    if (role_id == GR_SWITCH_TABLE)
         buf_dec_field(out, "case_index", graph_edge_case_index(e), &f);
+    if (role_id == GR_CALL || role_id == GR_TAIL_CALL
+        || role_id == GR_INDIRECT_CALL || role_id == GR_VIRTUAL_CALL) {
+        const char *cs = call_confidence_str((uint8_t)((e->info >> 28) & 3u));
+        buf_key(out, "confidence", &f);
+        buf_json_cstr(out, cs, strlen(cs));
+    }
+    if (role_id == GR_VIRTUAL_CALL)
+        buf_dec_field(out, "vtable_slot", graph_edge_case_index(e), &f);
     if (!graph_edge_validated(e))
         buf_bool_field(out, "validated", 0, &f);
     buf_ch(out, '}');

@@ -361,7 +361,8 @@ static void emit_ref_row(Buf *out, uint64_t insn_va, const char *mn, size_t mn_l
                          const char *op, size_t op_len, const char *kind,
                          const char *role, const TargetInfo *ti, int validated,
                          const RexFunc *ff, int have_ff, const RJumpTable *jt,
-                         uint32_t case_idx, int has_switch)
+                         uint32_t case_idx, int has_switch, int is_virtual,
+                         uint8_t confidence, uint64_t vtable, uint32_t vslot)
 {
     buf_ch(out, '{');
     int rf = 1;
@@ -393,6 +394,14 @@ static void emit_ref_row(Buf *out, uint64_t insn_va, const char *mn, size_t mn_l
         buf_hex_field(out, "table_entry",
                       jt->table_base + (uint64_t)case_idx * jt->entry_size, &rf);
         buf_dec_field(out, "case_index", case_idx, &rf);
+    }
+    if (is_virtual) {
+        buf_key(out, "confidence", &rf);
+        const char *cs = call_confidence_str(confidence);
+        buf_json_cstr(out, cs, strlen(cs));
+        if (vtable)
+            buf_hex_field(out, "vtable", vtable, &rf);
+        buf_dec_field(out, "vtable_slot", vslot, &rf);
     }
     buf_ch(out, '}');
 }
@@ -427,7 +436,7 @@ static int emit_data_ref_row(Buf *out, DataRefState *st, uint64_t from,
     buf_key(out, "kind", &f);
     buf_json_cstr(out, kind, strlen(kind));
     buf_key(out, "role", &f);
-    buf_json_cstr(out, "data_reference", 15);
+    buf_json_cstr(out, "data_reference", 14);
     buf_key(out, "target_kind", &f);
     const char *tk = target_kind_str(ti ? ti->kind : TGT_UNKNOWN);
     buf_json_cstr(out, tk, strlen(tk));
@@ -596,6 +605,10 @@ typedef struct {
     uint64_t table;
     uint32_t entry_size;
     uint32_t case_index;
+    uint8_t is_virtual;
+    uint8_t confidence;
+    uint64_t vtable;
+    uint32_t vtable_slot;
 } XrefHit;
 
 typedef struct {
@@ -771,9 +784,11 @@ static int xref_scan_maybe_target(const cs_insn *ci, uint64_t target, uint64_t n
 }
 
 static int xref_raw_function_maybe(const RexFunc *f, uint64_t target,
-                                   uint8_t target_kind, int *need_switch)
+                                   uint8_t target_kind, int *need_switch,
+                                   int *need_vcall)
 {
     *need_switch = 0;
+    if (need_vcall) *need_vcall = 0;
     if (!f || f->end <= f->addr)
         return 0;
     uint64_t off = 0, avail = 0;
@@ -810,9 +825,13 @@ static int xref_raw_function_maybe(const RexFunc *f, uint64_t target,
         int64_t sd = (int64_t)(target - (f->addr + p + 1));
         if (sd >= -128 && sd <= 127 && (int8_t)b[p] == (int8_t)sd)
             return 1;
-        if (switch_ok && p + 1 < len && b[p] == 0xff
-            && ((b[p + 1] >= 0xe0 && b[p + 1] <= 0xe7) || b[p + 1] == 0x24))
-            *need_switch = 1;
+        if (switch_ok && p + 1 < len && b[p] == 0xff) {
+            if ((b[p + 1] >= 0xe0 && b[p + 1] <= 0xe7)
+                || b[p + 1] == 0x24)
+                *need_switch = 1;
+            if (need_vcall && ((b[p + 1] >> 3) & 7) == 2)
+                *need_vcall = 1;
+        }
     }
     return 0;
 }
@@ -930,6 +949,11 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         ensure_functions_expanded();
     TargetInfo tinfo;
     classify_target_va(target, &tinfo);
+    int target_is_vmethod = 0;
+    if ((tinfo.kind == TGT_FUNCTION || tinfo.kind == TGT_CODE)
+        && tinfo.name && tinfo.name_len >= 2
+        && tinfo.name[0] == '_' && tinfo.name[1] == 'Z')
+        target_is_vmethod = analysis_target_in_vtable(target);
     buf_lit(out, "{\"schema_version\":1,\"target\":\"");
     buf_hex(out, target);
     buf_lit(out, "\",");
@@ -964,9 +988,10 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         const RexFunc *f = &G.funcs[fi];
         if (!f->addr || f->end <= f->addr || f->end <= global_va_limit)
             continue;
-        int need_switch = 0;
-        int maybe = xref_raw_function_maybe(f, target, tinfo.kind, &need_switch);
-        if (!maybe && !need_switch)
+        int need_switch = 0, need_vcall = 0;
+        int maybe = xref_raw_function_maybe(f, target, tinfo.kind, &need_switch,
+                                            &need_vcall);
+        if (!maybe && !need_switch && !(target_is_vmethod && need_vcall))
             continue;
         uint64_t fsz = f->end - f->addr;
         if (fsz > cfg_budget) {
@@ -982,6 +1007,45 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         XrefHit *hits = NULL;
         size_t nhits = 0;
         xref_hit_from_cfg(&cfg, f, target, &tinfo, global_va_limit, &hits, &nhits);
+        if (target_is_vmethod && need_vcall) {
+            VCallResult vc;
+            if (analysis_resolve_indirect_calls(&cfg, f->addr, &vc) == AN_OK) {
+                size_t cap = nhits;
+                for (size_t vi = 0; vi < vc.nitems; ++vi) {
+                    const VCallEdge *ve = &vc.items[vi];
+                    if (ve->target != target || ve->site < global_va_limit)
+                        continue;
+                    const RInsn *sri = xref_cfg_insn_at(&cfg, ve->site);
+                    if (!sri)
+                        continue;
+                    XrefHit *nh = realloc(hits, (nhits + 1) * sizeof *nh);
+                    if (!nh) break;
+                    hits = nh;
+                    XrefHit *h = &hits[nhits++];
+                    memset(h, 0, sizeof *h);
+                    h->from = ve->site;
+                    h->file_off = sri->file_off;
+                    h->mn_len = strnlen(sri->mnemonic, sizeof h->mn);
+                    if (h->mn_len >= sizeof h->mn) h->mn_len = sizeof h->mn - 1;
+                    memcpy(h->mn, sri->mnemonic, h->mn_len);
+                    h->op_len = strnlen(sri->operands, sizeof h->op);
+                    if (h->op_len >= sizeof h->op) h->op_len = sizeof h->op - 1;
+                    memcpy(h->op, sri->operands, h->op_len);
+                    h->kind = ve->confidence == ICONF_VTABLE
+                        ? "virtual_call" : "table_call";
+                    h->role = "virtual_call";
+                    h->validated = 1;
+                    h->is_virtual = 1;
+                    h->confidence = ve->confidence;
+                    h->vtable = ve->vtable;
+                    h->vtable_slot = ve->slot;
+                    (void)cap;
+                }
+                if (nhits > 1)
+                    qsort(hits, nhits, sizeof *hits, xref_hit_cmp);
+                analysis_vcall_result_free(&vc);
+            }
+        }
         cfg_free(&cfg);
         for (size_t hi = 0; hi < nhits; ++hi) {
             const XrefHit *h = &hits[hi];
@@ -999,7 +1063,8 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
                          h->kind, h->role, &tinfo, h->validated, f, 1,
                          h->has_switch ? &(RJumpTable){ .table_base = h->table,
                              .entry_size = (uint8_t)h->entry_size } : NULL,
-                         h->case_index, h->has_switch);
+                         h->case_index, h->has_switch, h->is_virtual,
+                         h->confidence, h->vtable, h->vtable_slot);
             rows++;
         }
         free(hits);

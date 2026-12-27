@@ -838,6 +838,59 @@ static int cfg_add_jumptable(CFG *cfg, uint64_t from, uint64_t site, uint64_t ba
     return 1;
 }
 
+static void cfg_note_unresolved_jump(CFG *cfg, uint64_t block_va,
+                                      uint64_t site, const char *mn,
+                                      const char *op, const char *reason)
+{
+    if (!cfg || !site)
+        return;
+    for (size_t i = 0; i < cfg->nunresolved_jumps; ++i) {
+        if (cfg->unresolved_jumps[i].site == site) {
+            cfg->unresolved_jumps[i].resolved = 0;
+            return;
+        }
+    }
+    if (cfg->nunresolved_jumps >= 64) {
+        cfg->unresolved_truncated = 1;
+        return;
+    }
+    if (cfg->nunresolved_jumps == cfg->capunresolved_jumps) {
+        size_t nc = cfg->capunresolved_jumps ? cfg->capunresolved_jumps * 2 : 4;
+        RUnresolvedJump *nu = realloc(cfg->unresolved_jumps, nc * sizeof *nu);
+        if (!nu) { cfg->unresolved_truncated = 1; return; }
+        cfg->unresolved_jumps = nu;
+        cfg->capunresolved_jumps = nc;
+    }
+    RUnresolvedJump *u = &cfg->unresolved_jumps[cfg->nunresolved_jumps++];
+    memset(u, 0, sizeof *u);
+    u->site = site;
+    u->block = block_va;
+    if (mn) {
+        size_t n = strlen(mn);
+        if (n >= sizeof u->mnemonic) n = sizeof u->mnemonic - 1;
+        memcpy(u->mnemonic, mn, n);
+    }
+    if (op) {
+        size_t n = strlen(op);
+        if (n >= sizeof u->operands) n = sizeof u->operands - 1;
+        memcpy(u->operands, op, n);
+    }
+    if (reason) {
+        size_t n = strlen(reason);
+        if (n >= sizeof u->reason) n = sizeof u->reason - 1;
+        memcpy(u->reason, reason, n);
+    }
+}
+
+static void cfg_mark_unresolved_resolved(CFG *cfg, uint64_t site)
+{
+    if (!cfg)
+        return;
+    for (size_t i = 0; i < cfg->nunresolved_jumps; ++i)
+        if (cfg->unresolved_jumps[i].site == site)
+            cfg->unresolved_jumps[i].resolved = 1;
+}
+
 static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
                              const JTReg regs[16], const int reg_bound[16],
                              int lastcmp_reg, int64_t lastcmp_val,
@@ -892,7 +945,7 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
     } else {
         return 0;
     }
-    if (entry_size != 4 && entry_size != 8)
+    if (entry_size != 1 && entry_size != 2 && entry_size != 4 && entry_size != 8)
         return 0;
     if (scale == 0)
         scale = entry_size;
@@ -914,10 +967,18 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
         uint64_t loc = table_base + (uint64_t)i * scale;
         if (!va_to_file(loc, &foff, &avail) || avail < entry_size)
             break;
-        uint64_t entry = entry_size == 4 ? (uint64_t)rex_rd32(G.map + foff)
-                                        : rex_rd64(G.map + foff);
-        if (entry_size == 4 && sign_extend)
-            entry = (uint64_t)(int64_t)(int32_t)(uint32_t)entry;
+        uint64_t entry = entry_size == 1 ? (uint64_t)G.map[foff]
+                       : entry_size == 2 ? (uint64_t)rex_rd16(G.map + foff)
+                       : entry_size == 4 ? (uint64_t)rex_rd32(G.map + foff)
+                       : rex_rd64(G.map + foff);
+        if (sign_extend) {
+            if (entry_size == 1)
+                entry = (uint64_t)(int64_t)(int8_t)(uint8_t)entry;
+            else if (entry_size == 2)
+                entry = (uint64_t)(int64_t)(int16_t)(uint16_t)entry;
+            else if (entry_size == 4)
+                entry = (uint64_t)(int64_t)(int32_t)(uint32_t)entry;
+        }
         uint64_t target = has_add ? add_base + entry : entry;
         if (target < start || (hard_end && target >= hard_end) || !is_exec_va(target))
             break;
@@ -1097,6 +1158,7 @@ static void cfg_jt_simulate_block(const CFG *cfg, const RBlock *block,
                               out->bound, out->lastcmp_reg, out->lastcmp_val,
                               wl, start, hard_end)) {
             if (resolved_out) (*resolved_out)++;
+            cfg_mark_unresolved_resolved((CFG *)cfg, iva);
             for (size_t j = 0; j < cfg->njtables; ++j) {
                 if (cfg->jtables[j].site == iva) {
                     ((RBlock *)block)->unresolved_indirect = 0;
@@ -1542,6 +1604,9 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                         } else {
                             cfg->has_unresolved_jump = 1;
                             b->unresolved_indirect = 1;
+                            cfg_note_unresolved_jump(cfg, b->start, insn_va,
+                                                     ci->mnemonic, ci->op_str,
+                                                     "no_table_match");
                         }
                     }
                     stop_block = 1;
@@ -1559,6 +1624,10 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                     }
                 } else {
                     b->unresolved_indirect = 1;
+                    cfg->has_unresolved_jump = 1;
+                    cfg_note_unresolved_jump(cfg, b->start, insn_va,
+                                             ci->mnemonic, ci->op_str,
+                                             "indirect_conditional_branch");
                 }
                 if (hard_end && va >= hard_end) {
                     stop_block = 1;

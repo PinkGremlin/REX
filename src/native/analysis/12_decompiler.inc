@@ -862,7 +862,7 @@ for (uint32_t ii = 0; ii < block->insn_count; ++ii) {
                         buf_reset(&tmp1); dec_render_op(&tmp1, &x->operands[0], ci, 0);
                         buf_lit(&line, "goto *(");
                         buf_put(&line, tmp1.data, tmp1.len);
-                        buf_lit(&line, ");");
+                        buf_lit(&line, "); /* unresolved_jump */");
                     }
                 }
             } else {
