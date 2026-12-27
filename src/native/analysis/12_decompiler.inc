@@ -267,9 +267,10 @@ static int dec_string_section(const RexSec *s)
     return 0;
 }
 
-static int dec_string_at_va(uint64_t va, char *out, size_t cap, size_t *len_out)
+static int dec_string_bytes_at_va(uint64_t va, uint64_t *off_out,
+                                  uint64_t *avail_out)
 {
-    if (!va || cap < 2 || is_exec_va(va))
+    if (!va || is_exec_va(va))
         return 0;
     load_sections();
     if (G.secs && G.shnum) {
@@ -289,6 +290,73 @@ static int dec_string_at_va(uint64_t va, char *out, size_t cap, size_t *len_out)
     uint64_t off = 0, avail = 0;
     if (!va_to_file(va, &off, &avail) || avail < 4)
         return 0;
+    if (off_out) *off_out = off;
+    if (avail_out) *avail_out = avail;
+    return 1;
+}
+
+static void dec_utf8_put(Buf *b, uint32_t u)
+{
+    if (u < 0x80) {
+        buf_ch(b, (char)u);
+    } else if (u < 0x800) {
+        buf_ch(b, (char)(0xc0 | (u >> 6)));
+        buf_ch(b, (char)(0x80 | (u & 0x3f)));
+    } else {
+        buf_ch(b, (char)(0xe0 | (u >> 12)));
+        buf_ch(b, (char)(0x80 | ((u >> 6) & 0x3f)));
+        buf_ch(b, (char)(0x80 | (u & 0x3f)));
+    }
+}
+
+/* Reconstruct a complete UTF-16LE string. Requiring at least two printable
+   units and a NUL terminator avoids mistaking isolated zero-padded single
+   bytes for wide strings. */
+static int dec_wide_string_at_va(uint64_t va, char *out, size_t cap,
+                                 size_t *len_out)
+{
+    uint64_t off = 0, avail = 0;
+    if (cap < 3 || (va & 1) || !dec_string_bytes_at_va(va, &off, &avail))
+        return 0;
+    size_t limit = avail < 1024 ? (size_t)avail : 1024;
+    size_t units = 0, n = 0;
+    int nul = 0;
+    for (size_t i = 0; i + 1 < limit; i += 2) {
+        uint32_t u = (uint32_t)rex_rd16(G.map + off + i);
+        if (u == 0) { nul = 1; break; }
+        uint8_t lo = (uint8_t)(u & 0xff), hi = (uint8_t)(u >> 8);
+        if (lo >= 0x20 && lo < 0x7f && hi >= 0x20 && hi < 0x7f)
+            return 0; /* packed ASCII bytes, not UTF-16LE */
+        if (u == '\n' || u == '\r' || u == '\t') {
+            /* keep controls */
+        } else if (u < 0x20 || u == 0x7f || u >= 0xd800) {
+            return 0;
+        }
+        if (u < 0x80) {
+            if (n + 1 >= cap) return 0;
+            out[n++] = (char)u;
+        } else {
+            char tmp[6];
+            Buf tb = { .data = (uint8_t *)tmp, .cap = sizeof tmp };
+            dec_utf8_put(&tb, u);
+            if (n + tb.len >= cap) return 0;
+            memcpy(out + n, tmp, tb.len);
+            n += tb.len;
+        }
+        units++;
+    }
+    if (!nul || units < 2 || n == 0)
+        return 0;
+    out[n] = 0;
+    if (len_out) *len_out = n;
+    return 1;
+}
+
+static int dec_string_at_va(uint64_t va, char *out, size_t cap, size_t *len_out)
+{
+    uint64_t off = 0, avail = 0;
+    if (cap < 2 || !dec_string_bytes_at_va(va, &off, &avail))
+        return 0;
     size_t limit = avail < 1024 ? (size_t)avail : 1024;
     size_t total = 0;
     int nul = 0;
@@ -306,6 +374,19 @@ static int dec_string_at_va(uint64_t va, char *out, size_t cap, size_t *len_out)
     out[n] = 0;
     if (len_out) *len_out = n;
     return 1;
+}
+
+/* Prefer a complete wide string when the bytes decode as UTF-16LE; otherwise
+   fall back to the narrow C string path. */
+static int dec_string_ex_at_va(uint64_t va, char *out, size_t cap,
+                               size_t *len_out, int *wide_out)
+{
+    if (dec_wide_string_at_va(va, out, cap, len_out)) {
+        if (wide_out) *wide_out = 1;
+        return 1;
+    }
+    if (wide_out) *wide_out = 0;
+    return dec_string_at_va(va, out, cap, len_out);
 }
 
 /* Whether va names bytes of an allocated non-executable section (or other
@@ -425,8 +506,19 @@ static void dec_annotate_strings(Buf *line, const cs_insn *ci)
         uint64_t cand = dec_op_candidate(&x->operands[oi], ci);
         char tmp[128];
         size_t len = 0;
-        if (cand && dec_string_at_va(cand, tmp, sizeof tmp, &len)) {
-            dec_append_quoted(line, tmp, len);
+        int wide = 0;
+        if (cand && dec_string_ex_at_va(cand, tmp, sizeof tmp, &len, &wide)) {
+            if (wide) {
+                buf_lit(line, " /* L\"");
+                for (size_t k = 0; k < len; ++k) {
+                    char c = tmp[k];
+                    if (c == '"' || c == '\\') buf_ch(line, '\\');
+                    buf_ch(line, c);
+                }
+                buf_lit(line, "\" */");
+            } else {
+                dec_append_quoted(line, tmp, len);
+            }
             return;
         }
     }
@@ -766,6 +858,7 @@ static const char *dec_invert_jcc(const char *mn)
 #define DEC_POOL_MAX 8192
 #define DEC_HASH_CAP 16384
 #define DEC_MAX_LOCALS 128
+#define DEC_MAX_CALL_ARGS 16
 #define DEC_UNKNOWN 0xffffu
 
 enum {
@@ -819,7 +912,7 @@ enum {
 
 typedef struct {
     uint16_t a, b;
-    uint16_t args[6];
+    uint16_t args[DEC_MAX_CALL_ARGS];
     uint8_t kind, op, width, flags;
     uint8_t nargs, arg_reg, reg, scale;
     int16_t slot;
@@ -862,6 +955,13 @@ typedef struct {
     uint8_t reg, branch_pred;
 } DecJoin;
 
+#define DEC_MAX_PARTIAL 24
+typedef struct {
+    uint64_t at;
+    char reason[32];
+    char detail[120];
+} DecPartial;
+
 typedef struct {
     const CFG *cfg;
     DecNode *nodes;
@@ -897,10 +997,20 @@ typedef struct {
     uint8_t ret_width;
     int ret_fp;
     int failed;
+    uint32_t n_calls;
+    uint32_t abi_assumed_calls;
+    uint32_t heuristic_arity_calls;
+    uint32_t unresolved_calls;
+    uint32_t live_unknown_values;
+    uint32_t unstructured_edges;
+    uint32_t observed_evidence;
+    DecPartial partials[DEC_MAX_PARTIAL];
+    size_t npartials;
 } DecCtx;
 
 static void arch_render_block(const CFG *cfg, const RBlock *block,
                               DecBlockRender *br, DecCtx *cx);
+static void dec_branch_return_line(DecCtx *cx, int bi, int target_bi, Buf *out);
 static void arch_prepend_decls(DecCtx *cx);
 static int emit_arch_decompile_query(Buf *out, uint64_t va,
                                      uint64_t line_start, uint64_t line_limit);
@@ -1014,7 +1124,7 @@ static uint64_t dec_node_hash(const DecNode *n)
     DEC_HMIX(n->imm);
     DEC_HMIX((uintptr_t)n->text);
     DEC_HMIX(n->text_len);
-    for (int i = 0; i < n->nargs && i < 6; ++i)
+    for (int i = 0; i < n->nargs && i < DEC_MAX_CALL_ARGS; ++i)
         DEC_HMIX(n->args[i]);
     #undef DEC_HMIX
     return h;
@@ -1029,7 +1139,7 @@ static int dec_node_equal(const DecNode *x, const DecNode *y)
         || x->imm != y->imm || x->text != y->text
         || x->text_len != y->text_len)
         return 0;
-    for (int i = 0; i < x->nargs && i < 6; ++i)
+    for (int i = 0; i < x->nargs && i < DEC_MAX_CALL_ARGS; ++i)
         if (x->args[i] != y->args[i])
             return 0;
     return 1;
@@ -1532,8 +1642,11 @@ static void dec_put_reg_width(Buf *b, int reg, unsigned width)
         buf_lit(b, dec_canon_reg_names[reg]);
 }
 
-static void dec_emit_string_literal(Buf *b, const char *s, size_t len)
+static void dec_emit_string_literal_ex(Buf *b, const char *s, size_t len,
+                                       int wide, uint64_t va)
 {
+    if (wide)
+        buf_ch(b, 'L');
     buf_ch(b, '"');
     for (size_t i = 0; i < len && i < 512; ++i) {
         unsigned char c = (unsigned char)s[i];
@@ -1548,6 +1661,8 @@ static void dec_emit_string_literal(Buf *b, const char *s, size_t len)
             buf_lit(b, "\\t");
         } else if (c >= 32 && c < 127) {
             buf_ch(b, (char)c);
+        } else if (wide) {
+            buf_ch(b, (char)c);
         } else {
             buf_lit(b, "\\x");
             static const char hx[] = "0123456789abcdef";
@@ -1556,6 +1671,16 @@ static void dec_emit_string_literal(Buf *b, const char *s, size_t len)
         }
     }
     buf_ch(b, '"');
+    if (va) {
+        buf_lit(b, " /* ");
+        buf_hex(b, va);
+        buf_lit(b, " */");
+    }
+}
+
+static void dec_emit_string_literal(Buf *b, const char *s, size_t len)
+{
+    dec_emit_string_literal_ex(b, s, len, 0, 0);
 }
 
 static const char *dec_dwarf_var_name(uint64_t addr, const uint8_t **nm,
@@ -1573,6 +1698,12 @@ static const char *dec_dwarf_var_name(uint64_t addr, const uint8_t **nm,
 
 static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
                                int depth);
+static int dec_local_struct_field(int slot, int *base_slot,
+                                  int64_t *field_off, uint8_t *sty,
+                                  const char **fname);
+static uint8_t dec_ty_local_final(int slot);
+static int dec_win_struct_ty(uint8_t ty);
+static const char *dec_win_struct_field_name(uint8_t sty, int64_t off);
 
 static int dec_node_prec(const DecCtx *cx, uint16_t id)
 {
@@ -1677,8 +1808,9 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
             const uint8_t *vnm = NULL;
             size_t vnl = 0;
             uint64_t addr = (uint64_t)n->imm;
-            if (dec_string_at_va(addr, str, sizeof str, &slen)) {
-                dec_emit_string_literal(out, str, slen);
+            int wide = 0;
+            if (dec_string_ex_at_va(addr, str, sizeof str, &slen, &wide)) {
+                dec_emit_string_literal_ex(out, str, slen, wide, addr);
                 break;
             }
             if (dec_dwarf_var_name(addr, &vnm, &vnl)) {
@@ -1692,6 +1824,8 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
         dec_put_imm(out, n->imm);
         break;
     case DEX_REG:
+        if (cx && cx->live_unknown_values < 1000000u)
+            cx->live_unknown_values++;
         dec_put_reg_width(out, n->reg, n->width);
         break;
     case DEX_PREG:
@@ -1704,12 +1838,24 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
         else
             dec_put_reg_width(out, n->reg, n->width);
         break;
-    case DEX_LOCAL:
+    case DEX_LOCAL: {
+        int base_slot = -1;
+        const char *fname = NULL;
+        if (dec_local_struct_field(n->slot, &base_slot, NULL, NULL, &fname)) {
+            if (base_slot >= 0 && base_slot < DEC_MAX_LOCALS)
+                cx->local_used[base_slot] = 1;
+            buf_lit(out, "local_");
+            buf_dec(out, (uint64_t)dec_locals[base_slot].off);
+            buf_ch(out, '.');
+            buf_lit(out, fname);
+            break;
+        }
         if (n->slot >= 0 && n->slot < DEC_MAX_LOCALS)
             cx->local_used[n->slot] = 1;
         buf_lit(out, "local_");
         buf_dec(out, (uint64_t)(n->imm < 0 ? -n->imm : n->imm));
         break;
+    }
     case DEX_TEMP:
         buf_lit(out, "tmp_");
         buf_hex(out, (uint64_t)n->imm);
@@ -1803,8 +1949,9 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
             size_t vnl = 0;
             char str[96];
             size_t slen = 0;
-            if (dec_string_at_va(addr, str, sizeof str, &slen)) {
-                dec_emit_string_literal(out, str, slen);
+            int wide = 0;
+            if (dec_string_ex_at_va(addr, str, sizeof str, &slen, &wide)) {
+                dec_emit_string_literal_ex(out, str, slen, wide, addr);
             } else if (dec_dwarf_var_name(addr, &vnm, &vnl)) {
                 buf_ch(out, '&');
                 buf_put(out, vnm, vnl);
@@ -1901,6 +2048,8 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
         dec_call_emit(cx, out, n, depth);
         break;
     default:
+        if (cx && cx->live_unknown_values < 1000000u)
+            cx->live_unknown_values++;
         buf_lit(out, "?");
         break;
     }
@@ -1925,8 +2074,8 @@ static void dec_call_emit(DecCtx *cx, Buf *out, const DecNode *n, int depth)
         buf_lit(out, "sub_unknown");
     }
     buf_ch(out, '(');
-    int argc = n->flags & 7;
-    if (argc > 6) argc = 6;
+    int argc = n->nargs ? (int)n->nargs : (n->flags & 7);
+    if (argc > DEC_MAX_CALL_ARGS) argc = DEC_MAX_CALL_ARGS;
     for (int i = 0; i < argc; ++i) {
         if (i) buf_lit(out, ", ");
         dec_expr_emit_prec(cx, out, n->args[i], 0, depth + 1);
@@ -1953,6 +2102,120 @@ static int dec_dwarf_param_count(uint64_t addr)
 
 /* Small libc/POSIX prototype arity table used only to avoid inventing
    phantom arguments for well-known imports in stripped binaries. */
+typedef struct {
+    const char *name;
+    uint8_t nargs;
+    uint8_t variadic;
+    uint8_t ret;
+    uint8_t arg[DEC_MAX_CALL_ARGS];
+    uint8_t fmt_pos; /* 1-based C argument position of a format string, or 0 */
+    const char *argname[DEC_MAX_CALL_ARGS];
+} DecKnownSig;
+
+enum {
+    DTY_NONE = 0,
+    DTY_U8, DTY_U16, DTY_U32, DTY_U64,
+    DTY_I32, DTY_I64, DTY_BOOL, DTY_FLOAT, DTY_DOUBLE,
+    DTY_U8P, DTY_U16P, DTY_U32P, DTY_U64P,
+    DTY_U8PP, DTY_U16PP, DTY_U32PP, DTY_U64PP,
+    DTY_VOIDP, DTY_VOIDPP, DTY_FILEP, DTY_FILEPP,
+    /* Windows scalar/ABI types */
+    DTY_W_BOOL, DTY_W_INT, DTY_W_UINT, DTY_W_DWORD, DTY_W_LONG, DTY_W_ULONG,
+    DTY_W_LONG_PTR, DTY_W_ULONG_PTR, DTY_W_SIZE_T, DTY_W_LRESULT,
+    DTY_W_WPARAM, DTY_W_LPARAM, DTY_W_ATOM, DTY_W_COLORREF, DTY_W_HRESULT,
+    DTY_W_WORD, DTY_W_BYTE,
+    /* Opaque Windows handles (pointer-sized) */
+    DTY_W_HWND, DTY_W_HDC, DTY_W_HMENU, DTY_W_HINSTANCE, DTY_W_HMODULE,
+    DTY_W_HANDLE, DTY_W_HICON, DTY_W_HCURSOR, DTY_W_HBRUSH, DTY_W_HFONT,
+    DTY_W_HGDIOBJ, DTY_W_HKEY, DTY_W_HMONITOR, DTY_W_HBITMAP, DTY_W_HPEN,
+    /* Windows pointers and struct-pointer parameters */
+    DTY_W_LPVOID, DTY_W_LPCWSTR, DTY_W_LPWSTR, DTY_W_LPCSTR, DTY_W_LPSTR,
+    DTY_W_LPRECT, DTY_W_LPPAINTSTRUCT, DTY_W_LPMSG, DTY_W_LPWNDCLASSEXW,
+    DTY_W_LPPOINT, DTY_W_LPDWORD, DTY_W_LPINT, DTY_W_WNDPROC,
+    DTY_W_FARPROC,
+    /* Value structs */
+    DTY_W_RECT, DTY_W_PAINTSTRUCT, DTY_W_POINT, DTY_W_MSG, DTY_W_WNDCLASSEXW,
+};
+
+static const char *dec_ty_name(uint8_t ty)
+{
+    switch (ty) {
+    case DTY_U8: return "u8";
+    case DTY_U16: return "u16";
+    case DTY_U32: return "u32";
+    case DTY_U64: return "u64";
+    case DTY_I32: return "i32";
+    case DTY_I64: return "i64";
+    case DTY_BOOL: return "bool";
+    case DTY_FLOAT: return "float";
+    case DTY_DOUBLE: return "double";
+    case DTY_U8P: return "u8*";
+    case DTY_U16P: return "u16*";
+    case DTY_U32P: return "u32*";
+    case DTY_U64P: return "u64*";
+    case DTY_U8PP: return "u8**";
+    case DTY_U16PP: return "u16**";
+    case DTY_U32PP: return "u32**";
+    case DTY_U64PP: return "u64**";
+    case DTY_VOIDP: return "void*";
+    case DTY_VOIDPP: return "void**";
+    case DTY_FILEP: return "FILE*";
+    case DTY_FILEPP: return "FILE**";
+    case DTY_W_BOOL: return "BOOL";
+    case DTY_W_INT: return "int";
+    case DTY_W_UINT: return "UINT";
+    case DTY_W_DWORD: return "DWORD";
+    case DTY_W_LONG: return "LONG";
+    case DTY_W_ULONG: return "ULONG";
+    case DTY_W_LONG_PTR: return "LONG_PTR";
+    case DTY_W_ULONG_PTR: return "ULONG_PTR";
+    case DTY_W_SIZE_T: return "SIZE_T";
+    case DTY_W_LRESULT: return "LRESULT";
+    case DTY_W_WPARAM: return "WPARAM";
+    case DTY_W_LPARAM: return "LPARAM";
+    case DTY_W_ATOM: return "ATOM";
+    case DTY_W_COLORREF: return "COLORREF";
+    case DTY_W_HRESULT: return "HRESULT";
+    case DTY_W_WORD: return "WORD";
+    case DTY_W_BYTE: return "BYTE";
+    case DTY_W_HWND: return "HWND";
+    case DTY_W_HDC: return "HDC";
+    case DTY_W_HMENU: return "HMENU";
+    case DTY_W_HINSTANCE: return "HINSTANCE";
+    case DTY_W_HMODULE: return "HMODULE";
+    case DTY_W_HANDLE: return "HANDLE";
+    case DTY_W_HICON: return "HICON";
+    case DTY_W_HCURSOR: return "HCURSOR";
+    case DTY_W_HBRUSH: return "HBRUSH";
+    case DTY_W_HFONT: return "HFONT";
+    case DTY_W_HGDIOBJ: return "HGDIOBJ";
+    case DTY_W_HKEY: return "HKEY";
+    case DTY_W_HMONITOR: return "HMONITOR";
+    case DTY_W_HBITMAP: return "HBITMAP";
+    case DTY_W_HPEN: return "HPEN";
+    case DTY_W_LPVOID: return "LPVOID";
+    case DTY_W_LPCWSTR: return "LPCWSTR";
+    case DTY_W_LPWSTR: return "LPWSTR";
+    case DTY_W_LPCSTR: return "LPCSTR";
+    case DTY_W_LPSTR: return "LPSTR";
+    case DTY_W_LPRECT: return "RECT*";
+    case DTY_W_LPPAINTSTRUCT: return "PAINTSTRUCT*";
+    case DTY_W_LPMSG: return "MSG*";
+    case DTY_W_LPWNDCLASSEXW: return "WNDCLASSEXW*";
+    case DTY_W_LPPOINT: return "POINT*";
+    case DTY_W_LPDWORD: return "DWORD*";
+    case DTY_W_LPINT: return "int*";
+    case DTY_W_WNDPROC: return "WNDPROC";
+    case DTY_W_FARPROC: return "FARPROC";
+    case DTY_W_RECT: return "RECT";
+    case DTY_W_PAINTSTRUCT: return "PAINTSTRUCT";
+    case DTY_W_POINT: return "POINT";
+    case DTY_W_MSG: return "MSG";
+    case DTY_W_WNDCLASSEXW: return "WNDCLASSEXW";
+    default: return "";
+    }
+}
+
 typedef struct {
     const char *name;
     uint8_t arity;
@@ -2282,57 +2545,166 @@ static int dec_str_compare(const char *a, size_t alen, const char *b);
 
 /* Windows API arities used for import/IAT call recovery. */
 static const DecKnownArity dec_win_arity_table[] = {
+    { "BeginPaint", 2, 0 },
+    { "CallWindowProcA", 5, 0 },
+    { "CallWindowProcW", 5, 0 },
+    { "ClientToScreen", 2, 0 },
     { "CloseHandle", 1, 0 },
     { "CoInitialize", 1, 0 },
     { "CoTaskMemFree", 1, 0 },
-    { "CoUninitialize", 0, 0 },
+    { "CoUninitialize", 1, 0 },
+    { "CopyFileA", 3, 0 },
+    { "CopyFileW", 3, 0 },
     { "CopyMemory", 3, 0 },
+    { "CreateCompatibleBitmap", 3, 0 },
+    { "CreateCompatibleDC", 1, 0 },
+    { "CreateDirectoryA", 2, 0 },
+    { "CreateDirectoryW", 2, 0 },
     { "CreateEventA", 4, 0 },
     { "CreateEventW", 4, 0 },
     { "CreateFileA", 7, 0 },
     { "CreateFileMappingA", 6, 0 },
     { "CreateFileMappingW", 6, 0 },
     { "CreateFileW", 7, 0 },
+    { "CreateFontA", 14, 0 },
+    { "CreateFontIndirectA", 1, 0 },
+    { "CreateFontIndirectW", 1, 0 },
+    { "CreateFontW", 14, 0 },
     { "CreateMutexA", 3, 0 },
     { "CreateMutexW", 3, 0 },
+    { "CreatePen", 3, 0 },
     { "CreateProcessA", 10, 0 },
     { "CreateProcessW", 10, 0 },
+    { "CreateSolidBrush", 1, 0 },
     { "CreateThread", 6, 0 },
+    { "CreateWindowExA", 12, 0 },
+    { "CreateWindowExW", 12, 0 },
+    { "DefWindowProcA", 4, 0 },
+    { "DefWindowProcW", 4, 0 },
+    { "DeleteCriticalSection", 1, 0 },
+    { "DeleteDC", 1, 0 },
+    { "DeleteFileA", 1, 0 },
+    { "DeleteFileW", 1, 0 },
+    { "DeleteObject", 1, 0 },
+    { "DestroyWindow", 1, 0 },
+    { "DeviceIoControl", 8, 0 },
+    { "DialogBoxParamA", 5, 0 },
+    { "DialogBoxParamW", 5, 0 },
+    { "DispatchMessageA", 1, 0 },
+    { "DispatchMessageW", 1, 0 },
+    { "DrawTextA", 5, 0 },
+    { "DrawTextExA", 6, 0 },
+    { "DrawTextExW", 6, 0 },
+    { "DrawTextW", 5, 0 },
+    { "EnableWindow", 2, 0 },
+    { "EndDialog", 2, 0 },
+    { "EndPaint", 2, 0 },
+    { "EnterCriticalSection", 1, 0 },
     { "ExitProcess", 1, 0 },
     { "ExitThread", 1, 0 },
+    { "FillRect", 3, 0 },
+    { "FindClose", 1, 0 },
+    { "FindFirstFileA", 2, 0 },
+    { "FindFirstFileW", 2, 0 },
+    { "FindNextFileA", 2, 0 },
+    { "FindNextFileW", 2, 0 },
+    { "FindWindowA", 2, 0 },
+    { "FindWindowW", 2, 0 },
     { "FlushInstructionCache", 3, 0 },
+    { "FlushViewOfFile", 2, 0 },
+    { "FormatMessageA", 7, 0 },
+    { "FormatMessageW", 7, 0 },
+    { "FrameRect", 3, 0 },
     { "FreeLibrary", 1, 0 },
+    { "GetActiveWindow", 0, 0 },
+    { "GetClassNameA", 3, 0 },
+    { "GetClassNameW", 3, 0 },
+    { "GetClientRect", 2, 0 },
     { "GetCommandLineA", 0, 0 },
     { "GetCommandLineW", 0, 0 },
+    { "GetConsoleMode", 2, 0 },
     { "GetCurrentProcess", 0, 0 },
     { "GetCurrentProcessId", 0, 0 },
+    { "GetCurrentThread", 0, 0 },
     { "GetCurrentThreadId", 0, 0 },
+    { "GetCursorPos", 1, 0 },
+    { "GetDC", 1, 0 },
+    { "GetDesktopWindow", 0, 0 },
+    { "GetDeviceCaps", 2, 0 },
+    { "GetDlgItem", 2, 0 },
     { "GetDlgItemTextA", 4, 0 },
     { "GetDlgItemTextW", 4, 0 },
     { "GetEnvironmentVariableA", 3, 0 },
     { "GetEnvironmentVariableW", 3, 0 },
+    { "GetFileAttributesA", 1, 0 },
+    { "GetFileAttributesW", 1, 0 },
+    { "GetFileSize", 2, 0 },
+    { "GetFocus", 0, 0 },
+    { "GetForegroundWindow", 0, 0 },
+    { "GetFullPathNameA", 4, 0 },
+    { "GetFullPathNameW", 4, 0 },
     { "GetLastError", 0, 0 },
+    { "GetMessageA", 4, 0 },
+    { "GetMessageW", 4, 0 },
     { "GetModuleFileNameA", 3, 0 },
     { "GetModuleFileNameW", 3, 0 },
     { "GetModuleHandleA", 1, 0 },
     { "GetModuleHandleW", 1, 0 },
+    { "GetParent", 1, 0 },
     { "GetProcAddress", 2, 0 },
     { "GetProcessHeap", 0, 0 },
+    { "GetStartupInfoA", 1, 0 },
+    { "GetStartupInfoW", 1, 0 },
+    { "GetStockObject", 1, 0 },
+    { "GetSysColor", 1, 0 },
+    { "GetSysColorBrush", 1, 0 },
+    { "GetSystemDirectoryA", 2, 0 },
+    { "GetSystemDirectoryW", 2, 0 },
+    { "GetSystemMetrics", 1, 0 },
     { "GetSystemTimeAsFileTime", 1, 0 },
+    { "GetTempPathA", 2, 0 },
+    { "GetTempPathW", 2, 0 },
+    { "GetTextExtentPoint32A", 4, 0 },
+    { "GetTextExtentPoint32W", 4, 0 },
     { "GetTickCount", 0, 0 },
     { "GetTickCount64", 0, 0 },
     { "GetVersion", 0, 0 },
     { "GetVersionExA", 1, 0 },
     { "GetVersionExW", 1, 0 },
+    { "GetWindow", 2, 0 },
+    { "GetWindowDC", 1, 0 },
+    { "GetWindowLongA", 2, 0 },
+    { "GetWindowLongPtrA", 2, 0 },
+    { "GetWindowLongPtrW", 2, 0 },
+    { "GetWindowLongW", 2, 0 },
+    { "GetWindowRect", 2, 0 },
     { "GetWindowTextA", 3, 0 },
+    { "GetWindowTextLengthA", 1, 0 },
+    { "GetWindowTextLengthW", 1, 0 },
     { "GetWindowTextW", 3, 0 },
+    { "GetWindowThreadProcessId", 2, 0 },
+    { "GetWindowsDirectoryA", 2, 0 },
+    { "GetWindowsDirectoryW", 2, 0 },
     { "GlobalAlloc", 2, 0 },
     { "GlobalFree", 1, 0 },
     { "HeapAlloc", 3, 0 },
     { "HeapFree", 3, 0 },
     { "HeapReAlloc", 4, 0 },
+    { "InflateRect", 3, 0 },
+    { "InitializeCriticalSection", 1, 0 },
+    { "InvalidateRect", 3, 0 },
     { "IsDebuggerPresent", 0, 0 },
+    { "IsWindow", 1, 0 },
+    { "IsWindowVisible", 1, 0 },
+    { "KillTimer", 2, 0 },
     { "LdrLoadDll", 4, 0 },
+    { "LeaveCriticalSection", 1, 0 },
+    { "LoadCursorA", 2, 0 },
+    { "LoadCursorW", 2, 0 },
+    { "LoadIconA", 2, 0 },
+    { "LoadIconW", 2, 0 },
+    { "LoadImageA", 6, 0 },
+    { "LoadImageW", 6, 0 },
     { "LoadLibraryA", 1, 0 },
     { "LoadLibraryExA", 3, 0 },
     { "LoadLibraryExW", 3, 0 },
@@ -2342,14 +2714,25 @@ static const DecKnownArity dec_win_arity_table[] = {
     { "LocalAlloc", 2, 0 },
     { "LocalFree", 1, 0 },
     { "MapViewOfFile", 5, 0 },
+    { "MessageBeep", 1, 0 },
     { "MessageBoxA", 4, 0 },
     { "MessageBoxW", 4, 0 },
+    { "MoveFileA", 2, 0 },
+    { "MoveFileW", 2, 0 },
+    { "MoveWindow", 6, 0 },
     { "MultiByteToWideChar", 6, 0 },
     { "NtAllocateVirtualMemory", 6, 0 },
     { "NtProtectVirtualMemory", 5, 0 },
     { "NtQueryVirtualMemory", 6, 0 },
+    { "OffsetRect", 3, 0 },
+    { "OutputDebugStringA", 1, 0 },
+    { "OutputDebugStringW", 1, 0 },
+    { "PeekMessageA", 5, 0 },
+    { "PeekMessageW", 5, 0 },
     { "PostMessageA", 4, 0 },
     { "PostMessageW", 4, 0 },
+    { "PostQuitMessage", 1, 0 },
+    { "PtInRect", 2, 0 },
     { "QueryPerformanceCounter", 1, 0 },
     { "QueryPerformanceFrequency", 1, 0 },
     { "ReadFile", 5, 0 },
@@ -2360,6 +2743,14 @@ static const DecKnownArity dec_win_arity_table[] = {
     { "RegQueryValueExW", 6, 0 },
     { "RegSetValueExA", 6, 0 },
     { "RegSetValueExW", 6, 0 },
+    { "RegisterClassA", 1, 0 },
+    { "RegisterClassExA", 1, 0 },
+    { "RegisterClassExW", 1, 0 },
+    { "RegisterClassW", 1, 0 },
+    { "ReleaseDC", 2, 0 },
+    { "ReleaseMutex", 1, 0 },
+    { "RemoveDirectoryA", 1, 0 },
+    { "RemoveDirectoryW", 1, 0 },
     { "ResetEvent", 1, 0 },
     { "RtlAdjustPrivilege", 4, 0 },
     { "RtlAllocateHeap", 3, 0 },
@@ -2375,16 +2766,50 @@ static const DecKnownArity dec_win_arity_table[] = {
     { "RtlZeroMemory", 2, 0 },
     { "SHGetFolderPathA", 5, 0 },
     { "SHGetFolderPathW", 5, 0 },
+    { "ScreenToClient", 2, 0 },
+    { "SelectObject", 2, 0 },
     { "SendMessageA", 4, 0 },
     { "SendMessageW", 4, 0 },
+    { "SetBkColor", 2, 0 },
+    { "SetBkMode", 2, 0 },
     { "SetConsoleCtrlHandler", 2, 0 },
+    { "SetConsoleMode", 2, 0 },
+    { "SetCursorPos", 2, 0 },
+    { "SetDlgItemTextA", 3, 0 },
+    { "SetDlgItemTextW", 3, 0 },
+    { "SetEndOfFile", 1, 0 },
     { "SetEvent", 1, 0 },
+    { "SetFilePointer", 4, 0 },
+    { "SetFocus", 1, 0 },
+    { "SetForegroundWindow", 1, 0 },
     { "SetLastError", 1, 0 },
+    { "SetParent", 2, 0 },
+    { "SetRect", 5, 0 },
+    { "SetTextColor", 2, 0 },
+    { "SetTimer", 4, 0 },
+    { "SetUnhandledExceptionFilter", 1, 0 },
+    { "SetWindowLongA", 3, 0 },
+    { "SetWindowLongPtrA", 3, 0 },
+    { "SetWindowLongPtrW", 3, 0 },
+    { "SetWindowLongW", 3, 0 },
+    { "SetWindowPos", 7, 0 },
+    { "SetWindowTextA", 2, 0 },
+    { "SetWindowTextW", 2, 0 },
+    { "ShowWindow", 2, 0 },
     { "Sleep", 1, 0 },
     { "SysAllocString", 1, 0 },
     { "SysFreeString", 1, 0 },
     { "TerminateProcess", 2, 0 },
+    { "TlsAlloc", 0, 0 },
+    { "TlsFree", 1, 0 },
+    { "TlsGetValue", 1, 0 },
+    { "TlsSetValue", 2, 0 },
+    { "TranslateMessage", 1, 0 },
     { "UnmapViewOfFile", 1, 0 },
+    { "UnregisterClassA", 2, 0 },
+    { "UnregisterClassW", 2, 0 },
+    { "UpdateWindow", 1, 0 },
+    { "ValidateRect", 2, 0 },
     { "VirtualAlloc", 4, 0 },
     { "VirtualFree", 3, 0 },
     { "VirtualProtect", 4, 0 },
@@ -2394,6 +2819,8 @@ static const DecKnownArity dec_win_arity_table[] = {
     { "WaitForMultipleObjects", 4, 0 },
     { "WaitForSingleObject", 2, 0 },
     { "WideCharToMultiByte", 8, 0 },
+    { "WriteConsoleA", 5, 0 },
+    { "WriteConsoleW", 5, 0 },
     { "WriteFile", 5, 0 },
     { "_snprintf", 3, 1 },
     { "_snwprintf", 3, 1 },
@@ -2408,6 +2835,18 @@ static const DecKnownArity dec_win_arity_table[] = {
     { "htons", 1, 0 },
     { "inet_addr", 1, 0 },
     { "listen", 2, 0 },
+    { "lstrcatA", 2, 0 },
+    { "lstrcatW", 2, 0 },
+    { "lstrcmpA", 2, 0 },
+    { "lstrcmpW", 2, 0 },
+    { "lstrcmpiA", 2, 0 },
+    { "lstrcmpiW", 2, 0 },
+    { "lstrcpyA", 2, 0 },
+    { "lstrcpyW", 2, 0 },
+    { "lstrcpynA", 3, 0 },
+    { "lstrcpynW", 3, 0 },
+    { "lstrlenA", 1, 0 },
+    { "lstrlenW", 1, 0 },
     { "ntohl", 1, 0 },
     { "ntohs", 1, 0 },
     { "recv", 4, 0 },
@@ -2455,6 +2894,9 @@ static const DecKnownArity *dec_known_bsearch(const char *name, size_t len)
     return NULL;
 }
 
+static const DecKnownSig *dec_win_sig_lookup(const uint8_t *name, size_t len);
+static const DecKnownSig *dec_known_sig(const uint8_t *name, size_t len);
+
 static int dec_known_arity(const uint8_t *name, size_t len, int *max_only)
 {
     if (!name || !len)
@@ -2462,6 +2904,13 @@ static int dec_known_arity(const uint8_t *name, size_t len, int *max_only)
     const char *nm = (const char *)name;
     const DecKnownArity *e = dec_known_bsearch(nm, len);
     if (!e) e = dec_win_arity_bsearch(nm, len);
+    if (!e) {
+        const DecKnownSig *ws = dec_win_sig_lookup(name, len);
+        if (ws) {
+            *max_only = ws->variadic;
+            return ws->nargs;
+        }
+    }
     if (!e) {
         /* glibc emits ABI-tagged aliases such as __isoc99_sscanf and
            __isoc23_strtoul; the underlying prototype is unchanged. */
@@ -2537,40 +2986,72 @@ static int dec_wrapper_arity(uint64_t target, int *variadic, int depth)
     return res;
 }
 
-static int dec_thunk_import_name(uint64_t target, const uint8_t **nm, size_t *nl)
+static int dec_thunk_import_name_depth(uint64_t target, const uint8_t **nm,
+                                       size_t *nl, int depth)
 {
-    if (!target || !is_exec_va(target) || !cfg_ensure_handle())
+    if (!target || depth > 3 || !is_exec_va(target) || !cfg_ensure_handle())
         return 0;
     uint64_t off = 0, avail = 0;
     if (!va_to_file(target, &off, &avail) || avail < 2)
         return 0;
-    uint8_t buf[32];
+    uint8_t buf[48];
     size_t len = avail < sizeof buf ? (size_t)avail : sizeof buf;
     memcpy(buf, G.map + off, len);
     cs_insn *insns = NULL;
-    size_t cnt = cs_disasm(G.cfg_handle, buf, len, target, 2, &insns);
+    size_t cnt = cs_disasm(G.cfg_handle, buf, len, target, 4, &insns);
     int res = 0;
-    if (insns && cnt >= 1) {
-        const cs_insn *ci = &insns[0];
-        if (cnt >= 2 && (!strcmp(ci->mnemonic, "endbr64")
-                         || !strcmp(ci->mnemonic, "endbr32")
-                         || !strcmp(ci->mnemonic, "nop")))
-            ci = &insns[1];
-        if (!strcmp(ci->mnemonic, "jmp") && ci->detail) {
-            const cs_x86 *x = &ci->detail->x86;
+    uint64_t reg_addr[16];
+    memset(reg_addr, 0, sizeof reg_addr);
+    for (size_t ii = 0; insns && ii < cnt && !res; ++ii) {
+        const cs_insn *ci = &insns[ii];
+        if (!ci->detail)
+            continue;
+        const cs_x86 *x = &ci->detail->x86;
+        if (!strcmp(ci->mnemonic, "endbr64") || !strcmp(ci->mnemonic, "endbr32")
+            || !strcmp(ci->mnemonic, "nop"))
+            continue;
+        if (!strcmp(ci->mnemonic, "mov") && x->op_count >= 2
+            && x->operands[0].type == X86_OP_REG
+            && x->operands[1].type == X86_OP_MEM) {
+            int rc = reg_canon_idx(x->operands[0].reg);
+            uint64_t addr = 0;
+            int have = 0;
+            const cs_x86_op *m = &x->operands[1];
+            if (m->mem.base == X86_REG_RIP) {
+                addr = (uint64_t)(ci->address + ci->size + (uint64_t)m->mem.disp);
+                have = 1;
+            } else if (m->mem.base == X86_REG_INVALID
+                       && m->mem.index == X86_REG_INVALID) {
+                addr = (uint64_t)m->mem.disp;
+                have = 1;
+            }
+            if (rc >= 0 && rc < 16 && have)
+                reg_addr[rc] = addr;
+            continue;
+        }
+        if (!strcmp(ci->mnemonic, "jmp") && x->op_count >= 1) {
             uint64_t got = 0;
             int have_got = 0;
-            if (x->op_count >= 1 && x->operands[0].type == X86_OP_MEM) {
+            if (x->operands[0].type == X86_OP_MEM) {
                 if (x->operands[0].mem.base == X86_REG_RIP) {
                     got = (uint64_t)(ci->address + ci->size
                                      + (uint64_t)x->operands[0].mem.disp);
                     have_got = 1;
-                } else if ((x->operands[0].mem.base == X86_REG_INVALID
-                            || x->operands[0].mem.base == X86_REG_INVALID)
+                } else if (x->operands[0].mem.base == X86_REG_INVALID
                            && x->operands[0].mem.index == X86_REG_INVALID) {
                     got = (uint64_t)x->operands[0].mem.disp;
                     have_got = 1;
                 }
+            } else if (x->operands[0].type == X86_OP_REG) {
+                int rc = reg_canon_idx(x->operands[0].reg);
+                if (rc >= 0 && rc < 16 && reg_addr[rc]) {
+                    got = reg_addr[rc];
+                    have_got = 1;
+                }
+            } else if (x->operands[0].type == X86_OP_IMM) {
+                uint64_t t = (uint64_t)x->operands[0].imm;
+                if (t && t != target)
+                    res = dec_thunk_import_name_depth(t, nm, nl, depth + 1);
             }
             if (have_got) {
                 const GotRel *gr = got_lookup(got);
@@ -2584,6 +3065,11 @@ static int dec_thunk_import_name(uint64_t target, const uint8_t **nm, size_t *nl
     }
     if (insns) cs_free(insns, cnt);
     return res;
+}
+
+static int dec_thunk_import_name(uint64_t target, const uint8_t **nm, size_t *nl)
+{
+    return dec_thunk_import_name_depth(target, nm, nl, 0);
 }
 
 /* True when target's entry is a tail-jump/PLT thunk whose body forwards
@@ -2695,13 +3181,25 @@ static int dec_callee_arg_count(DecCtx *cx, uint64_t target)
     return res;
 }
 
+enum {
+    DEC_ARITY_NONE = 0,
+    DEC_ARITY_DWARF,
+    DEC_ARITY_KNOWN,
+    DEC_ARITY_HEURISTIC,
+    DEC_ARITY_ABI,
+};
+
 static int dec_call_arity(DecCtx *cx, const DecState *s, int direct,
-                          uint64_t target, const uint8_t *name, size_t name_len)
+                          uint64_t target, const uint8_t *name, size_t name_len,
+                          int *source_out)
 {
+    if (source_out) *source_out = DEC_ARITY_NONE;
     if (direct) {
         int n = dec_dwarf_param_count(target);
-        if (n >= 0 && n <= 6)
+        if (n >= 0 && n <= 6) {
+            if (source_out) *source_out = DEC_ARITY_DWARF;
             return n;
+        }
     }
     int argc = 0;
     for (int ai = 0; ai < dec_arg_count; ++ai) {
@@ -2714,31 +3212,81 @@ static int dec_call_arity(DecCtx *cx, const DecState *s, int direct,
     int known = name && name_len ? dec_known_arity(name, name_len, &variadic) : -1;
     if (known < 0 && direct && target)
         known = dec_wrapper_arity(target, &variadic, 0);
+    int max_args = G.image_format == IMAGE_FMT_PE ? DEC_MAX_CALL_ARGS : 6;
+    if (G.image_format == IMAGE_FMT_PE && max_args > (int)sizeof ((DecNode *)0)->args / (int)sizeof(uint16_t))
+        max_args = (int)(sizeof ((DecNode *)0)->args / sizeof(uint16_t));
     if (known >= 0) {
-        if (known > dec_arg_count) known = dec_arg_count;
+        if (known > max_args) known = max_args;
         if (variadic)
             argc = argc > known ? argc : known;
         else
             argc = known;
-    } else if (direct && target && argc > 0) {
-        /* PLT/import stubs forward arguments without touching them; scanning
-           the stub body would report zero live argument registers and erase
-           real call arguments. Only trim against a real local function body. */
-        const uint8_t *pnm = NULL;
-        size_t pnl = 0;
-        int is_plt = plt_name_for_va(target, NULL, NULL, &pnm, &pnl);
-        if (!is_plt && !dec_thin_wrapper(target, 0)) {
-            int callee_n = dec_callee_arg_count(cx, target);
-            if (callee_n >= 0 && callee_n < argc)
-                argc = callee_n;
+        if (source_out) *source_out = DEC_ARITY_KNOWN;
+    } else {
+        if (source_out) *source_out = DEC_ARITY_ABI;
+        if (direct && target && argc > 0) {
+            /* PLT/import stubs forward arguments without touching them; scanning
+               the stub body would report zero live argument registers and erase
+               real call arguments. Only trim against a real local function body. */
+            const uint8_t *pnm = NULL;
+            size_t pnl = 0;
+            int is_plt = plt_name_for_va(target, NULL, NULL, &pnm, &pnl);
+            if (!is_plt && !dec_thin_wrapper(target, 0)) {
+                int callee_n = dec_callee_arg_count(cx, target);
+                if (callee_n >= 0 && callee_n < argc) {
+                    argc = callee_n;
+                    if (source_out) *source_out = DEC_ARITY_HEURISTIC;
+                }
+            }
         }
     }
-    (void)cx;
     return argc;
 }
 
+static int dec_node_addr_value(const DecCtx *cx, uint16_t id,
+                               uint64_t *out, int depth)
+{
+    if (!cx || !id || id >= DEC_POOL_MAX || depth > 4)
+        return 0;
+    const DecNode *n = &cx->nodes[id];
+    if (n->kind == DEX_IMM) {
+        if (n->imm >= 0x1000) {
+            *out = (uint64_t)n->imm;
+            return 1;
+        }
+        return 0;
+    }
+    if ((n->kind == DEX_LOAD || n->kind == DEX_LEA)
+        && !n->a && !n->b) {
+        int64_t v = n->imm;
+        if (v >= 0x1000) {
+            *out = (uint64_t)v;
+            return 1;
+        }
+    }
+    if (n->kind == DEX_LOAD && n->a && !n->b && n->imm == 0)
+        return dec_node_addr_value(cx, n->a, out, depth + 1);
+    if (n->kind == DEX_CAST || n->kind == DEX_FCAST)
+        return dec_node_addr_value(cx, n->a, out, depth + 1);
+    if (n->kind == DEX_BIN && n->op == DOP_ADD) {
+        uint64_t a = 0, b = 0;
+        int ha = dec_node_addr_value(cx, n->a, &a, depth + 1);
+        int hb = dec_node_addr_value(cx, n->b, &b, depth + 1);
+        if (ha && hb) { *out = a + b; return 1; }
+        if (ha && cx->nodes[n->b].kind == DEX_IMM) {
+            *out = a + (uint64_t)cx->nodes[n->b].imm;
+            return 1;
+        }
+        if (hb && cx->nodes[n->a].kind == DEX_IMM) {
+            *out = b + (uint64_t)cx->nodes[n->a].imm;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
-                               const cs_insn *ci, const RInsn *ri)
+                               const cs_insn *ci, const RInsn *ri, int render)
 {
     const cs_x86 *x = &ci->detail->x86;
     if (x->op_count < 1)
@@ -2775,6 +3323,17 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
     } else {
         indirect = dec_eval_operand(cx, s, op, ci, 64, 0);
     }
+    if (!direct && indirect) {
+        uint64_t addr = 0;
+        if (dec_node_addr_value(cx, indirect, &addr, 0)) {
+            const GotRel *gr = got_lookup(addr);
+            if (gr && gr->name && gr->name_len) {
+                iname = gr->name;
+                iname_len = gr->name_len;
+                direct = 1;
+            }
+        }
+    }
     if (direct && !iname) {
         if (!find_name_for_target(target, &nm, &nl)) {
             nm = NULL;
@@ -2782,10 +3341,11 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
         }
         const uint8_t *tn = NULL;
         size_t tl = 0;
-        if (dec_thunk_import_name(target, &tn, &tl)) {
+        if (!nm && dec_thunk_import_name(target, &tn, &tl)) {
             iname = tn;
             iname_len = tl;
-            if (!nm) { nm = tn; nl = tl; }
+            nm = tn;
+            nl = tl;
         }
     }
     /* A local function can share a libc name without sharing its prototype. */
@@ -2793,11 +3353,52 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
     size_t import_len = iname_len;
     if (direct && !import)
         plt_name_for_va(target, NULL, NULL, &import, &import_len);
-    int argc = dec_call_arity(cx, s, direct && !iname, target, import, import_len);
+    int arity_src = DEC_ARITY_NONE;
+    int argc = dec_call_arity(cx, s, direct && !iname, target, import, import_len,
+                              &arity_src);
+    uint8_t call_ty = DTY_NONE;
+    if (import && import_len) {
+        const DecKnownSig *cs = dec_known_sig(import, import_len);
+        if (cs) call_ty = cs->ret;
+    } else if (nm && nl) {
+        const DecKnownSig *cs = dec_known_sig(nm, nl);
+        if (cs) call_ty = cs->ret;
+    }
+    if (cx && render) {
+        cx->n_calls++;
+        if (arity_src == DEC_ARITY_HEURISTIC) {
+            cx->heuristic_arity_calls++;
+            cx->abi_assumed_calls++;
+        } else if (arity_src == DEC_ARITY_ABI) {
+            cx->abi_assumed_calls++;
+            cx->heuristic_arity_calls++;
+        }
+        if (!iname && !nm && !direct) {
+            cx->unresolved_calls++;
+            if (cx->npartials < DEC_MAX_PARTIAL) {
+                DecPartial *p = &cx->partials[cx->npartials++];
+                p->at = ri ? ri->va : 0;
+                snprintf(p->reason, sizeof p->reason, "%s", "unresolved_indirect_call");
+                snprintf(p->detail, sizeof p->detail, "%s", "call target not resolved");
+            }
+        }
+        if (arity_src == DEC_ARITY_ABI || arity_src == DEC_ARITY_HEURISTIC) {
+            if (cx->npartials < DEC_MAX_PARTIAL) {
+                DecPartial *p = &cx->partials[cx->npartials++];
+                p->at = ri ? ri->va : 0;
+                snprintf(p->reason, sizeof p->reason, "%s", "heuristic_arity");
+                snprintf(p->detail, sizeof p->detail, "%s",
+                         arity_src == DEC_ARITY_HEURISTIC
+                         ? "argument count inferred from callee scan"
+                         : "argument count assumed from ABI registers");
+            }
+        }
+    }
     DecNode n;
     memset(&n, 0, sizeof n);
     n.kind = DEX_CALL;
-    n.flags = (uint8_t)(argc | (direct ? 8 : 0));
+    n.flags = (uint8_t)((argc > 7 ? 7 : argc) | (direct ? 8 : 0));
+    n.op = call_ty;
     n.width = 64;
     n.nargs = (uint8_t)argc;
     if (iname) {
@@ -2812,10 +3413,31 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
         n.a = indirect;
     }
     for (int ai = 0; ai < argc; ++ai) {
-        int c = dec_arg_regs[ai];
-        uint16_t id = dec_state_reg_raw(cx, s, c);
-        if (!id)
-            id = dec_make_reg(cx, c, 64);
+        uint16_t id = 0;
+        if (G.image_format == IMAGE_FMT_PE && ai >= dec_arg_count) {
+            int64_t off = 0x20 + (int64_t)(ai - dec_arg_count) * 8;
+            int slot = -1;
+            for (int si = 0; si < (int)dec_nlocals; ++si)
+                if (dec_locals[si].off == off) { slot = si; break; }
+            if (slot >= 0) {
+                id = s->slot[slot];
+                if (id == DEC_UNKNOWN || !id)
+                    id = dec_make_local(cx, slot, 64);
+            } else {
+                cs_x86_op mop;
+                memset(&mop, 0, sizeof mop);
+                mop.type = X86_OP_MEM;
+                mop.size = 8;
+                mop.mem.base = X86_REG_RSP;
+                mop.mem.disp = off;
+                id = dec_mem_node(cx, s, &mop, ci, 64, 0, NULL);
+            }
+        } else {
+            int c = dec_arg_regs[ai];
+            id = dec_state_reg_raw(cx, s, c);
+            if (!id)
+                id = dec_make_reg(cx, c, 64);
+        }
         n.args[ai] = id;
     }
     (void)ri;
@@ -2891,10 +3513,42 @@ static void dec_store_value(DecCtx *cx, DecState *s, uint64_t va,
     if (dest->type != X86_OP_MEM)
         return;
     int slot = dec_slot_for_mem(dest);
-    if (slot >= 0 && !cx->local_escaped[slot]
-        && !cx->local_materialized[slot]) {
-        s->slot[slot] = dec_adjust_width(cx, val, width_bits, 0);
-        return;
+    int field_base = -1;
+    const char *field_name = NULL;
+    if (slot >= 0) {
+        uint16_t stored = dec_adjust_width(cx, val, width_bits, 0);
+        s->slot[slot] = stored;
+        int found_field = dec_local_struct_field(slot, &field_base, NULL,
+                                                 NULL, &field_name);
+        if (!found_field) {
+            uint8_t own = dec_ty_local_final(slot);
+            if (dec_win_struct_ty(own)) {
+                const char *fn = dec_win_struct_field_name(own, 0);
+                if (fn) {
+                    field_base = slot;
+                    field_name = fn;
+                    found_field = 1;
+                }
+            }
+        }
+        if (found_field && field_base >= 0) {
+            cx->local_used[field_base] = 1;
+            if (!render)
+                return;
+            Buf fl = {0};
+            buf_lit(&fl, "local_");
+            buf_dec(&fl, (uint64_t)dec_locals[field_base].off);
+            buf_ch(&fl, '.');
+            buf_lit(&fl, field_name);
+            buf_lit(&fl, " = ");
+            dec_expr_emit_prec(cx, &fl, stored, 0, 0);
+            buf_ch(&fl, ';');
+            dec_emit_buf_line(va, &fl);
+            free(fl.data);
+            return;
+        }
+        if (!cx->local_escaped[slot] && !cx->local_materialized[slot])
+            return;
     }
     if (!render)
         return;
@@ -2933,9 +3587,10 @@ static void dec_store_fp(DecCtx *cx, DecState *s, uint64_t va,
     if (dest->type != X86_OP_MEM)
         return;
     int slot = dec_slot_for_mem(dest);
-    if (slot >= 0 && !cx->local_escaped[slot] && !cx->local_materialized[slot]) {
+    if (slot >= 0) {
         s->slot[slot] = dec_adjust_fp(cx, val, width);
-        return;
+        if (!cx->local_escaped[slot] && !cx->local_materialized[slot])
+            return;
     }
     if (!render)
         return;
@@ -3112,13 +3767,26 @@ static void dec_apply_unary(DecCtx *cx, DecState *s, const cs_insn *ci,
 static void dec_apply_call(DecCtx *cx, DecState *s, const cs_insn *ci,
                            const RInsn *ri, size_t idx, int render)
 {
-    uint16_t cid = dec_build_call(cx, s, ci, ri);
+    uint16_t cid = dec_build_call(cx, s, ci, ri, render);
     int live = cx->call_live && idx < cx->cfg->ninsns && cx->call_live[idx];
     dec_clear_caller_saved(s);
     uint16_t tmp = 0;
+    uint8_t call_ty = DTY_NONE;
+    if (cid) {
+        const DecNode *cn = &cx->nodes[cid];
+        if (cn->kind == DEX_CALL)
+            call_ty = cn->op;
+    }
     if (live) {
         unsigned w = cx->ret_width ? cx->ret_width : 64;
-        tmp = dec_make_temp(cx, ri->va, w);
+        DecNode tn;
+        memset(&tn, 0, sizeof tn);
+        tn.kind = DEX_TEMP;
+        tn.imm = (int64_t)ri->va;
+        tn.width = (uint8_t)w;
+        tn.op = call_ty;
+        uint16_t tid = dec_node_intern(cx, &tn);
+        tmp = tid;
         s->reg[0] = tmp ? tmp : DEC_UNKNOWN;
     } else {
         s->reg[0] = DEC_UNKNOWN;
@@ -3128,7 +3796,13 @@ static void dec_apply_call(DecCtx *cx, DecState *s, const cs_insn *ci,
     Buf line = {0};
     if (live && cid && tmp) {
         unsigned w = cx->ret_width ? cx->ret_width : 64;
-        dec_put_type(&line, (unsigned)((w ? w : 64) / 8));
+        const char *tname = call_ty ? dec_ty_name(call_ty) : "";
+        if (!tname || !*tname)
+            tname = NULL;
+        if (tname)
+            buf_lit(&line, tname);
+        else
+            dec_put_type(&line, (unsigned)((w ? w : 64) / 8));
         buf_ch(&line, ' ');
         buf_lit(&line, "tmp_");
         buf_hex(&line, ri->va);
@@ -3929,46 +4603,65 @@ static int dec_state_merge(DecState *dst, const DecState *src)
    copies, spills and pointer dereferences, and consumes a small prototype
    table for common C library calls. Every list is bounded by existing CFG
    and local-slot limits. */
-enum {
-    DTY_NONE = 0,
-    DTY_U8, DTY_U16, DTY_U32, DTY_U64,
-    DTY_I32, DTY_I64, DTY_BOOL, DTY_FLOAT, DTY_DOUBLE,
-    DTY_U8P, DTY_U16P, DTY_U32P, DTY_U64P,
-    DTY_U8PP, DTY_U16PP, DTY_U32PP, DTY_U64PP,
-    DTY_VOIDP, DTY_VOIDPP, DTY_FILEP, DTY_FILEPP,
-};
-
-static const char *dec_ty_name(uint8_t ty)
+static const char *dec_win_arg_default_name(uint8_t ty)
 {
     switch (ty) {
-    case DTY_U8: return "u8";
-    case DTY_U16: return "u16";
-    case DTY_U32: return "u32";
-    case DTY_U64: return "u64";
-    case DTY_I32: return "i32";
-    case DTY_I64: return "i64";
-    case DTY_BOOL: return "bool";
-    case DTY_FLOAT: return "float";
-    case DTY_DOUBLE: return "double";
-    case DTY_U8P: return "u8*";
-    case DTY_U16P: return "u16*";
-    case DTY_U32P: return "u32*";
-    case DTY_U64P: return "u64*";
-    case DTY_U8PP: return "u8**";
-    case DTY_U16PP: return "u16**";
-    case DTY_U32PP: return "u32**";
-    case DTY_U64PP: return "u64**";
-    case DTY_VOIDP: return "void*";
-    case DTY_VOIDPP: return "void**";
-    case DTY_FILEP: return "FILE*";
-    case DTY_FILEPP: return "FILE**";
-    default: return "";
+    case DTY_W_HWND: return "hwnd";
+    case DTY_W_HDC: return "hdc";
+    case DTY_W_HMENU: return "hMenu";
+    case DTY_W_HINSTANCE: return "hInstance";
+    case DTY_W_HMODULE: return "hModule";
+    case DTY_W_HANDLE: return "hHandle";
+    case DTY_W_HICON: return "hIcon";
+    case DTY_W_HCURSOR: return "hCursor";
+    case DTY_W_HBRUSH: return "hBrush";
+    case DTY_W_HFONT: return "hFont";
+    case DTY_W_HGDIOBJ: return "hObject";
+    case DTY_W_HKEY: return "hKey";
+    case DTY_W_HMONITOR: return "hMonitor";
+    case DTY_W_HBITMAP: return "hBitmap";
+    case DTY_W_HPEN: return "hPen";
+    case DTY_W_LPCWSTR: case DTY_W_LPWSTR: return "lpString";
+    case DTY_W_LPCSTR: case DTY_W_LPSTR: return "lpString";
+    case DTY_W_LPVOID: return "lpParam";
+    case DTY_W_LPRECT: return "lpRect";
+    case DTY_W_LPPAINTSTRUCT: return "lpPaint";
+    case DTY_W_LPMSG: return "lpMsg";
+    case DTY_W_LPWNDCLASSEXW: return "lpwcx";
+    case DTY_W_LPPOINT: return "lpPoint";
+    case DTY_W_LPDWORD: return "lpdwValue";
+    case DTY_W_LPINT: return "lpValue";
+    case DTY_W_WPARAM: return "wParam";
+    case DTY_W_LPARAM: return "lParam";
+    case DTY_W_LRESULT: return "lResult";
+    case DTY_W_WNDPROC: return "lpfnWndProc";
+    case DTY_W_FARPROC: return "lpProc";
+    case DTY_W_COLORREF: return "color";
+    case DTY_W_ATOM: return "atom";
+    case DTY_W_HRESULT: return "hr";
+    case DTY_W_UINT: return "uValue";
+    case DTY_W_DWORD: return "dwValue";
+    case DTY_W_INT: return "nValue";
+    case DTY_W_BOOL: return "bValue";
+    case DTY_W_BYTE: return "byValue";
+    case DTY_W_WORD: return "wValue";
+    case DTY_W_SIZE_T: return "size";
+    case DTY_U8P: return "buf";
+    case DTY_U16P: return "wstr";
+    case DTY_VOIDP: return "ptr";
+    default: return NULL;
     }
 }
 
 static int dec_ty_is_ptr(uint8_t ty)
 {
-    return ty >= DTY_U8P && ty <= DTY_FILEPP;
+    if (ty >= DTY_U8P && ty <= DTY_FILEPP)
+        return 1;
+    if (ty >= DTY_W_HWND && ty <= DTY_W_HPEN)
+        return 1;
+    if (ty >= DTY_W_LPVOID && ty <= DTY_W_FARPROC)
+        return 1;
+    return 0;
 }
 
 static int dec_ty_is_dbl(uint8_t ty)
@@ -3981,7 +4674,8 @@ static uint8_t dec_ty_rank(uint8_t ty)
 {
     if (!ty)
         return 0;
-    if (ty == DTY_FILEP || ty == DTY_FILEPP)
+    if (ty == DTY_FILEP || ty == DTY_FILEPP
+        || (ty >= DTY_W_LPRECT && ty <= DTY_W_LPINT))
         return 3;
     if (ty == DTY_VOIDP || ty == DTY_VOIDPP)
         return 1;
@@ -4000,8 +4694,144 @@ static uint8_t dec_ty_bytes(uint8_t ty)
     case DTY_BOOL: return 1;
     case DTY_FLOAT: return 4;
     case DTY_DOUBLE: return 8;
+    case DTY_W_BOOL: case DTY_W_INT: case DTY_W_UINT: case DTY_W_DWORD:
+    case DTY_W_LONG: case DTY_W_ULONG: case DTY_W_ATOM:
+    case DTY_W_COLORREF: case DTY_W_HRESULT: case DTY_W_WORD:
+        return 4;
+    case DTY_W_BYTE: return 1;
+    case DTY_W_LONG_PTR: case DTY_W_ULONG_PTR: case DTY_W_SIZE_T:
+    case DTY_W_LRESULT: case DTY_W_WPARAM: case DTY_W_LPARAM:
+        return 8;
+    case DTY_W_RECT: return 16;
+    case DTY_W_PAINTSTRUCT: return 72;
+    case DTY_W_POINT: return 8;
+    case DTY_W_MSG: return 48;
+    case DTY_W_WNDCLASSEXW: return 80;
     default: return 0;
     }
+}
+
+static int dec_win_struct_ty(uint8_t ty)
+{
+    return ty == DTY_W_RECT || ty == DTY_W_PAINTSTRUCT
+        || ty == DTY_W_POINT || ty == DTY_W_MSG
+        || ty == DTY_W_WNDCLASSEXW;
+}
+
+static uint8_t dec_ty_pointee(uint8_t ptr_ty)
+{
+    switch (ptr_ty) {
+    case DTY_W_LPRECT: return DTY_W_RECT;
+    case DTY_W_LPPAINTSTRUCT: return DTY_W_PAINTSTRUCT;
+    case DTY_W_LPMSG: return DTY_W_MSG;
+    case DTY_W_LPWNDCLASSEXW: return DTY_W_WNDCLASSEXW;
+    case DTY_W_LPPOINT: return DTY_W_POINT;
+    case DTY_W_LPDWORD: return DTY_W_DWORD;
+    case DTY_W_LPINT: return DTY_W_INT;
+    case DTY_U8P: return DTY_U8;
+    case DTY_U16P: return DTY_U16;
+    case DTY_U32P: return DTY_U32;
+    case DTY_U64P: return DTY_U64;
+    default: return DTY_NONE;
+    }
+}
+
+/* Offsets and types of fields in common Windows structures passed by pointer
+   to well-known APIs. Used to type stack locals and stored register values. */
+static uint8_t dec_win_struct_field(uint8_t sty, int64_t off)
+{
+    switch (sty) {
+    case DTY_W_RECT:
+        if (off == 0 || off == 4 || off == 8 || off == 12) return DTY_W_LONG;
+        break;
+    case DTY_W_POINT:
+        if (off == 0 || off == 4) return DTY_W_LONG;
+        break;
+    case DTY_W_PAINTSTRUCT:
+        if (off == 0) return DTY_W_HDC;
+        if (off == 8) return DTY_W_BOOL;
+        if (off == 12) return DTY_W_RECT;
+        if (off == 28) return DTY_W_BOOL;
+        if (off == 32) return DTY_W_BOOL;
+        if (off >= 36 && off < 68) return DTY_W_BYTE;
+        break;
+    case DTY_W_MSG:
+        if (off == 0) return DTY_W_HWND;
+        if (off == 8) return DTY_W_UINT;
+        if (off == 16) return DTY_W_WPARAM;
+        if (off == 24) return DTY_W_LPARAM;
+        if (off == 32) return DTY_W_DWORD;
+        if (off == 36) return DTY_W_POINT;
+        if (off == 44) return DTY_W_DWORD;
+        break;
+    case DTY_W_WNDCLASSEXW:
+        if (off == 0) return DTY_W_UINT;
+        if (off == 4) return DTY_W_UINT;
+        if (off == 8) return DTY_W_WNDPROC;
+        if (off == 16) return DTY_W_INT;
+        if (off == 20) return DTY_W_INT;
+        if (off == 24) return DTY_W_HINSTANCE;
+        if (off == 32) return DTY_W_HICON;
+        if (off == 40) return DTY_W_HCURSOR;
+        if (off == 48) return DTY_W_HBRUSH;
+        if (off == 56) return DTY_W_LPCWSTR;
+        if (off == 64) return DTY_W_LPCWSTR;
+        if (off == 72) return DTY_W_HICON;
+        break;
+    default:
+        break;
+    }
+    return DTY_NONE;
+}
+
+static const char *dec_win_struct_field_name(uint8_t sty, int64_t off)
+{
+    switch (sty) {
+    case DTY_W_RECT:
+        if (off == 0) return "left";
+        if (off == 4) return "top";
+        if (off == 8) return "right";
+        if (off == 12) return "bottom";
+        break;
+    case DTY_W_POINT:
+        if (off == 0) return "x";
+        if (off == 4) return "y";
+        break;
+    case DTY_W_PAINTSTRUCT:
+        if (off == 0) return "hdc";
+        if (off == 8) return "fErase";
+        if (off == 12) return "rcPaint";
+        if (off == 28) return "fRestore";
+        if (off == 32) return "fIncUpdate";
+        if (off >= 36 && off < 68) return "rgbReserved";
+        break;
+    case DTY_W_MSG:
+        if (off == 0) return "hwnd";
+        if (off == 8) return "message";
+        if (off == 16) return "wParam";
+        if (off == 24) return "lParam";
+        if (off == 32) return "time";
+        if (off == 36) return "pt";
+        if (off == 44) return "lPrivate";
+        break;
+    case DTY_W_WNDCLASSEXW:
+        if (off == 0) return "cbSize";
+        if (off == 4) return "style";
+        if (off == 8) return "lpfnWndProc";
+        if (off == 16) return "cbClsExtra";
+        if (off == 20) return "cbWndExtra";
+        if (off == 24) return "hInstance";
+        if (off == 32) return "hIcon";
+        if (off == 40) return "hCursor";
+        if (off == 48) return "hbrBackground";
+        if (off == 56) return "lpszMenuName";
+        if (off == 64) return "lpszClassName";
+        if (off == 72) return "hIconSm";
+        break;
+    default:
+        break;
+    }
+    return NULL;
 }
 
 static uint8_t dec_ty_from_mask(uint8_t mask, int dbl)
@@ -4020,6 +4850,16 @@ static uint8_t dec_ty_from_mask(uint8_t mask, int dbl)
 static uint8_t dec_ty_ptr_to(uint8_t ty)
 {
     switch (ty) {
+    case DTY_W_DWORD: return DTY_W_LPDWORD;
+    case DTY_W_INT: return DTY_W_LPINT;
+    case DTY_W_RECT: return DTY_W_LPRECT;
+    case DTY_W_PAINTSTRUCT: return DTY_W_LPPAINTSTRUCT;
+    case DTY_W_MSG: return DTY_W_LPMSG;
+    case DTY_W_WNDCLASSEXW: return DTY_W_LPWNDCLASSEXW;
+    case DTY_W_POINT: return DTY_W_LPPOINT;
+    case DTY_W_LPCWSTR: case DTY_W_LPWSTR: return DTY_W_LPVOID;
+    case DTY_W_LPRECT: case DTY_W_LPPAINTSTRUCT: case DTY_W_LPMSG:
+    case DTY_W_LPWNDCLASSEXW: case DTY_W_LPPOINT: return DTY_VOIDPP;
     case DTY_U8: case DTY_BOOL: return DTY_U8P;
     case DTY_U16: return DTY_U16P;
     case DTY_U32: case DTY_I32: return DTY_U32P;
@@ -4042,6 +4882,10 @@ typedef struct {
     uint8_t dbl_mask[DEC_TY_ORIGINS];
     uint8_t generic[DEC_TY_ORIGINS]; /* bit 0 direct, bit 1 double pointer */
     uint8_t arg_width_hint[6]; /* narrowest spill/read width in bytes */
+    uint8_t ret_type;
+    uint8_t ret_type_set;
+    uint8_t arg_name_set[6];
+    char arg_name[6][32];
 } DecTypeEv;
 
 static DecTypeEv dec_ty_ev;
@@ -4054,19 +4898,11 @@ static uint8_t dec_ty_final(int idx, int pointer_fallback);
 
 typedef struct {
     uint8_t rorig[16], rdepth[16], rtype[16];
+    uint8_t raddr[16];
     uint8_t sorig[DEC_MAX_LOCALS], sdepth[DEC_MAX_LOCALS], stype[DEC_MAX_LOCALS];
     uint64_t rconst[16];
     uint8_t vararg_ready;
 } DecTyState;
-
-typedef struct {
-    const char *name;
-    uint8_t nargs;
-    uint8_t variadic;
-    uint8_t ret;
-    uint8_t arg[6];
-    uint8_t fmt_pos; /* 1-based C argument position of a format string, or 0 */
-} DecKnownSig;
 
 static const DecKnownSig dec_known_sig_table[] = {
     { "access", 2, 0, DTY_U32, { DTY_U8P, DTY_U32 } },
@@ -4151,77 +4987,197 @@ static const DecKnownSig dec_known_sig_table[] = {
 
 /* Typed signatures for common Windows APIs (A/W variants). */
 static const DecKnownSig dec_win_sig_table[] = {
-    { "CloseHandle", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "BeginPaint", 2, 0, DTY_W_HDC, { DTY_W_HWND, DTY_W_LPPAINTSTRUCT }, 0, { "hwnd", "lpPaint" } },
+    { "CallWindowProcA", 5, 0, DTY_W_LRESULT, { DTY_W_WNDPROC, DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "lpPrevWndFunc", "hwnd", "msg", "wParam", "lParam" } },
+    { "CallWindowProcW", 5, 0, DTY_W_LRESULT, { DTY_W_WNDPROC, DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "lpPrevWndFunc", "hwnd", "msg", "wParam", "lParam" } },
+    { "ClientToScreen", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPPOINT }, 0, { "hWnd", "lpPoint" } },
+    { "CloseHandle", 1, 0, DTY_W_BOOL, { DTY_W_HANDLE }, 0, { "hObject" } },
     { "CoInitialize", 1, 0, DTY_I32, { DTY_VOIDP } },
     { "CoTaskMemFree", 1, 0, DTY_NONE, { DTY_VOIDP } },
-    { "CoUninitialize", 0, 0, DTY_NONE, { DTY_NONE } },
+    { "CoUninitialize", 1, 0, DTY_NONE, { DTY_NONE } },
+    { "CopyFileA", 3, 0, DTY_W_BOOL, { DTY_W_LPCSTR, DTY_W_LPCSTR, DTY_W_BOOL }, 0, { "lpExistingFileName", "lpNewFileName", "bFailIfExists" } },
+    { "CopyFileW", 3, 0, DTY_W_BOOL, { DTY_W_LPCWSTR, DTY_W_LPCWSTR, DTY_W_BOOL }, 0, { "lpExistingFileName", "lpNewFileName", "bFailIfExists" } },
     { "CopyMemory", 3, 0, DTY_NONE, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
-    { "CreateEventA", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U32, DTY_U8P } },
-    { "CreateEventW", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U32, DTY_U16P } },
-    { "CreateFileA", 6, 0, DTY_VOIDP, { DTY_U8P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32, DTY_U32 } },
-    { "CreateFileMappingA", 6, 0, DTY_VOIDP, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32, DTY_U32, DTY_U8P } },
-    { "CreateFileMappingW", 6, 0, DTY_VOIDP, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32, DTY_U32, DTY_U16P } },
-    { "CreateFileW", 6, 0, DTY_VOIDP, { DTY_U16P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32, DTY_U32 } },
-    { "CreateMutexA", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U8P } },
-    { "CreateMutexW", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U16P } },
-    { "CreateProcessA", 6, 0, DTY_U32, { DTY_U8P, DTY_U8P, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32 } },
-    { "CreateProcessW", 6, 0, DTY_U32, { DTY_U16P, DTY_U16P, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32 } },
-    { "CreateThread", 6, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U64, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P } },
-    { "ExitProcess", 1, 0, DTY_NONE, { DTY_U32 } },
-    { "ExitThread", 1, 0, DTY_NONE, { DTY_U32 } },
-    { "FlushInstructionCache", 3, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
-    { "FreeLibrary", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "GetCommandLineA", 0, 0, DTY_U8P, { DTY_NONE } },
-    { "GetCommandLineW", 0, 0, DTY_U16P, { DTY_NONE } },
-    { "GetCurrentProcess", 0, 0, DTY_VOIDP, { DTY_NONE } },
-    { "GetCurrentProcessId", 0, 0, DTY_U32, { DTY_NONE } },
-    { "GetCurrentThreadId", 0, 0, DTY_U32, { DTY_NONE } },
-    { "GetDlgItemTextA", 4, 0, DTY_U32, { DTY_VOIDP, DTY_I32, DTY_U8P, DTY_I32 } },
-    { "GetDlgItemTextW", 4, 0, DTY_U32, { DTY_VOIDP, DTY_I32, DTY_U16P, DTY_I32 } },
-    { "GetEnvironmentVariableA", 3, 0, DTY_U32, { DTY_U8P, DTY_U8P, DTY_U32 } },
-    { "GetEnvironmentVariableW", 3, 0, DTY_U32, { DTY_U16P, DTY_U16P, DTY_U32 } },
-    { "GetLastError", 0, 0, DTY_U32, { DTY_NONE } },
-    { "GetModuleFileNameA", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U8P, DTY_U32 } },
-    { "GetModuleFileNameW", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U16P, DTY_U32 } },
-    { "GetModuleHandleA", 1, 0, DTY_VOIDP, { DTY_U8P } },
-    { "GetModuleHandleW", 1, 0, DTY_VOIDP, { DTY_U16P } },
-    { "GetProcAddress", 2, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U8P } },
-    { "GetProcessHeap", 0, 0, DTY_VOIDP, { DTY_NONE } },
-    { "GetSystemTimeAsFileTime", 1, 0, DTY_NONE, { DTY_VOIDP } },
-    { "GetTickCount", 0, 0, DTY_U32, { DTY_NONE } },
+    { "CreateCompatibleBitmap", 3, 0, DTY_W_HBITMAP, { DTY_W_HDC, DTY_W_INT, DTY_W_INT }, 0, { "hdc", "cx", "cy" } },
+    { "CreateCompatibleDC", 1, 0, DTY_W_HDC, { DTY_W_HDC }, 0, { "hdc" } },
+    { "CreateDirectoryA", 2, 0, DTY_W_BOOL, { DTY_W_LPCSTR, DTY_W_LPVOID }, 0, { "lpPathName", "lpSecurityAttributes" } },
+    { "CreateDirectoryW", 2, 0, DTY_W_BOOL, { DTY_W_LPCWSTR, DTY_W_LPVOID }, 0, { "lpPathName", "lpSecurityAttributes" } },
+    { "CreateEventA", 4, 0, DTY_W_HANDLE, { DTY_W_LPVOID, DTY_W_BOOL, DTY_W_BOOL, DTY_W_LPCSTR }, 0, { "lpEventAttributes", "bManualReset", "bInitialState", "lpName" } },
+    { "CreateEventW", 4, 0, DTY_W_HANDLE, { DTY_W_LPVOID, DTY_W_BOOL, DTY_W_BOOL, DTY_W_LPCWSTR }, 0, { "lpEventAttributes", "bManualReset", "bInitialState", "lpName" } },
+    { "CreateFileA", 7, 0, DTY_W_HANDLE, { DTY_W_LPCSTR, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_DWORD, DTY_W_HANDLE }, 0, { "lpFileName", "dwDesiredAccess", "dwShareMode", "lpSecurityAttributes", "dwCreationDisposition", "dwFlagsAndAttributes", "hTemplateFile" } },
+    { "CreateFileMappingA", 6, 0, DTY_W_HANDLE, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPCSTR }, 0, { "hFile", "lpFileMappingAttributes", "flProtect", "dwMaximumSizeHigh", "dwMaximumSizeLow", "lpName" } },
+    { "CreateFileMappingW", 6, 0, DTY_W_HANDLE, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPCWSTR }, 0, { "hFile", "lpFileMappingAttributes", "flProtect", "dwMaximumSizeHigh", "dwMaximumSizeLow", "lpName" } },
+    { "CreateFileW", 7, 0, DTY_W_HANDLE, { DTY_W_LPCWSTR, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_DWORD, DTY_W_HANDLE }, 0, { "lpFileName", "dwDesiredAccess", "dwShareMode", "lpSecurityAttributes", "dwCreationDisposition", "dwFlagsAndAttributes", "hTemplateFile" } },
+    { "CreateFontA", 14, 0, DTY_W_HFONT, { DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPCSTR }, 0, { "cHeight", "cWidth", "cEscapement", "cOrientation", "cWeight", "bItalic", "bUnderline", "bStrikeOut", "dwCharSet", "dwOutputPrecision", "dwClipPrecision", "dwQuality", "dwPitchAndFamily", "pszFaceName" } },
+    { "CreateFontIndirectA", 1, 0, DTY_W_HFONT, { DTY_W_LPVOID }, 0, { "lplf" } },
+    { "CreateFontIndirectW", 1, 0, DTY_W_HFONT, { DTY_W_LPVOID }, 0, { "lplf" } },
+    { "CreateFontW", 14, 0, DTY_W_HFONT, { DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPCWSTR }, 0, { "cHeight", "cWidth", "cEscapement", "cOrientation", "cWeight", "bItalic", "bUnderline", "bStrikeOut", "dwCharSet", "dwOutputPrecision", "dwClipPrecision", "dwQuality", "dwPitchAndFamily", "pszFaceName" } },
+    { "CreateMutexA", 3, 0, DTY_W_HANDLE, { DTY_W_LPVOID, DTY_W_BOOL, DTY_W_LPCSTR }, 0, { "lpMutexAttributes", "bInitialOwner", "lpName" } },
+    { "CreateMutexW", 3, 0, DTY_W_HANDLE, { DTY_W_LPVOID, DTY_W_BOOL, DTY_W_LPCWSTR }, 0, { "lpMutexAttributes", "bInitialOwner", "lpName" } },
+    { "CreatePen", 3, 0, DTY_W_HPEN, { DTY_W_INT, DTY_W_INT, DTY_W_COLORREF }, 0, { "iStyle", "cWidth", "color" } },
+    { "CreateProcessA", 10, 0, DTY_W_BOOL, { DTY_W_LPCSTR, DTY_W_LPSTR, DTY_W_LPVOID, DTY_W_LPVOID, DTY_W_BOOL, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_LPCSTR, DTY_W_LPVOID, DTY_W_LPVOID }, 0, { "lpApplicationName", "lpCommandLine", "lpProcessAttributes", "lpThreadAttributes", "bInheritHandles", "dwCreationFlags", "lpEnvironment", "lpCurrentDirectory", "lpStartupInfo", "lpProcessInformation" } },
+    { "CreateProcessW", 10, 0, DTY_W_BOOL, { DTY_W_LPCWSTR, DTY_W_LPWSTR, DTY_W_LPVOID, DTY_W_LPVOID, DTY_W_BOOL, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_LPCWSTR, DTY_W_LPVOID, DTY_W_LPVOID }, 0, { "lpApplicationName", "lpCommandLine", "lpProcessAttributes", "lpThreadAttributes", "bInheritHandles", "dwCreationFlags", "lpEnvironment", "lpCurrentDirectory", "lpStartupInfo", "lpProcessInformation" } },
+    { "CreateSolidBrush", 1, 0, DTY_W_HBRUSH, { DTY_W_COLORREF }, 0, { "color" } },
+    { "CreateThread", 6, 0, DTY_W_HANDLE, { DTY_W_LPVOID, DTY_W_SIZE_T, DTY_W_LPVOID, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPDWORD }, 0, { "lpThreadAttributes", "dwStackSize", "lpStartAddress", "lpParameter", "dwCreationFlags", "lpThreadId" } },
+    { "CreateWindowExA", 12, 0, DTY_W_HWND, { DTY_W_DWORD, DTY_W_LPCSTR, DTY_W_LPCSTR, DTY_W_DWORD, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_HWND, DTY_W_HMENU, DTY_W_HINSTANCE, DTY_W_LPVOID }, 0, { "dwExStyle", "lpClassName", "lpWindowName", "dwStyle", "X", "Y", "nWidth", "nHeight", "hWndParent", "hMenu", "hInstance", "lpParam" } },
+    { "CreateWindowExW", 12, 0, DTY_W_HWND, { DTY_W_DWORD, DTY_W_LPCWSTR, DTY_W_LPCWSTR, DTY_W_DWORD, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_HWND, DTY_W_HMENU, DTY_W_HINSTANCE, DTY_W_LPVOID }, 0, { "dwExStyle", "lpClassName", "lpWindowName", "dwStyle", "X", "Y", "nWidth", "nHeight", "hWndParent", "hMenu", "hInstance", "lpParam" } },
+    { "DefWindowProcA", 4, 0, DTY_W_LRESULT, { DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "hwnd", "msg", "wParam", "lParam" } },
+    { "DefWindowProcW", 4, 0, DTY_W_LRESULT, { DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "hwnd", "msg", "wParam", "lParam" } },
+    { "DeleteCriticalSection", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpCriticalSection" } },
+    { "DeleteDC", 1, 0, DTY_W_BOOL, { DTY_W_HDC }, 0, { "hdc" } },
+    { "DeleteFileA", 1, 0, DTY_W_BOOL, { DTY_W_LPCSTR }, 0, { "lpFileName" } },
+    { "DeleteFileW", 1, 0, DTY_W_BOOL, { DTY_W_LPCWSTR }, 0, { "lpFileName" } },
+    { "DeleteObject", 1, 0, DTY_W_BOOL, { DTY_W_HGDIOBJ }, 0, { "hObject" } },
+    { "DestroyWindow", 1, 0, DTY_W_BOOL, { DTY_W_HWND }, 0, { "hwnd" } },
+    { "DeviceIoControl", 8, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPDWORD, DTY_VOIDP }, 0, { "hDevice", "dwIoControlCode", "lpInBuffer", "nInBufferSize", "lpOutBuffer", "nOutBufferSize", "lpBytesReturned", "lpOverlapped" } },
+    { "DialogBoxParamA", 5, 0, DTY_W_LONG_PTR, { DTY_W_HINSTANCE, DTY_W_LPCSTR, DTY_W_HWND, DTY_W_LPVOID, DTY_W_LPARAM }, 0, { "hInstance", "lpTemplateName", "hWndParent", "lpDialogFunc", "dwInitParam" } },
+    { "DialogBoxParamW", 5, 0, DTY_W_LONG_PTR, { DTY_W_HINSTANCE, DTY_W_LPCWSTR, DTY_W_HWND, DTY_W_LPVOID, DTY_W_LPARAM }, 0, { "hInstance", "lpTemplateName", "hWndParent", "lpDialogFunc", "dwInitParam" } },
+    { "DispatchMessageA", 1, 0, DTY_W_LRESULT, { DTY_W_LPMSG }, 0, { "lpMsg" } },
+    { "DispatchMessageW", 1, 0, DTY_W_LRESULT, { DTY_W_LPMSG }, 0, { "lpMsg" } },
+    { "DrawTextA", 5, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_LPCSTR, DTY_W_INT, DTY_W_LPRECT, DTY_W_UINT }, 0, { "hdc", "lpchText", "cchText", "lprc", "format" } },
+    { "DrawTextExA", 6, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_LPCSTR, DTY_W_INT, DTY_W_LPRECT, DTY_W_UINT, DTY_W_LPVOID }, 0, { "hdc", "lpchText", "cchText", "lprc", "format", "lpDTParams" } },
+    { "DrawTextExW", 6, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_LPCWSTR, DTY_W_INT, DTY_W_LPRECT, DTY_W_UINT, DTY_W_LPVOID }, 0, { "hdc", "lpchText", "cchText", "lprc", "format", "lpDTParams" } },
+    { "DrawTextW", 5, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_LPCWSTR, DTY_W_INT, DTY_W_LPRECT, DTY_W_UINT }, 0, { "hdc", "lpchText", "cchText", "lprc", "format" } },
+    { "EnableWindow", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_BOOL }, 0, { "hWnd", "bEnable" } },
+    { "EndDialog", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LONG_PTR }, 0, { "hDlg", "nResult" } },
+    { "EndPaint", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPPAINTSTRUCT }, 0, { "hwnd", "lpPaint" } },
+    { "EnterCriticalSection", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpCriticalSection" } },
+    { "ExitProcess", 1, 0, DTY_NONE, { DTY_W_UINT }, 0, { "uExitCode" } },
+    { "ExitThread", 1, 0, DTY_NONE, { DTY_W_DWORD }, 0, { "dwExitCode" } },
+    { "FillRect", 3, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_LPRECT, DTY_W_HBRUSH }, 0, { "hDC", "lprc", "hbr" } },
+    { "FindClose", 1, 0, DTY_W_BOOL, { DTY_W_HANDLE }, 0, { "hFindFile" } },
+    { "FindFirstFileA", 2, 0, DTY_W_HANDLE, { DTY_W_LPCSTR, DTY_VOIDP }, 0, { "lpFileName", "lpFindFileData" } },
+    { "FindFirstFileW", 2, 0, DTY_W_HANDLE, { DTY_W_LPCWSTR, DTY_VOIDP }, 0, { "lpFileName", "lpFindFileData" } },
+    { "FindNextFileA", 2, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_VOIDP }, 0, { "hFindFile", "lpFindFileData" } },
+    { "FindNextFileW", 2, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_VOIDP }, 0, { "hFindFile", "lpFindFileData" } },
+    { "FindWindowA", 2, 0, DTY_W_HWND, { DTY_W_LPCSTR, DTY_W_LPCSTR }, 0, { "lpClassName", "lpWindowName" } },
+    { "FindWindowW", 2, 0, DTY_W_HWND, { DTY_W_LPCWSTR, DTY_W_LPCWSTR }, 0, { "lpClassName", "lpWindowName" } },
+    { "FlushInstructionCache", 3, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_SIZE_T }, 0, { "hProcess", "lpBaseAddress", "dwSize" } },
+    { "FlushViewOfFile", 2, 0, DTY_W_BOOL, { DTY_W_LPVOID, DTY_W_SIZE_T }, 0, { "lpBaseAddress", "dwNumberOfBytesToFlush" } },
+    { "FormatMessageA", 7, 0, DTY_W_DWORD, { DTY_W_DWORD, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPSTR, DTY_W_DWORD, DTY_VOIDP }, 0, { "dwFlags", "lpSource", "dwMessageId", "dwLanguageId", "lpBuffer", "nSize", "Arguments" } },
+    { "FormatMessageW", 7, 0, DTY_W_DWORD, { DTY_W_DWORD, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_DWORD, DTY_W_LPWSTR, DTY_W_DWORD, DTY_VOIDP }, 0, { "dwFlags", "lpSource", "dwMessageId", "dwLanguageId", "lpBuffer", "nSize", "Arguments" } },
+    { "FrameRect", 3, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_LPRECT, DTY_W_HBRUSH }, 0, { "hDC", "lprc", "hbr" } },
+    { "FreeLibrary", 1, 0, DTY_W_BOOL, { DTY_W_HMODULE }, 0, { "hLibModule" } },
+    { "GetActiveWindow", 0, 0, DTY_W_HWND, { DTY_NONE } },
+    { "GetClassNameA", 3, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_LPSTR, DTY_W_INT }, 0, { "hWnd", "lpClassName", "nMaxCount" } },
+    { "GetClassNameW", 3, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_LPWSTR, DTY_W_INT }, 0, { "hWnd", "lpClassName", "nMaxCount" } },
+    { "GetClientRect", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPRECT }, 0, { "hwnd", "lpRect" } },
+    { "GetCommandLineA", 0, 0, DTY_W_LPSTR, { DTY_NONE } },
+    { "GetCommandLineW", 0, 0, DTY_W_LPWSTR, { DTY_NONE } },
+    { "GetConsoleMode", 2, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_LPDWORD }, 0, { "hConsoleHandle", "lpMode" } },
+    { "GetCurrentProcess", 0, 0, DTY_W_HANDLE, { DTY_NONE } },
+    { "GetCurrentProcessId", 0, 0, DTY_W_DWORD, { DTY_NONE } },
+    { "GetCurrentThread", 0, 0, DTY_W_HANDLE, { DTY_NONE } },
+    { "GetCurrentThreadId", 0, 0, DTY_W_DWORD, { DTY_NONE } },
+    { "GetCursorPos", 1, 0, DTY_W_BOOL, { DTY_W_LPPOINT }, 0, { "lpPoint" } },
+    { "GetDC", 1, 0, DTY_W_HDC, { DTY_W_HWND }, 0, { "hwnd" } },
+    { "GetDesktopWindow", 0, 0, DTY_W_HWND, { DTY_NONE } },
+    { "GetDeviceCaps", 2, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_INT }, 0, { "hdc", "index" } },
+    { "GetDlgItem", 2, 0, DTY_W_HWND, { DTY_W_HWND, DTY_W_INT }, 0, { "hDlg", "nIDDlgItem" } },
+    { "GetDlgItemTextA", 4, 0, DTY_W_UINT, { DTY_W_HWND, DTY_W_INT, DTY_W_LPSTR, DTY_W_INT }, 0, { "hDlg", "nIDDlgItem", "lpString", "cchMaxCount" } },
+    { "GetDlgItemTextW", 4, 0, DTY_W_UINT, { DTY_W_HWND, DTY_W_INT, DTY_W_LPWSTR, DTY_W_INT }, 0, { "hDlg", "nIDDlgItem", "lpString", "cchMaxCount" } },
+    { "GetEnvironmentVariableA", 3, 0, DTY_W_DWORD, { DTY_W_LPCSTR, DTY_W_LPSTR, DTY_W_DWORD }, 0, { "lpName", "lpBuffer", "nSize" } },
+    { "GetEnvironmentVariableW", 3, 0, DTY_W_DWORD, { DTY_W_LPCWSTR, DTY_W_LPWSTR, DTY_W_DWORD }, 0, { "lpName", "lpBuffer", "nSize" } },
+    { "GetFileAttributesA", 1, 0, DTY_W_DWORD, { DTY_W_LPCSTR }, 0, { "lpFileName" } },
+    { "GetFileAttributesW", 1, 0, DTY_W_DWORD, { DTY_W_LPCWSTR }, 0, { "lpFileName" } },
+    { "GetFileSize", 2, 0, DTY_W_DWORD, { DTY_W_HANDLE, DTY_W_LPDWORD }, 0, { "hFile", "lpFileSizeHigh" } },
+    { "GetFocus", 0, 0, DTY_W_HWND, { DTY_NONE } },
+    { "GetForegroundWindow", 0, 0, DTY_W_HWND, { DTY_NONE } },
+    { "GetFullPathNameA", 4, 0, DTY_W_DWORD, { DTY_W_LPCSTR, DTY_W_DWORD, DTY_W_LPSTR, DTY_VOIDP }, 0, { "lpFileName", "nBufferLength", "lpBuffer", "lpFilePart" } },
+    { "GetFullPathNameW", 4, 0, DTY_W_DWORD, { DTY_W_LPCWSTR, DTY_W_DWORD, DTY_W_LPWSTR, DTY_VOIDP }, 0, { "lpFileName", "nBufferLength", "lpBuffer", "lpFilePart" } },
+    { "GetLastError", 0, 0, DTY_W_DWORD, { DTY_NONE } },
+    { "GetMessageA", 4, 0, DTY_W_BOOL, { DTY_W_LPMSG, DTY_W_HWND, DTY_W_UINT, DTY_W_UINT }, 0, { "lpMsg", "hWnd", "wMsgFilterMin", "wMsgFilterMax" } },
+    { "GetMessageW", 4, 0, DTY_W_BOOL, { DTY_W_LPMSG, DTY_W_HWND, DTY_W_UINT, DTY_W_UINT }, 0, { "lpMsg", "hWnd", "wMsgFilterMin", "wMsgFilterMax" } },
+    { "GetModuleFileNameA", 3, 0, DTY_W_DWORD, { DTY_W_HMODULE, DTY_W_LPSTR, DTY_W_DWORD }, 0, { "hModule", "lpFilename", "nSize" } },
+    { "GetModuleFileNameW", 3, 0, DTY_W_DWORD, { DTY_W_HMODULE, DTY_W_LPWSTR, DTY_W_DWORD }, 0, { "hModule", "lpFilename", "nSize" } },
+    { "GetModuleHandleA", 1, 0, DTY_W_HMODULE, { DTY_W_LPCSTR }, 0, { "lpModuleName" } },
+    { "GetModuleHandleW", 1, 0, DTY_W_HMODULE, { DTY_W_LPCWSTR }, 0, { "lpModuleName" } },
+    { "GetParent", 1, 0, DTY_W_HWND, { DTY_W_HWND }, 0, { "hWnd" } },
+    { "GetProcAddress", 2, 0, DTY_W_FARPROC, { DTY_W_HMODULE, DTY_W_LPCSTR }, 0, { "hModule", "lpProcName" } },
+    { "GetProcessHeap", 0, 0, DTY_W_HANDLE, { DTY_NONE } },
+    { "GetStartupInfoA", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpStartupInfo" } },
+    { "GetStartupInfoW", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpStartupInfo" } },
+    { "GetStockObject", 1, 0, DTY_W_HGDIOBJ, { DTY_W_INT }, 0, { "i" } },
+    { "GetSysColor", 1, 0, DTY_W_DWORD, { DTY_W_INT }, 0, { "nIndex" } },
+    { "GetSysColorBrush", 1, 0, DTY_W_HBRUSH, { DTY_W_INT }, 0, { "nIndex" } },
+    { "GetSystemDirectoryA", 2, 0, DTY_W_UINT, { DTY_W_LPSTR, DTY_W_UINT }, 0, { "lpBuffer", "uSize" } },
+    { "GetSystemDirectoryW", 2, 0, DTY_W_UINT, { DTY_W_LPWSTR, DTY_W_UINT }, 0, { "lpBuffer", "uSize" } },
+    { "GetSystemMetrics", 1, 0, DTY_W_INT, { DTY_W_INT }, 0, { "nIndex" } },
+    { "GetSystemTimeAsFileTime", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpSystemTimeAsFileTime" } },
+    { "GetTempPathA", 2, 0, DTY_W_DWORD, { DTY_W_DWORD, DTY_W_LPSTR }, 0, { "nBufferLength", "lpBuffer" } },
+    { "GetTempPathW", 2, 0, DTY_W_DWORD, { DTY_W_DWORD, DTY_W_LPWSTR }, 0, { "nBufferLength", "lpBuffer" } },
+    { "GetTextExtentPoint32A", 4, 0, DTY_W_BOOL, { DTY_W_HDC, DTY_W_LPCSTR, DTY_W_INT, DTY_VOIDP }, 0, { "hdc", "lpString", "c", "lpSize" } },
+    { "GetTextExtentPoint32W", 4, 0, DTY_W_BOOL, { DTY_W_HDC, DTY_W_LPCWSTR, DTY_W_INT, DTY_VOIDP }, 0, { "hdc", "lpString", "c", "lpSize" } },
+    { "GetTickCount", 0, 0, DTY_W_DWORD, { DTY_NONE } },
     { "GetTickCount64", 0, 0, DTY_U64, { DTY_NONE } },
-    { "GetVersion", 0, 0, DTY_U32, { DTY_NONE } },
-    { "GetVersionExA", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "GetVersionExW", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "GetWindowTextA", 3, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_I32 } },
-    { "GetWindowTextW", 3, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_I32 } },
-    { "GlobalAlloc", 2, 0, DTY_VOIDP, { DTY_U32, DTY_U64 } },
-    { "GlobalFree", 1, 0, DTY_VOIDP, { DTY_VOIDP } },
-    { "HeapAlloc", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U64 } },
-    { "HeapFree", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_VOIDP } },
-    { "HeapReAlloc", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_VOIDP, DTY_U64 } },
-    { "IsDebuggerPresent", 0, 0, DTY_U32, { DTY_NONE } },
+    { "GetVersion", 0, 0, DTY_W_DWORD, { DTY_NONE } },
+    { "GetVersionExA", 1, 0, DTY_W_BOOL, { DTY_VOIDP }, 0, { "lpVersionInformation" } },
+    { "GetVersionExW", 1, 0, DTY_W_BOOL, { DTY_VOIDP }, 0, { "lpVersionInformation" } },
+    { "GetWindow", 2, 0, DTY_W_HWND, { DTY_W_HWND, DTY_W_UINT }, 0, { "hWnd", "uCmd" } },
+    { "GetWindowDC", 1, 0, DTY_W_HDC, { DTY_W_HWND }, 0, { "hwnd" } },
+    { "GetWindowLongA", 2, 0, DTY_W_LONG, { DTY_W_HWND, DTY_W_INT }, 0, { "hWnd", "nIndex" } },
+    { "GetWindowLongPtrA", 2, 0, DTY_W_LONG_PTR, { DTY_W_HWND, DTY_W_INT }, 0, { "hWnd", "nIndex" } },
+    { "GetWindowLongPtrW", 2, 0, DTY_W_LONG_PTR, { DTY_W_HWND, DTY_W_INT }, 0, { "hWnd", "nIndex" } },
+    { "GetWindowLongW", 2, 0, DTY_W_LONG, { DTY_W_HWND, DTY_W_INT }, 0, { "hWnd", "nIndex" } },
+    { "GetWindowRect", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPRECT }, 0, { "hwnd", "lpRect" } },
+    { "GetWindowTextA", 3, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_LPSTR, DTY_W_INT }, 0, { "hWnd", "lpString", "nMaxCount" } },
+    { "GetWindowTextLengthA", 1, 0, DTY_W_INT, { DTY_W_HWND }, 0, { "hWnd" } },
+    { "GetWindowTextLengthW", 1, 0, DTY_W_INT, { DTY_W_HWND }, 0, { "hWnd" } },
+    { "GetWindowTextW", 3, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_LPWSTR, DTY_W_INT }, 0, { "hWnd", "lpString", "nMaxCount" } },
+    { "GetWindowThreadProcessId", 2, 0, DTY_W_DWORD, { DTY_W_HWND, DTY_W_LPDWORD }, 0, { "hWnd", "lpdwProcessId" } },
+    { "GetWindowsDirectoryA", 2, 0, DTY_W_UINT, { DTY_W_LPSTR, DTY_W_UINT }, 0, { "lpBuffer", "uSize" } },
+    { "GetWindowsDirectoryW", 2, 0, DTY_W_UINT, { DTY_W_LPWSTR, DTY_W_UINT }, 0, { "lpBuffer", "uSize" } },
+    { "GlobalAlloc", 2, 0, DTY_W_LPVOID, { DTY_W_UINT, DTY_W_SIZE_T }, 0, { "uFlags", "dwBytes" } },
+    { "GlobalFree", 1, 0, DTY_W_LPVOID, { DTY_W_LPVOID }, 0, { "hMem" } },
+    { "HeapAlloc", 3, 0, DTY_W_LPVOID, { DTY_W_HANDLE, DTY_W_DWORD, DTY_W_SIZE_T }, 0, { "hHeap", "dwFlags", "dwBytes" } },
+    { "HeapFree", 3, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_DWORD, DTY_W_LPVOID }, 0, { "hHeap", "dwFlags", "lpMem" } },
+    { "HeapReAlloc", 4, 0, DTY_W_LPVOID, { DTY_W_HANDLE, DTY_W_DWORD, DTY_W_LPVOID, DTY_W_SIZE_T }, 0, { "hHeap", "dwFlags", "lpMem", "dwBytes" } },
+    { "InflateRect", 3, 0, DTY_W_BOOL, { DTY_W_LPRECT, DTY_W_INT, DTY_W_INT }, 0, { "lprc", "dx", "dy" } },
+    { "InitializeCriticalSection", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpCriticalSection" } },
+    { "InvalidateRect", 3, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPRECT, DTY_W_BOOL }, 0, { "hwnd", "lpRect", "bErase" } },
+    { "IsDebuggerPresent", 0, 0, DTY_W_BOOL, { DTY_NONE } },
+    { "IsWindow", 1, 0, DTY_W_BOOL, { DTY_W_HWND }, 0, { "hWnd" } },
+    { "IsWindowVisible", 1, 0, DTY_W_BOOL, { DTY_W_HWND }, 0, { "hWnd" } },
+    { "KillTimer", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_ULONG_PTR }, 0, { "hWnd", "uIDEvent" } },
     { "LdrLoadDll", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_VOIDP, DTY_VOIDP } },
-    { "LoadLibraryA", 1, 0, DTY_VOIDP, { DTY_U8P } },
-    { "LoadLibraryExA", 3, 0, DTY_VOIDP, { DTY_U8P, DTY_VOIDP, DTY_U32 } },
-    { "LoadLibraryExW", 3, 0, DTY_VOIDP, { DTY_U16P, DTY_VOIDP, DTY_U32 } },
-    { "LoadLibraryW", 1, 0, DTY_VOIDP, { DTY_U16P } },
+    { "LeaveCriticalSection", 1, 0, DTY_NONE, { DTY_VOIDP }, 0, { "lpCriticalSection" } },
+    { "LoadCursorA", 2, 0, DTY_W_HCURSOR, { DTY_W_HINSTANCE, DTY_W_LPCSTR }, 0, { "hInstance", "lpCursorName" } },
+    { "LoadCursorW", 2, 0, DTY_W_HCURSOR, { DTY_W_HINSTANCE, DTY_W_LPCWSTR }, 0, { "hInstance", "lpCursorName" } },
+    { "LoadIconA", 2, 0, DTY_W_HICON, { DTY_W_HINSTANCE, DTY_W_LPCSTR }, 0, { "hInstance", "lpIconName" } },
+    { "LoadIconW", 2, 0, DTY_W_HICON, { DTY_W_HINSTANCE, DTY_W_LPCWSTR }, 0, { "hInstance", "lpIconName" } },
+    { "LoadImageA", 6, 0, DTY_W_HANDLE, { DTY_W_HINSTANCE, DTY_W_LPCSTR, DTY_W_UINT, DTY_W_INT, DTY_W_INT, DTY_W_UINT }, 0, { "hInst", "name", "type", "cx", "cy", "fuLoad" } },
+    { "LoadImageW", 6, 0, DTY_W_HANDLE, { DTY_W_HINSTANCE, DTY_W_LPCWSTR, DTY_W_UINT, DTY_W_INT, DTY_W_INT, DTY_W_UINT }, 0, { "hInst", "name", "type", "cx", "cy", "fuLoad" } },
+    { "LoadLibraryA", 1, 0, DTY_W_HMODULE, { DTY_W_LPCSTR }, 0, { "lpLibFileName" } },
+    { "LoadLibraryExA", 3, 0, DTY_W_HMODULE, { DTY_W_LPCSTR, DTY_W_HANDLE, DTY_W_DWORD }, 0, { "lpLibFileName", "hFile", "dwFlags" } },
+    { "LoadLibraryExW", 3, 0, DTY_W_HMODULE, { DTY_W_LPCWSTR, DTY_W_HANDLE, DTY_W_DWORD }, 0, { "lpLibFileName", "hFile", "dwFlags" } },
+    { "LoadLibraryW", 1, 0, DTY_W_HMODULE, { DTY_W_LPCWSTR }, 0, { "lpLibFileName" } },
     { "LoadStringA", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U32, DTY_U8P, DTY_I32 } },
     { "LoadStringW", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U32, DTY_U16P, DTY_I32 } },
-    { "LocalAlloc", 2, 0, DTY_VOIDP, { DTY_U32, DTY_U64 } },
-    { "LocalFree", 1, 0, DTY_VOIDP, { DTY_VOIDP } },
-    { "MapViewOfFile", 5, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U32, DTY_U32, DTY_U64 } },
-    { "MessageBoxA", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U8P, DTY_U32 } },
-    { "MessageBoxW", 4, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U16P, DTY_U32 } },
-    { "MultiByteToWideChar", 6, 0, DTY_I32, { DTY_U32, DTY_U32, DTY_U8P, DTY_I32, DTY_U16P, DTY_I32 } },
+    { "LocalAlloc", 2, 0, DTY_W_LPVOID, { DTY_W_UINT, DTY_W_SIZE_T }, 0, { "uFlags", "uBytes" } },
+    { "LocalFree", 1, 0, DTY_W_LPVOID, { DTY_W_LPVOID }, 0, { "hMem" } },
+    { "MapViewOfFile", 5, 0, DTY_W_LPVOID, { DTY_W_HANDLE, DTY_W_DWORD, DTY_W_DWORD, DTY_W_DWORD, DTY_W_SIZE_T }, 0, { "hFileMappingObject", "dwDesiredAccess", "dwFileOffsetHigh", "dwFileOffsetLow", "dwNumberOfBytesToMap" } },
+    { "MessageBeep", 1, 0, DTY_W_BOOL, { DTY_W_UINT }, 0, { "uType" } },
+    { "MessageBoxA", 4, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_LPCSTR, DTY_W_LPCSTR, DTY_W_UINT }, 0, { "hwnd", "lpText", "lpCaption", "uType" } },
+    { "MessageBoxW", 4, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_LPCWSTR, DTY_W_LPCWSTR, DTY_W_UINT }, 0, { "hwnd", "lpText", "lpCaption", "uType" } },
+    { "MoveFileA", 2, 0, DTY_W_BOOL, { DTY_W_LPCSTR, DTY_W_LPCSTR }, 0, { "lpExistingFileName", "lpNewFileName" } },
+    { "MoveFileW", 2, 0, DTY_W_BOOL, { DTY_W_LPCWSTR, DTY_W_LPCWSTR }, 0, { "lpExistingFileName", "lpNewFileName" } },
+    { "MoveWindow", 6, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_BOOL }, 0, { "hwnd", "X", "Y", "nWidth", "nHeight", "bRepaint" } },
+    { "MultiByteToWideChar", 6, 0, DTY_W_INT, { DTY_W_UINT, DTY_W_DWORD, DTY_W_LPCSTR, DTY_W_INT, DTY_W_LPWSTR, DTY_W_INT }, 0, { "CodePage", "dwFlags", "lpMultiByteStr", "cbMultiByte", "lpWideCharStr", "cchWideChar" } },
     { "NtAllocateVirtualMemory", 6, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U64, DTY_VOIDP, DTY_U64, DTY_U32 } },
     { "NtProtectVirtualMemory", 5, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P } },
     { "NtQueryVirtualMemory", 6, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_VOIDP, DTY_U64, DTY_U64P } },
-    { "PostMessageA", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
-    { "PostMessageW", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
-    { "QueryPerformanceCounter", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "QueryPerformanceFrequency", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "ReadFile", 5, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P, DTY_VOIDP } },
+    { "OffsetRect", 3, 0, DTY_W_BOOL, { DTY_W_LPRECT, DTY_W_INT, DTY_W_INT }, 0, { "lprc", "dx", "dy" } },
+    { "OutputDebugStringA", 1, 0, DTY_NONE, { DTY_W_LPCSTR }, 0, { "lpOutputString" } },
+    { "OutputDebugStringW", 1, 0, DTY_NONE, { DTY_W_LPCWSTR }, 0, { "lpOutputString" } },
+    { "PeekMessageA", 5, 0, DTY_W_BOOL, { DTY_W_LPMSG, DTY_W_HWND, DTY_W_UINT, DTY_W_UINT, DTY_W_UINT }, 0, { "lpMsg", "hWnd", "wMsgFilterMin", "wMsgFilterMax", "wRemoveMsg" } },
+    { "PeekMessageW", 5, 0, DTY_W_BOOL, { DTY_W_LPMSG, DTY_W_HWND, DTY_W_UINT, DTY_W_UINT, DTY_W_UINT }, 0, { "lpMsg", "hWnd", "wMsgFilterMin", "wMsgFilterMax", "wRemoveMsg" } },
+    { "PostMessageA", 4, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "hwnd", "msg", "wParam", "lParam" } },
+    { "PostMessageW", 4, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "hwnd", "msg", "wParam", "lParam" } },
+    { "PostQuitMessage", 1, 0, DTY_NONE, { DTY_W_INT }, 0, { "nExitCode" } },
+    { "PtInRect", 2, 0, DTY_W_BOOL, { DTY_W_LPRECT, DTY_W_POINT }, 0, { "lprc", "pt" } },
+    { "QueryPerformanceCounter", 1, 0, DTY_W_BOOL, { DTY_VOIDP }, 0, { "lpPerformanceCount" } },
+    { "QueryPerformanceFrequency", 1, 0, DTY_W_BOOL, { DTY_VOIDP }, 0, { "lpFrequency" } },
+    { "ReadFile", 5, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPDWORD, DTY_VOIDP }, 0, { "hFile", "lpBuffer", "nNumberOfBytesToRead", "lpNumberOfBytesRead", "lpOverlapped" } },
     { "RegCloseKey", 1, 0, DTY_I32, { DTY_VOIDP } },
     { "RegOpenKeyExA", 5, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U32, DTY_U32, DTY_U32P } },
     { "RegOpenKeyExW", 5, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U32, DTY_U32, DTY_U32P } },
@@ -4229,7 +5185,15 @@ static const DecKnownSig dec_win_sig_table[] = {
     { "RegQueryValueExW", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U32P, DTY_U32P, DTY_VOIDP, DTY_U32P } },
     { "RegSetValueExA", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U8P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32 } },
     { "RegSetValueExW", 6, 0, DTY_I32, { DTY_VOIDP, DTY_U16P, DTY_U32, DTY_U32, DTY_VOIDP, DTY_U32 } },
-    { "ResetEvent", 1, 0, DTY_U32, { DTY_VOIDP } },
+    { "RegisterClassA", 1, 0, DTY_W_ATOM, { DTY_W_LPVOID }, 0, { "lpWndClass" } },
+    { "RegisterClassExA", 1, 0, DTY_W_ATOM, { DTY_W_LPVOID }, 0, { "lpwcx" } },
+    { "RegisterClassExW", 1, 0, DTY_W_ATOM, { DTY_W_LPWNDCLASSEXW }, 0, { "lpwcx" } },
+    { "RegisterClassW", 1, 0, DTY_W_ATOM, { DTY_W_LPVOID }, 0, { "lpWndClass" } },
+    { "ReleaseDC", 2, 0, DTY_W_INT, { DTY_W_HWND, DTY_W_HDC }, 0, { "hWnd", "hDC" } },
+    { "ReleaseMutex", 1, 0, DTY_W_BOOL, { DTY_W_HANDLE }, 0, { "hMutex" } },
+    { "RemoveDirectoryA", 1, 0, DTY_W_BOOL, { DTY_W_LPCSTR }, 0, { "lpPathName" } },
+    { "RemoveDirectoryW", 1, 0, DTY_W_BOOL, { DTY_W_LPCWSTR }, 0, { "lpPathName" } },
+    { "ResetEvent", 1, 0, DTY_W_BOOL, { DTY_W_HANDLE }, 0, { "hEvent" } },
     { "RtlAdjustPrivilege", 4, 0, DTY_U32, { DTY_U32, DTY_U32, DTY_U32, DTY_U32P } },
     { "RtlAllocateHeap", 3, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U32, DTY_U64 } },
     { "RtlCaptureContext", 1, 0, DTY_NONE, { DTY_VOIDP } },
@@ -4242,52 +5206,114 @@ static const DecKnownSig dec_win_sig_table[] = {
     { "RtlLookupFunctionEntry", 3, 0, DTY_VOIDP, { DTY_U64, DTY_U64, DTY_VOIDP } },
     { "RtlMoveMemory", 3, 0, DTY_NONE, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
     { "RtlZeroMemory", 2, 0, DTY_NONE, { DTY_VOIDP, DTY_U64 } },
-    { "SHGetFolderPathA", 5, 0, DTY_I32, { DTY_VOIDP, DTY_I32, DTY_VOIDP, DTY_U32, DTY_U8P } },
-    { "SHGetFolderPathW", 5, 0, DTY_I32, { DTY_VOIDP, DTY_I32, DTY_VOIDP, DTY_U32, DTY_U16P } },
-    { "SendMessageA", 4, 0, DTY_I64, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
-    { "SendMessageW", 4, 0, DTY_I64, { DTY_VOIDP, DTY_U32, DTY_U64, DTY_U64 } },
-    { "SetConsoleCtrlHandler", 2, 0, DTY_U32, { DTY_VOIDP, DTY_U32 } },
-    { "SetEvent", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "SetLastError", 1, 0, DTY_NONE, { DTY_U32 } },
-    { "Sleep", 1, 0, DTY_NONE, { DTY_U32 } },
+    { "SHGetFolderPathA", 5, 0, DTY_W_HRESULT, { DTY_W_HWND, DTY_W_INT, DTY_W_HANDLE, DTY_W_DWORD, DTY_W_LPSTR }, 0, { "hwnd", "csidl", "hToken", "dwFlags", "pszPath" } },
+    { "SHGetFolderPathW", 5, 0, DTY_W_HRESULT, { DTY_W_HWND, DTY_W_INT, DTY_W_HANDLE, DTY_W_DWORD, DTY_W_LPWSTR }, 0, { "hwnd", "csidl", "hToken", "dwFlags", "pszPath" } },
+    { "ScreenToClient", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPPOINT }, 0, { "hWnd", "lpPoint" } },
+    { "SelectObject", 2, 0, DTY_W_HGDIOBJ, { DTY_W_HDC, DTY_W_HGDIOBJ }, 0, { "hdc", "h" } },
+    { "SendMessageA", 4, 0, DTY_W_LRESULT, { DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "hwnd", "msg", "wParam", "lParam" } },
+    { "SendMessageW", 4, 0, DTY_W_LRESULT, { DTY_W_HWND, DTY_W_UINT, DTY_W_WPARAM, DTY_W_LPARAM }, 0, { "hwnd", "msg", "wParam", "lParam" } },
+    { "SetBkColor", 2, 0, DTY_W_COLORREF, { DTY_W_HDC, DTY_W_COLORREF }, 0, { "hdc", "color" } },
+    { "SetBkMode", 2, 0, DTY_W_INT, { DTY_W_HDC, DTY_W_INT }, 0, { "hdc", "mode" } },
+    { "SetConsoleCtrlHandler", 2, 0, DTY_W_BOOL, { DTY_W_LPVOID, DTY_W_BOOL }, 0, { "HandlerRoutine", "Add" } },
+    { "SetConsoleMode", 2, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_DWORD }, 0, { "hConsoleHandle", "dwMode" } },
+    { "SetCursorPos", 2, 0, DTY_W_BOOL, { DTY_W_INT, DTY_W_INT }, 0, { "X", "Y" } },
+    { "SetDlgItemTextA", 3, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_INT, DTY_W_LPCSTR }, 0, { "hDlg", "nIDDlgItem", "lpString" } },
+    { "SetDlgItemTextW", 3, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_INT, DTY_W_LPCWSTR }, 0, { "hDlg", "nIDDlgItem", "lpString" } },
+    { "SetEndOfFile", 1, 0, DTY_W_BOOL, { DTY_W_HANDLE }, 0, { "hFile" } },
+    { "SetEvent", 1, 0, DTY_W_BOOL, { DTY_W_HANDLE }, 0, { "hEvent" } },
+    { "SetFilePointer", 4, 0, DTY_W_DWORD, { DTY_W_HANDLE, DTY_W_LONG, DTY_W_LPDWORD, DTY_W_DWORD }, 0, { "hFile", "lDistanceToMove", "lpDistanceToMoveHigh", "dwMoveMethod" } },
+    { "SetFocus", 1, 0, DTY_W_HWND, { DTY_W_HWND }, 0, { "hwnd" } },
+    { "SetForegroundWindow", 1, 0, DTY_W_BOOL, { DTY_W_HWND }, 0, { "hwnd" } },
+    { "SetLastError", 1, 0, DTY_NONE, { DTY_W_DWORD }, 0, { "dwErrCode" } },
+    { "SetParent", 2, 0, DTY_W_HWND, { DTY_W_HWND, DTY_W_HWND }, 0, { "hWndChild", "hWndNewParent" } },
+    { "SetRect", 5, 0, DTY_W_BOOL, { DTY_W_LPRECT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT }, 0, { "lprc", "xLeft", "yTop", "xRight", "yBottom" } },
+    { "SetTextColor", 2, 0, DTY_W_COLORREF, { DTY_W_HDC, DTY_W_COLORREF }, 0, { "hdc", "color" } },
+    { "SetTimer", 4, 0, DTY_W_ULONG_PTR, { DTY_W_HWND, DTY_W_ULONG_PTR, DTY_W_UINT, DTY_W_LPVOID }, 0, { "hWnd", "nIDEvent", "uElapse", "lpTimerFunc" } },
+    { "SetUnhandledExceptionFilter", 1, 0, DTY_W_LPVOID, { DTY_W_LPVOID }, 0, { "lpTopLevelExceptionFilter" } },
+    { "SetWindowLongA", 3, 0, DTY_W_LONG, { DTY_W_HWND, DTY_W_INT, DTY_W_LONG }, 0, { "hWnd", "nIndex", "dwNewLong" } },
+    { "SetWindowLongPtrA", 3, 0, DTY_W_LONG_PTR, { DTY_W_HWND, DTY_W_INT, DTY_W_LONG_PTR }, 0, { "hWnd", "nIndex", "dwNewLong" } },
+    { "SetWindowLongPtrW", 3, 0, DTY_W_LONG_PTR, { DTY_W_HWND, DTY_W_INT, DTY_W_LONG_PTR }, 0, { "hWnd", "nIndex", "dwNewLong" } },
+    { "SetWindowLongW", 3, 0, DTY_W_LONG, { DTY_W_HWND, DTY_W_INT, DTY_W_LONG }, 0, { "hWnd", "nIndex", "dwNewLong" } },
+    { "SetWindowPos", 7, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_HWND, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_INT, DTY_W_UINT }, 0, { "hwnd", "hWndInsertAfter", "X", "Y", "cx", "cy", "uFlags" } },
+    { "SetWindowTextA", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPCSTR }, 0, { "hWnd", "lpString" } },
+    { "SetWindowTextW", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPCWSTR }, 0, { "hWnd", "lpString" } },
+    { "ShowWindow", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_INT }, 0, { "hwnd", "nCmdShow" } },
+    { "Sleep", 1, 0, DTY_NONE, { DTY_W_DWORD }, 0, { "dwMilliseconds" } },
     { "SysAllocString", 1, 0, DTY_VOIDP, { DTY_U16P } },
     { "SysFreeString", 1, 0, DTY_NONE, { DTY_VOIDP } },
-    { "TerminateProcess", 2, 0, DTY_U32, { DTY_VOIDP, DTY_U32 } },
-    { "UnmapViewOfFile", 1, 0, DTY_U32, { DTY_VOIDP } },
-    { "VirtualAlloc", 4, 0, DTY_VOIDP, { DTY_VOIDP, DTY_U64, DTY_U32, DTY_U32 } },
-    { "VirtualFree", 3, 0, DTY_U32, { DTY_VOIDP, DTY_U64, DTY_U32 } },
-    { "VirtualProtect", 4, 0, DTY_U32, { DTY_VOIDP, DTY_U64, DTY_U32, DTY_U32P } },
-    { "VirtualQuery", 3, 0, DTY_U64, { DTY_VOIDP, DTY_VOIDP, DTY_U64 } },
-    { "WSACleanup", 0, 0, DTY_I32, { DTY_NONE } },
-    { "WSAStartup", 2, 0, DTY_I32, { DTY_U32, DTY_VOIDP } },
-    { "WaitForMultipleObjects", 4, 0, DTY_U32, { DTY_U32, DTY_VOIDP, DTY_U32, DTY_U32 } },
-    { "WaitForSingleObject", 2, 0, DTY_U32, { DTY_VOIDP, DTY_U32 } },
-    { "WideCharToMultiByte", 6, 0, DTY_I32, { DTY_U32, DTY_U32, DTY_U16P, DTY_I32, DTY_U8P, DTY_I32 } },
-    { "WriteFile", 5, 0, DTY_U32, { DTY_VOIDP, DTY_VOIDP, DTY_U32, DTY_U32P, DTY_VOIDP } },
+    { "TerminateProcess", 2, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_UINT }, 0, { "hProcess", "uExitCode" } },
+    { "TlsAlloc", 0, 0, DTY_W_DWORD, { DTY_NONE } },
+    { "TlsFree", 1, 0, DTY_W_BOOL, { DTY_W_DWORD }, 0, { "dwTlsIndex" } },
+    { "TlsGetValue", 1, 0, DTY_W_LPVOID, { DTY_W_DWORD }, 0, { "dwTlsIndex" } },
+    { "TlsSetValue", 2, 0, DTY_W_BOOL, { DTY_W_DWORD, DTY_W_LPVOID }, 0, { "dwTlsIndex", "lpTlsValue" } },
+    { "TranslateMessage", 1, 0, DTY_W_BOOL, { DTY_W_LPMSG }, 0, { "lpMsg" } },
+    { "UnmapViewOfFile", 1, 0, DTY_W_BOOL, { DTY_W_LPVOID }, 0, { "lpBaseAddress" } },
+    { "UnregisterClassA", 2, 0, DTY_W_BOOL, { DTY_W_LPCSTR, DTY_W_HINSTANCE }, 0, { "lpClassName", "hInstance" } },
+    { "UnregisterClassW", 2, 0, DTY_W_BOOL, { DTY_W_LPCWSTR, DTY_W_HINSTANCE }, 0, { "lpClassName", "hInstance" } },
+    { "UpdateWindow", 1, 0, DTY_W_BOOL, { DTY_W_HWND }, 0, { "hwnd" } },
+    { "ValidateRect", 2, 0, DTY_W_BOOL, { DTY_W_HWND, DTY_W_LPRECT }, 0, { "hwnd", "lpRect" } },
+    { "VirtualAlloc", 4, 0, DTY_W_LPVOID, { DTY_W_LPVOID, DTY_W_SIZE_T, DTY_W_DWORD, DTY_W_DWORD }, 0, { "lpAddress", "dwSize", "flAllocationType", "flProtect" } },
+    { "VirtualFree", 3, 0, DTY_W_BOOL, { DTY_W_LPVOID, DTY_W_SIZE_T, DTY_W_DWORD }, 0, { "lpAddress", "dwSize", "dwFreeType" } },
+    { "VirtualProtect", 4, 0, DTY_W_BOOL, { DTY_W_LPVOID, DTY_W_SIZE_T, DTY_W_DWORD, DTY_W_LPDWORD }, 0, { "lpAddress", "dwSize", "flNewProtect", "lpflOldProtect" } },
+    { "VirtualQuery", 3, 0, DTY_W_SIZE_T, { DTY_W_LPVOID, DTY_W_LPVOID, DTY_W_SIZE_T }, 0, { "lpAddress", "lpBuffer", "dwLength" } },
+    { "WSACleanup", 0, 0, DTY_W_INT, { DTY_NONE } },
+    { "WSAStartup", 2, 0, DTY_W_INT, { DTY_W_WORD, DTY_W_LPVOID }, 0, { "wVersionRequested", "lpWSAData" } },
+    { "WaitForMultipleObjects", 4, 0, DTY_W_DWORD, { DTY_W_DWORD, DTY_VOIDP, DTY_W_BOOL, DTY_W_DWORD }, 0, { "nCount", "lpHandles", "bWaitAll", "dwMilliseconds" } },
+    { "WaitForSingleObject", 2, 0, DTY_W_DWORD, { DTY_W_HANDLE, DTY_W_DWORD }, 0, { "hHandle", "dwMilliseconds" } },
+    { "WideCharToMultiByte", 8, 0, DTY_W_INT, { DTY_W_UINT, DTY_W_DWORD, DTY_W_LPCWSTR, DTY_W_INT, DTY_W_LPSTR, DTY_W_INT, DTY_W_LPCSTR, DTY_VOIDP }, 0, { "CodePage", "dwFlags", "lpWideCharStr", "cchWideChar", "lpMultiByteStr", "cbMultiByte", "lpDefaultChar", "lpUsedDefaultChar" } },
+    { "WriteConsoleA", 5, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPDWORD, DTY_W_LPVOID }, 0, { "hConsoleOutput", "lpBuffer", "nNumberOfCharsToWrite", "lpNumberOfCharsWritten", "lpReserved" } },
+    { "WriteConsoleW", 5, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPDWORD, DTY_W_LPVOID }, 0, { "hConsoleOutput", "lpBuffer", "nNumberOfCharsToWrite", "lpNumberOfCharsWritten", "lpReserved" } },
+    { "WriteFile", 5, 0, DTY_W_BOOL, { DTY_W_HANDLE, DTY_W_LPVOID, DTY_W_DWORD, DTY_W_LPDWORD, DTY_VOIDP }, 0, { "hFile", "lpBuffer", "nNumberOfBytesToWrite", "lpNumberOfBytesWritten", "lpOverlapped" } },
     { "_snprintf", 3, 1, DTY_U32, { DTY_U8P, DTY_U64, DTY_U8P }, 3 },
     { "_snwprintf", 3, 1, DTY_U32, { DTY_U16P, DTY_U64, DTY_U16P } },
     { "accept", 3, 0, DTY_U64, { DTY_U64, DTY_VOIDP, DTY_VOIDP } },
-    { "bind", 3, 0, DTY_I32, { DTY_U64, DTY_VOIDP, DTY_I32 } },
-    { "closesocket", 1, 0, DTY_I32, { DTY_U64 } },
-    { "connect", 3, 0, DTY_I32, { DTY_U64, DTY_VOIDP, DTY_I32 } },
+    { "bind", 3, 0, DTY_W_INT, { DTY_U64, DTY_VOIDP, DTY_W_INT } },
+    { "closesocket", 1, 0, DTY_W_INT, { DTY_U64 } },
+    { "connect", 3, 0, DTY_W_INT, { DTY_U64, DTY_VOIDP, DTY_W_INT } },
     { "freeaddrinfo", 1, 0, DTY_NONE, { DTY_VOIDP } },
-    { "getaddrinfo", 4, 0, DTY_I32, { DTY_U8P, DTY_U8P, DTY_VOIDP, DTY_VOIDP } },
-    { "gethostbyname", 1, 0, DTY_VOIDP, { DTY_U8P } },
+    { "getaddrinfo", 4, 0, DTY_W_INT, { DTY_W_LPCSTR, DTY_W_LPCSTR, DTY_VOIDP, DTY_VOIDP } },
+    { "gethostbyname", 1, 0, DTY_W_LPVOID, { DTY_W_LPCSTR } },
     { "htonl", 1, 0, DTY_U32, { DTY_U32 } },
     { "htons", 1, 0, DTY_U32, { DTY_U32 } },
-    { "inet_addr", 1, 0, DTY_U32, { DTY_U8P } },
-    { "listen", 2, 0, DTY_I32, { DTY_U64, DTY_I32 } },
+    { "inet_addr", 1, 0, DTY_U32, { DTY_W_LPCSTR } },
+    { "listen", 2, 0, DTY_W_INT, { DTY_U64, DTY_W_INT } },
+    { "lstrcatA", 2, 0, DTY_W_LPSTR, { DTY_W_LPSTR, DTY_W_LPCSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcatW", 2, 0, DTY_W_LPWSTR, { DTY_W_LPWSTR, DTY_W_LPCWSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcmpA", 2, 0, DTY_W_INT, { DTY_W_LPCSTR, DTY_W_LPCSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcmpW", 2, 0, DTY_W_INT, { DTY_W_LPCWSTR, DTY_W_LPCWSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcmpiA", 2, 0, DTY_W_INT, { DTY_W_LPCSTR, DTY_W_LPCSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcmpiW", 2, 0, DTY_W_INT, { DTY_W_LPCWSTR, DTY_W_LPCWSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcpyA", 2, 0, DTY_W_LPSTR, { DTY_W_LPSTR, DTY_W_LPCSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcpyW", 2, 0, DTY_W_LPWSTR, { DTY_W_LPWSTR, DTY_W_LPCWSTR }, 0, { "lpString1", "lpString2" } },
+    { "lstrcpynA", 3, 0, DTY_W_LPSTR, { DTY_W_LPSTR, DTY_W_LPCSTR, DTY_W_INT }, 0, { "lpString1", "lpString2", "iMaxLength" } },
+    { "lstrcpynW", 3, 0, DTY_W_LPWSTR, { DTY_W_LPWSTR, DTY_W_LPCWSTR, DTY_W_INT }, 0, { "lpString1", "lpString2", "iMaxLength" } },
+    { "lstrlenA", 1, 0, DTY_W_INT, { DTY_W_LPCSTR }, 0, { "lpString" } },
+    { "lstrlenW", 1, 0, DTY_W_INT, { DTY_W_LPCWSTR }, 0, { "lpString" } },
     { "ntohl", 1, 0, DTY_U32, { DTY_U32 } },
     { "ntohs", 1, 0, DTY_U32, { DTY_U32 } },
-    { "recv", 4, 0, DTY_I32, { DTY_U64, DTY_U8P, DTY_I32, DTY_I32 } },
-    { "send", 4, 0, DTY_I32, { DTY_U64, DTY_U8P, DTY_I32, DTY_I32 } },
-    { "socket", 3, 0, DTY_U64, { DTY_U32, DTY_U32, DTY_U32 } },
+    { "recv", 4, 0, DTY_W_INT, { DTY_U64, DTY_U8P, DTY_W_INT, DTY_W_INT } },
+    { "send", 4, 0, DTY_W_INT, { DTY_U64, DTY_U8P, DTY_W_INT, DTY_W_INT } },
+    { "socket", 3, 0, DTY_U64, { DTY_W_INT, DTY_W_INT, DTY_W_INT } },
     { "sprintf_s", 3, 1, DTY_U32, { DTY_U8P, DTY_U64, DTY_U8P }, 3 },
-    { "wsprintfA", 2, 1, DTY_U32, { DTY_U8P, DTY_U8P }, 2 },
-    { "wsprintfW", 2, 1, DTY_U32, { DTY_U16P, DTY_U16P } },
-    { "wvsprintfA", 3, 0, DTY_U32, { DTY_U8P, DTY_U8P, DTY_VOIDP } },
-    { "wvsprintfW", 3, 0, DTY_U32, { DTY_U16P, DTY_U16P, DTY_VOIDP } },
+    { "wsprintfA", 2, 1, DTY_W_INT, { DTY_W_LPSTR, DTY_W_LPCSTR }, 2 },
+    { "wsprintfW", 2, 1, DTY_W_INT, { DTY_W_LPWSTR, DTY_W_LPCWSTR } },
+    { "wvsprintfA", 3, 0, DTY_W_INT, { DTY_W_LPSTR, DTY_W_LPCSTR, DTY_VOIDP } },
+    { "wvsprintfW", 3, 0, DTY_W_INT, { DTY_W_LPWSTR, DTY_W_LPCWSTR, DTY_VOIDP } },
 };
+
+static const DecKnownSig *dec_win_sig_lookup(const uint8_t *name, size_t len)
+{
+    size_t lo = 0, hi = sizeof dec_win_sig_table / sizeof dec_win_sig_table[0];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = dec_str_compare((const char *)name, len, dec_win_sig_table[mid].name);
+        if (c == 0)
+            return &dec_win_sig_table[mid];
+        if (c < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
 
 static const DecKnownSig *dec_known_sig(const uint8_t *name, size_t len)
 {
@@ -4300,17 +5326,7 @@ static const DecKnownSig *dec_known_sig(const uint8_t *name, size_t len)
         if (c < 0) hi = mid;
         else lo = mid + 1;
     }
-    lo = 0;
-    hi = sizeof dec_win_sig_table / sizeof dec_win_sig_table[0];
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        int c = dec_str_compare((const char *)name, len, dec_win_sig_table[mid].name);
-        if (c == 0)
-            return &dec_win_sig_table[mid];
-        if (c < 0) hi = mid;
-        else lo = mid + 1;
-    }
-    return NULL;
+    return dec_win_sig_lookup(name, len);
 }
 
 static int dec_ty_idx(uint8_t orig)
@@ -4423,6 +5439,23 @@ static void dec_ty_rec_type(const DecTyState *st, uint8_t orig, uint8_t depth,
     }
 }
 
+/* Address-of-local origin (LEA of a stack slot): the API parameter type is a
+   pointer, so the stack slot itself holds the pointee value. */
+static void dec_ty_rec_addr_local(uint8_t orig, uint8_t expected)
+{
+    if (orig < 8 || orig >= 8 + DEC_MAX_LOCALS)
+        return;
+    int slot = (int)orig - 8;
+    if (slot >= (int)dec_nlocals)
+        return;
+    uint8_t pt = dec_ty_pointee(expected);
+    if (!pt)
+        return;
+    int idx = dec_ty_idx(orig);
+    if (idx >= 0)
+        dec_ty_set_explicit(idx, pt);
+}
+
 static int dec_ty_state_merge(DecTyState *dst, const DecTyState *src)
 {
     int changed = 0;
@@ -4452,6 +5485,10 @@ static int dec_ty_state_merge(DecTyState *dst, const DecTyState *src)
                 dst->rtype[r] = DTY_NONE;
                 changed = 1;
             }
+        }
+        if (dst->raddr[r] != src->raddr[r]) {
+            dst->raddr[r] = 0;
+            changed = 1;
         }
     }
     for (int i = 0; i < (int)dec_nlocals && i < DEC_MAX_LOCALS; ++i) {
@@ -4501,6 +5538,7 @@ static void dec_ty_clear_reg(DecTyState *st, int c)
     st->rdepth[c] = 0;
     st->rtype[c] = DTY_NONE;
     st->rconst[c] = 0;
+    st->raddr[c] = 0;
 }
 
 static void dec_ty_call_clear(DecTyState *st)
@@ -4532,10 +5570,22 @@ static const DecKnownSig *dec_ty_call_sig(const cs_insn *ci)
         size_t inl = 0;
         plt_name_for_va(target, NULL, NULL, &inm, &inl);
         if (inm && inl) { nm = inm; nl = inl; }
-        else if (!find_name_for_target(target, &nm, &nl))
-            return NULL;
-    } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
-        uint64_t got = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+        else if (!find_name_for_target(target, &nm, &nl)) {
+            if (dec_thunk_import_name(target, &inm, &inl) && inm && inl) {
+                nm = inm;
+                nl = inl;
+            } else {
+                return NULL;
+            }
+        }
+    } else if (op->type == X86_OP_MEM
+               && (op->mem.base == X86_REG_RIP
+                   || (G.image_format == IMAGE_FMT_PE
+                       && op->mem.base == X86_REG_INVALID
+                       && op->mem.index == X86_REG_INVALID))) {
+        uint64_t got = op->mem.base == X86_REG_RIP
+            ? (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp)
+            : (uint64_t)op->mem.disp;
         const GotRel *gr = got_lookup(got);
         if (!gr || !gr->name || !gr->name_len)
             return NULL;
@@ -4686,6 +5736,16 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
     }
     if (insn_is_call(ci) || is_tail) {
         const DecKnownSig *sig = dec_ty_call_sig(ci);
+        if (!sig && insn_is_call(ci) && nop >= 1
+            && x->operands[0].type == X86_OP_REG) {
+            int rc = reg_canon_idx(x->operands[0].reg);
+            uint64_t iat = (rc >= 0 && rc < 16) ? st->rconst[rc] : 0;
+            if (iat) {
+                const GotRel *gr = got_lookup(iat);
+                if (gr && gr->name && gr->name_len)
+                    sig = dec_known_sig(gr->name, gr->name_len);
+            }
+        }
         if (!have_target && insn_is_call(ci) && nop >= 1
             && x->operands[0].type == X86_OP_IMM) {
             uint64_t tgt = (uint64_t)x->operands[0].imm;
@@ -4735,7 +5795,46 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
                     int c = dec_arg_regs[i];
                     if (c < 0 || c >= 16 || !st->rorig[c])
                         continue;
-                    dec_ty_rec_type(st, st->rorig[c], st->rdepth[c], aty);
+                    uint8_t org = st->rorig[c];
+                    if (G.image_format == IMAGE_FMT_PE && st->raddr[c])
+                        dec_ty_rec_addr_local(org, aty);
+                    else
+                        dec_ty_rec_type(st, org, st->rdepth[c], aty);
+                    if (sig && sig->argname[i] && !st->raddr[c]
+                        && st->rdepth[c] == 0 && org >= 1 && org <= 6) {
+                        int ai = (int)org - 1;
+                        if (!dec_ty_ev.arg_name_set[ai]) {
+                            size_t al = strlen(sig->argname[i]);
+                            if (al > sizeof dec_ty_ev.arg_name[ai] - 1)
+                                al = sizeof dec_ty_ev.arg_name[ai] - 1;
+                            memcpy(dec_ty_ev.arg_name[ai], sig->argname[i], al);
+                            dec_ty_ev.arg_name[ai][al] = 0;
+                            dec_ty_ev.arg_name_set[ai] = 1;
+                        }
+                    }
+                }
+                /* Win64 stack arguments live in the caller shadow/argument
+                   area at [rsp + 0x20 + 8*(i-4)]. Use spilled origins there
+                   to recover the callee's parameter types. */
+                if (G.image_format == IMAGE_FMT_PE && sig
+                    && sig->nargs > dec_arg_count) {
+                    int lim = sig->nargs < DEC_MAX_CALL_ARGS
+                            ? sig->nargs : DEC_MAX_CALL_ARGS;
+                    for (int i = dec_arg_count; i < lim; ++i) {
+                        uint8_t aty = arg_types[i];
+                        if (!aty)
+                            continue;
+                        int64_t off = 0x20 + (int64_t)(i - dec_arg_count) * 8;
+                        for (int si = 0; si < (int)dec_nlocals; ++si) {
+                            if (dec_locals[si].off != off)
+                                continue;
+                            uint8_t org = st->sorig[si];
+                            if (!org || st->sdepth[si] != 0)
+                                break;
+                            dec_ty_rec_type(st, org, 0, aty);
+                            break;
+                        }
+                    }
                 }
             }
             if (fmt_pos >= 0 && fmt_pos < dec_arg_count) {
@@ -4753,7 +5852,13 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
             }
         }
         if (is_tail) {
+            dec_ty_call_clear(st);
             st->vararg_ready = 0;
+            if (sig && sig->ret) {
+                st->rtype[0] = sig->ret;
+                dec_ty_ev.ret_type = sig->ret;
+                dec_ty_ev.ret_type_set = 1;
+            }
             return;
         }
         uint64_t ret_fmt = 0;
@@ -4827,21 +5932,30 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
                 st->rdepth[dc] = st->rdepth[bc];
                 st->rtype[dc] = st->rtype[bc];
                 st->rconst[dc] = st->rconst[bc];
+                st->raddr[dc] = st->raddr[bc];
             } else {
                 dec_ty_clear_reg(st, dc);
                 st->rtype[dc] = DTY_VOIDP; /* address of data/stack */
-                uint64_t caddr = 0;
-                int havec = 0;
-                if (mop->mem.base == X86_REG_RIP) {
-                    caddr = (uint64_t)(ci->address + ci->size + mop->mem.disp);
-                    havec = 1;
-                } else if (mop->mem.base == X86_REG_INVALID
-                           && mop->mem.index == X86_REG_INVALID) {
-                    caddr = (uint64_t)mop->mem.disp;
-                    havec = 1;
+                int slot = (G.image_format == IMAGE_FMT_PE)
+                         ? dec_slot_for_mem(mop) : -1;
+                if (slot >= 0) {
+                    st->rorig[dc] = (uint8_t)(8 + slot);
+                    st->rdepth[dc] = 0;
+                    st->raddr[dc] = 1;
+                } else {
+                    uint64_t caddr = 0;
+                    int havec = 0;
+                    if (mop->mem.base == X86_REG_RIP) {
+                        caddr = (uint64_t)(ci->address + ci->size + mop->mem.disp);
+                        havec = 1;
+                    } else if (mop->mem.base == X86_REG_INVALID
+                               && mop->mem.index == X86_REG_INVALID) {
+                        caddr = (uint64_t)mop->mem.disp;
+                        havec = 1;
+                    }
+                    if (havec)
+                        st->rconst[dc] = caddr;
                 }
-                if (havec)
-                    st->rconst[dc] = caddr;
             }
         }
         return;
@@ -4863,6 +5977,7 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
                     st->rdepth[dc] = st->rdepth[sc];
                     st->rtype[dc] = st->rtype[sc];
                     st->rconst[dc] = st->rconst[sc];
+                    st->raddr[dc] = st->raddr[sc];
                 } else {
                     dec_ty_clear_reg(st, dc);
                 }
@@ -4878,6 +5993,7 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
                     st->rdepth[dc] = 0;
                     st->rtype[dc] = st->stype[slot];
                     st->rconst[dc] = 0;
+                    st->raddr[dc] = 0;
                     if (collect && st->stype[slot])
                         dec_ty_rec_type(st, (uint8_t)(8 + slot), 0, st->stype[slot]);
                 } else {
@@ -4893,6 +6009,20 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
                     }
                     st->rtype[dc] = DTY_NONE;
                     st->rconst[dc] = 0;
+                    st->raddr[dc] = 0;
+                    uint64_t addr = 0;
+                    int have_addr = 0;
+                    if (s->mem.base == X86_REG_RIP) {
+                        addr = (uint64_t)(ci->address + ci->size
+                                          + (uint64_t)s->mem.disp);
+                        have_addr = 1;
+                    } else if (s->mem.base == X86_REG_INVALID
+                               && s->mem.index == X86_REG_INVALID) {
+                        addr = (uint64_t)s->mem.disp;
+                        have_addr = 1;
+                    }
+                    if (have_addr)
+                        st->rconst[dc] = addr;
                 }
             }
             return;
@@ -4924,6 +6054,32 @@ static void dec_ty_step(const RInsn *ri, const cs_insn *ci, DecTyState *st,
                             uint8_t cur = dec_ty_ev.arg_width_hint[so - 1];
                             if (!cur || bytes < cur)
                                 dec_ty_ev.arg_width_hint[so - 1] = (uint8_t)bytes;
+                        }
+                    }
+                    if (collect && G.image_format == IMAGE_FMT_PE && so) {
+                        /* Propagate known Windows struct field types back to
+                           the stored register origin (e.g. WNDCLASSEXW.hInstance
+                           assigned from the HINSTANCE argument). */
+                        int64_t mdisp = d->mem.disp;
+                        for (int li = 0; li < (int)dec_nlocals; ++li) {
+                            int lidx = 6 + li;
+                            uint8_t lty = (lidx < DEC_TY_ORIGINS)
+                                        ? dec_ty_ev.direct_ty[lidx] : DTY_NONE;
+                            if (!dec_win_struct_ty(lty))
+                                continue;
+                            int64_t foff = mdisp - dec_locals[li].stack_offset;
+                            if (foff < 0
+                                || foff >= (int64_t)dec_ty_bytes(lty))
+                                continue;
+                            uint8_t fty = dec_win_struct_field(lty, foff);
+                            if (!fty)
+                                continue;
+                            if (st->raddr[sc])
+                                dec_ty_rec_addr_local(so, fty);
+                            else
+                                dec_ty_rec_type(st, so, sd, fty);
+                            dec_ty_set_explicit(6 + slot, fty);
+                            break;
                         }
                     }
                 }
@@ -5168,6 +6324,10 @@ static void dec_ty_scan(const CFG *cfg, uint64_t func_addr)
                 if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
                     continue;
                 dec_ty_step(ri, G.cfg_insn, &cur, 1, bi == entry, cfg);
+                if (insn_is_ret(G.cfg_insn) && cur.rtype[0]) {
+                    dec_ty_ev.ret_type = cur.rtype[0];
+                    dec_ty_ev.ret_type_set = 1;
+                }
             }
         }
     }
@@ -5184,6 +6344,8 @@ static uint8_t dec_ty_final(int idx, int pointer_fallback)
     uint8_t mm = dec_ty_ev.dbl_mask[idx];
     uint8_t ex = dec_ty_ev.direct_ty[idx];
     uint8_t er = dec_ty_ev.direct_rank[idx];
+    if (ex && dec_win_struct_ty(ex))
+        return ex;
     if (mm) {
         if ((dec_ty_ev.generic[idx] & 2u)
             && !(dec_ty_is_ptr(ex) && dec_ty_rank(ex) >= 2))
@@ -5220,6 +6382,39 @@ static uint8_t dec_ty_local_final(int slot)
     if (slot < 0 || slot >= (int)dec_nlocals)
         return DTY_NONE;
     return dec_ty_final(6 + slot, 0);
+}
+
+/* If a stack slot lies inside a known Windows struct local, return the base
+   local slot, field offset, struct type and field name. */
+static int dec_local_struct_field(int slot, int *base_slot,
+                                  int64_t *field_off, uint8_t *sty,
+                                  const char **fname)
+{
+    if (G.image_format != IMAGE_FMT_PE || slot < 0
+        || slot >= (int)dec_nlocals)
+        return 0;
+    int64_t off = dec_locals[slot].off;
+    for (int i = 0; i < (int)dec_nlocals; ++i) {
+        if (i == slot)
+            continue;
+        uint8_t lty = dec_ty_local_final(i);
+        if (!dec_win_struct_ty(lty))
+            continue;
+        int64_t boff = dec_locals[i].off;
+        int64_t size = (int64_t)dec_ty_bytes(lty);
+        if (off < boff || off >= boff + size)
+            continue;
+        int64_t foff = off - boff;
+        const char *fn = dec_win_struct_field_name(lty, foff);
+        if (!fn)
+            continue;
+        if (base_slot) *base_slot = i;
+        if (field_off) *field_off = foff;
+        if (sty) *sty = lty;
+        if (fname) *fname = fn;
+        return 1;
+    }
+    return 0;
 }
 
 /* Build bounded parameter-type hints for a small direct callee in the same
@@ -5462,13 +6657,63 @@ static int dec_block_is_ret_only(const CFG *cfg, int bi)
     return 1;
 }
 
+/* A shared return tail may assign a small constant/copy to the return
+   register just before falling into the epilogue/ret block. Recognize those
+   blocks so branches return directly instead of jumping to a label. */
+static int dec_block_is_return_tail(const CFG *cfg, int bi, int depth)
+{
+    if (dec_block_is_ret_only(cfg, bi))
+        return 1;
+    if (depth > 3 || !cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
+        return 0;
+    const RBlock *b = &cfg->blocks[bi];
+    if (!b->insn_count || b->succ_count != 1 || b->unresolved_indirect
+        || (b->succ_kind[0] != 1 && b->succ_kind[0] != 3))
+        return 0;
+    int tbi = dec_block_index(cfg, b->succ_va[0]);
+    if (tbi < 0 || tbi == bi)
+        return 0;
+    for (uint32_t k = 0; k < b->insn_count; ++k) {
+        const RInsn *ri = &cfg->insns[b->first_insn + k];
+        const char *mn = ri->mnemonic;
+        if (!strcmp(mn, "nop") || !strncmp(mn, "endbr", 5)
+            || !strcmp(mn, "leave") || !strcmp(mn, "pop"))
+            continue;
+        if ((!strcmp(mn, "add") || !strcmp(mn, "sub"))
+            && strstr(ri->operands, "rsp"))
+            continue;
+        if (!strcmp(mn, "mov") || !strcmp(mn, "movabs")
+            || !strcmp(mn, "lea") || !strcmp(mn, "movzx")
+            || !strcmp(mn, "movsx") || !strcmp(mn, "movsxd")) {
+            const char *comma = strchr(ri->operands, ',');
+            if (!comma)
+                return 0;
+            size_t dl = (size_t)(comma - ri->operands);
+            while (dl > 0 && ri->operands[dl - 1] == ' ')
+                dl--;
+            const char *d = ri->operands;
+            int dest_ret = (dl == 3 && !strncmp(d, "rax", 3))
+                        || (dl == 3 && !strncmp(d, "eax", 3))
+                        || (dl == 2 && !strncmp(d, "ax", 2))
+                        || (dl == 2 && !strncmp(d, "al", 2));
+            if (!dest_ret)
+                return 0;
+            continue;
+        }
+        if ((!strcmp(mn, "xor") || !strcmp(mn, "sub"))
+            && !strcmp(ri->operands, "eax, eax"))
+            continue;
+        return 0;
+    }
+    return dec_block_is_return_tail(cfg, tbi, depth + 1);
+}
 /* A conditional branch to a bare return block is a shared return, not a
    real fan-in of runtime values. Keep the branch path's return value out
    of the join state; the structure builder emits it on the branch path. */
 static int dec_skip_ret_edge(const CFG *cfg, size_t bi, int si)
 {
     const RBlock *b = &cfg->blocks[bi];
-    if (b->succ_count < 2 || !dec_block_is_ret_only(cfg, si))
+    if (b->succ_count < 2 || !dec_block_is_return_tail(cfg, si, 0))
         return 0;
     int has_cond = 0;
     for (uint8_t e = 0; e < b->succ_count; ++e) {
@@ -5657,7 +6902,7 @@ static void dec_ctx_find_joins(DecCtx *cx, size_t entry)
         struct Incoming *in = &incoming[bi];
         if (bi == entry || in->complex || in->count != 2 || !cx->has[bi])
             continue;
-        int ret_block = dec_block_is_ret_only(cfg, (int)bi);
+        int ret_block = dec_block_is_return_tail(cfg, (int)bi, 0);
         if (ret_block)
             continue; /* return predecessors are inlined directly */
         int p0 = in->pred[0], p1 = in->pred[1];
@@ -5851,7 +7096,8 @@ static void dec_ctx_collect_globals(DecCtx *cx)
             continue;
         char str[96];
         size_t slen = 0;
-        if (is_lea && dec_string_at_va(addr, str, sizeof str, &slen))
+        int wstr = 0;
+        if (is_lea && dec_string_ex_at_va(addr, str, sizeof str, &slen, &wstr))
             continue;
         DecGlobal *g = NULL;
         for (size_t i = 0; i < cx->nglobals; ++i)
@@ -6167,7 +7413,7 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
                         size_t tnl = 0;
                         plt_name_for_va(target, NULL, NULL, &tnm, &tnl);
                         int targc = dec_call_arity(cx, &env, 1, target,
-                                                   tnm, tnl);
+                                                   tnm, tnl, NULL);
                         int proto_alias = 0;
                         if (cx && direct && !(tnm && tnl) && is_exec_va(target)
                             && targc >= 0 && targc <= 6) {
@@ -6201,9 +7447,34 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
                 } else {
                     uint16_t tgt = nop ? dec_eval_operand(cx, &env, &x->operands[0],
                                                           ci, 64, 0) : 0;
-                    buf_lit(&line, "goto *(");
-                    dec_expr_emit_prec(cx, &line, tgt, 0, 0);
-                    buf_lit(&line, "); /* unresolved_jump */");
+                    uint64_t got_addr = 0;
+                    int have_got = 0;
+                    if (nop >= 1 && x->operands[0].type == X86_OP_MEM) {
+                        if (x->operands[0].mem.base == X86_REG_RIP) {
+                            got_addr = (uint64_t)(ci->address + ci->size
+                                                  + (uint64_t)x->operands[0].mem.disp);
+                            have_got = 1;
+                        } else if (G.image_format == IMAGE_FMT_PE
+                                   && x->operands[0].mem.base == X86_REG_INVALID
+                                   && x->operands[0].mem.index == X86_REG_INVALID) {
+                            got_addr = (uint64_t)x->operands[0].mem.disp;
+                            have_got = 1;
+                        }
+                    }
+                    if (!have_got && tgt && cx)
+                        have_got = dec_node_addr_value(cx, tgt, &got_addr, 0);
+                    const GotRel *gr = have_got ? got_lookup(got_addr) : NULL;
+                    uint16_t cid = (gr && gr->name && gr->name_len)
+                                 ? dec_build_call(cx, &env, ci, ri, 1) : 0;
+                    if (cid && cx && cx->nodes[cid].text) {
+                        buf_lit(&line, "return ");
+                        dec_call_emit(cx, &line, &cx->nodes[cid], 0);
+                        buf_lit(&line, "; /* tail call */");
+                    } else {
+                        buf_lit(&line, "goto *(");
+                        dec_expr_emit_prec(cx, &line, tgt, 0, 0);
+                        buf_lit(&line, "); /* unresolved_jump */");
+                    }
                 }
             } else if (direct && (dec_target_is_stack_chk_fail(target)
                                   || dec_block_is_abi_trap(
@@ -6255,9 +7526,10 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
     if (block->succ_count == 1 && !block->unresolved_indirect && block->insn_count
         && (block->succ_kind[0] == 1 || block->succ_kind[0] == 3)) {
         int tbi = dec_block_index(cfg, block->succ_va[0]);
-        if (tbi >= 0 && tbi != bi && dec_block_is_ret_only(cfg, tbi)) {
+        if (tbi >= 0 && tbi != bi && cx
+            && dec_block_is_return_tail(cfg, tbi, 0)) {
             Buf ret = {0};
-            dec_put_return(&ret, cx, &env);
+            dec_branch_return_line(cx, bi, tbi, &ret);
             if (ret.len) {
                 const RInsn *last = &cfg->insns[block->first_insn + block->insn_count - 1];
                 size_t before = s_nlines;
@@ -6540,7 +7812,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
         goto fail;
     for (int i = 0; i < n; ++i) {
         si->guard_trap[i] = (uint8_t)dec_block_is_abi_trap(cfg, i);
-        si->ret_only[i] = (uint8_t)dec_block_is_ret_only(cfg, i);
+        si->ret_only[i] = (uint8_t)dec_block_is_return_tail(cfg, i, 0);
     }
     for (int i = 0; i < n; ++i)
         si->cond_true[i] = si->cond_false[i] = si->jump_to[i] = si->fall_to[i] = -1;
@@ -6952,7 +8224,7 @@ static void dec_push_brace_line(uint64_t va, const char *text)
     sline_push(va, text, strlen(text), 0, 0);
 }
 
-static void dec_branch_return_line(DecCtx *cx, int bi, Buf *out)
+static void dec_branch_return_line(DecCtx *cx, int bi, int target_bi, Buf *out)
 {
     DecState st;
     if (cx && bi >= 0 && (size_t)bi < cx->cfg->nblocks && cx->has[bi])
@@ -6964,6 +8236,24 @@ static void dec_branch_return_line(DecCtx *cx, int bi, Buf *out)
             if (cx->joins[j].block == bi)
                 st.reg[cx->joins[j].reg] = cx->joins[j].node;
         dec_eval_block(cx, (size_t)bi, &st);
+        int cur = target_bi;
+        for (int depth = 0; cur >= 0 && depth < 4; ++depth) {
+            if ((size_t)cur >= cx->cfg->nblocks)
+                break;
+            for (uint16_t j = 0; j < cx->njoins; ++j)
+                if (cx->joins[j].block == cur)
+                    st.reg[cx->joins[j].reg] = cx->joins[j].node;
+            dec_eval_block(cx, (size_t)cur, &st);
+            if (dec_block_is_ret_only(cx->cfg, cur))
+                break;
+            const RBlock *rb = &cx->cfg->blocks[cur];
+            if (rb->succ_count != 1 || rb->unresolved_indirect
+                || !dec_block_is_return_tail(cx->cfg, cur, 0))
+                break;
+            cur = dec_block_index(cx->cfg, rb->succ_va[0]);
+            if (cur == target_bi)
+                break;
+        }
     }
     dec_put_return(out, cx, &st);
 }
@@ -7137,8 +8427,8 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
             int t_ret = t >= 0 && si->ret_only[t];
             int f_ret = f >= 0 && si->ret_only[f];
             if (G.arch == REX_ARCH_X86_64 && br.branch_direct && (t_ret || f_ret)) {
-                Buf ret = {0}, line = {0};
-                dec_branch_return_line(si->dcx, b, &ret);
+                Buf ret = {0}, ret2 = {0}, line = {0};
+                dec_branch_return_line(si->dcx, b, t_ret ? t : f, &ret);
                 const Buf *cond = t_ret ? &br.cond : &br.cond_neg;
                 buf_lit(&line, "if (");
                 buf_put(&line, cond->data, cond->len);
@@ -7147,9 +8437,21 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 s_indent++;
                 sline_push(bva, (const char *)ret.data, ret.len, 0, 0);
                 s_indent--;
+                if (t_ret && f_ret) {
+                    dec_branch_return_line(si->dcx, b, f, &ret2);
+                    dec_push_brace_line(bva, "} else {");
+                    s_indent++;
+                    sline_push(bva, (const char *)ret2.data, ret2.len, 0, 0);
+                    s_indent--;
+                    dec_push_brace_line(bva, "}");
+                    free(line.data); free(ret.data); free(ret2.data);
+                    free(br.cond.data); free(br.cond_neg.data);
+                    return 0;
+                }
                 dec_push_brace_line(bva, "}");
                 free(line.data);
                 free(ret.data);
+                free(ret2.data);
                 free(br.cond.data); free(br.cond_neg.data);
                 b = t_ret ? f : t;
                 continue;
@@ -7612,7 +8914,16 @@ static int dec_is_type_prefix(const char *t)
 {
     static const char *const prefs[] = {
         "u8 ", "u16 ", "u32 ", "u64 ", "i8 ", "i16 ", "i32 ", "i64 ",
-        "void* ", "unsigned long long ", "unsigned int ", "int ", "long "
+        "void* ", "unsigned long long ", "unsigned int ", "int ", "long ",
+        "BOOL ", "UINT ", "DWORD ", "LONG ", "ULONG ", "LONG_PTR ",
+        "ULONG_PTR ", "SIZE_T ", "LRESULT ", "WPARAM ", "LPARAM ", "ATOM ",
+        "COLORREF ", "HRESULT ", "WORD ", "BYTE ", "HWND ", "HDC ", "HMENU ",
+        "HINSTANCE ", "HMODULE ", "HANDLE ", "HICON ", "HCURSOR ", "HBRUSH ",
+        "HFONT ", "HGDIOBJ ", "HKEY ", "HMONITOR ", "HBITMAP ", "HPEN ",
+        "LPVOID ", "LPCWSTR ", "LPWSTR ", "LPCSTR ", "LPSTR ", "RECT* ",
+        "PAINTSTRUCT* ", "MSG* ", "WNDCLASSEXW* ", "POINT* ", "DWORD* ",
+        "int* ", "WNDPROC ", "FARPROC ", "RECT ", "PAINTSTRUCT ", "POINT ",
+        "MSG ", "WNDCLASSEXW "
     };
     for (size_t i = 0; i < sizeof prefs / sizeof prefs[0]; ++i) {
         size_t n = strlen(prefs[i]);
@@ -7820,9 +9131,27 @@ static void dec_prepend_local_decls(DecCtx *cx)
     for (int c = 0; c < 16; ++c) {
         if (!(cx->promoted & (1u << c)))
             continue;
+        char rname[24];
+        snprintf(rname, sizeof rname, "reg_%s", dec_canon_reg_names[c]);
+        int seen = 0;
+        for (size_t li = 0; li < s_nlines && !seen; ++li) {
+            const char *t = s_lines[li].text;
+            if (!t || s_lines[li].is_label)
+                continue;
+            for (size_t k = 0; t[k]; ++k) {
+                if (!strncmp(t + k, rname, strlen(rname))
+                    && (k == 0 || !dec_is_ident_char((unsigned char)t[k - 1]))
+                    && !dec_is_ident_char((unsigned char)t[k + strlen(rname)])) {
+                    seen = 1;
+                    break;
+                }
+            }
+        }
+        if (!seen)
+            continue;
         Buf decl = {0};
-        buf_lit(&decl, "u64 reg_");
-        buf_lit(&decl, dec_canon_reg_names[c]);
+        buf_lit(&decl, "u64 ");
+        buf_lit(&decl, rname);
         buf_lit(&decl, ";");
         buf_ch(&decl, 0);
         if (decl.failed)
@@ -7915,7 +9244,14 @@ static void dec_prepend_local_decls(DecCtx *cx)
         if (!cx->local_used[i])
             continue;
         Buf b = {0};
-        dec_put_type(&b, dec_locals[i].size ? dec_locals[i].size : 1);
+        uint8_t lcty = dec_ty_local_final((int)i);
+        const char *lctn = lcty ? dec_ty_name(lcty) : "";
+        if (G.image_format == IMAGE_FMT_PE && lctn && *lctn)
+            buf_lit(&b, lctn);
+        else if (dec_win_struct_ty(lcty) && lctn && *lctn)
+            buf_lit(&b, lctn);
+        else
+            dec_put_type(&b, dec_locals[i].size ? dec_locals[i].size : 1);
         buf_ch(&b, ' ');
         buf_lit(&b, "local_");
         buf_dec(&b, (uint64_t)dec_locals[i].off);
@@ -8048,6 +9384,55 @@ static void dec_fold_call_temps(void)
     s_nlines = w;
 }
 
+static void dec_prune_dead_temp_assignments(void)
+{
+    if (!s_lines || s_nlines < 1)
+        return;
+    for (size_t i = 0; i < s_nlines; ++i) {
+        SDecLine *l = &s_lines[i];
+        if (!l->text || l->is_label || l->is_goto)
+            continue;
+        int pre = dec_is_type_prefix(l->text);
+        if (pre <= 0)
+            continue;
+        char *eq = strstr(l->text + pre, " = ");
+        if (!eq)
+            continue;
+        char *vname = l->text + pre;
+        if (strncmp(vname, "tmp_0x", 6) != 0)
+            continue;
+        size_t vlen = (size_t)(eq - vname);
+        if (!vlen || vlen > 64)
+            continue;
+        int used = 0;
+        for (size_t j = 0; j < s_nlines && !used; ++j) {
+            if (j == i || !s_lines[j].text)
+                continue;
+            const char *t = s_lines[j].text;
+            size_t tl = strlen(t);
+            for (size_t k = 0; k + vlen <= tl; ++k) {
+                if ((k == 0 || !dec_is_ident_char((unsigned char)t[k - 1]))
+                    && !dec_is_ident_char((unsigned char)t[k + vlen])
+                    && !strncmp(t + k, vname, vlen)) {
+                    used = 1;
+                    break;
+                }
+            }
+        }
+        if (used)
+            continue;
+        /* Keep the call/expression for its side effects, drop the dead temp. */
+        char *rhs = eq + 3;
+        size_t rlen = strlen(rhs);
+        char *nt = malloc(rlen + 1);
+        if (!nt)
+            continue;
+        memcpy(nt, rhs, rlen + 1);
+        free(l->text);
+        l->text = nt;
+    }
+}
+
 static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *dcx)
 {
     (void)func_start;
@@ -8070,8 +9455,7 @@ static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *d
     si.dcx = dcx;
     dec_struct_build(&si, si.entry, -1, -1, -1, NULL, 0);
     for (int i = 0; i < si.n; ++i) {
-        if (!si.visited[i] && !si.guard_trap[i]
-            && !(si.ret_only[i] && si.ret_split[i] && !si.reachable[i]))
+        if (!si.visited[i] && !si.guard_trap[i] && !si.ret_only[i])
             dec_struct_build(&si, i, -1, -1, -1, NULL, 0);
     }
     dec_prune_lines();
@@ -8407,6 +9791,39 @@ static void dec_emit_var_json(Buf *out, int *first, const char *name,
     buf_ch(out, '}');
 }
 
+static int dec_ctx_add_partial(DecCtx *cx, const char *reason, uint64_t at,
+                               const char *detail)
+{
+    if (!cx)
+        return 0;
+    for (size_t i = 0; i < cx->npartials; ++i) {
+        if (cx->partials[i].at == at
+            && !strcmp(cx->partials[i].reason, reason))
+            return 0;
+    }
+    if (cx->npartials >= DEC_MAX_PARTIAL)
+        return 0;
+    DecPartial *p = &cx->partials[cx->npartials++];
+    p->at = at;
+    snprintf(p->reason, sizeof p->reason, "%s", reason);
+    snprintf(p->detail, sizeof p->detail, "%s", detail ? detail : "");
+    return 1;
+}
+
+static void dec_put_json_evidence(Buf *out, const char *kind, uint64_t at,
+                                  int has_at, const char *detail)
+{
+    int f = 1;
+    buf_ch(out, '{');
+    buf_key(out, "kind", &f);
+    buf_json_cstr(out, kind, strlen(kind));
+    if (has_at)
+        buf_hex_field(out, "at", at, &f);
+    buf_key(out, "detail", &f);
+    buf_json_cstr(out, detail, strlen(detail));
+    buf_ch(out, '}');
+}
+
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
     if (G.arch != REX_ARCH_X86_64)
@@ -8584,7 +10001,11 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
                          ir_ret_width == 8 ? "u8" :
                          ir_ret_width == 16 ? "u16" :
                          ir_ret_width == 32 ? "u32" : "u64";
-        if (clear_void || ir_ret_width) {
+        if (G.image_format == IMAGE_FMT_PE && !clear_void
+            && dec_ty_ev.ret_type_set && dec_ty_name(dec_ty_ev.ret_type)[0])
+            rt = dec_ty_name(dec_ty_ev.ret_type);
+        if (clear_void || ir_ret_width || (G.image_format == IMAGE_FMT_PE
+                                           && dec_ty_ev.ret_type_set)) {
             snprintf(dec_ret_type, sizeof dec_ret_type, "%s", rt);
         }
         buf_lit(&sig, rt);
@@ -8607,6 +10028,8 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             ? win_names : sysv_names;
         uint8_t arg_used[6] = {0}, arg_width[6] = {0};
         uint8_t arg_final[6] = {0};
+        char pe_names[6][48];
+        memset(pe_names, 0, sizeof pe_names);
         dec_infer_arg_signature(&cfg, arg_used, arg_width, arg_pointer);
         for (int ai = 0; ai < dec_arg_count; ++ai) {
             if (!arg_used[ai])
@@ -8643,6 +10066,43 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             if (arg_used[ai])
                 dec_signature_param_mask = (uint16_t)(dec_signature_param_mask
                                                       | (1u << dec_arg_regs[ai]));
+        if (G.image_format == IMAGE_FMT_PE) {
+            for (int ai = 0; ai < dec_arg_count; ++ai) {
+                if (!arg_used[ai])
+                    continue;
+                const char *base = NULL;
+                if (dec_ty_ev.arg_name_set[ai])
+                    base = dec_ty_ev.arg_name[ai];
+                if (!base || !*base)
+                    base = dec_win_arg_default_name(arg_final[ai]);
+                if (!base || !*base)
+                    base = NULL;
+                char candidate[48];
+                if (!base)
+                    snprintf(candidate, sizeof candidate, "arg%d", ai);
+                else
+                    snprintf(candidate, sizeof candidate, "%s", base);
+                int dup = 0;
+                for (int prev = 0; prev < ai; ++prev) {
+                    if (arg_used[prev] && pe_names[prev][0]
+                        && !strcmp(pe_names[prev], candidate)) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (dup) {
+                    size_t l = strlen(candidate);
+                    if (l + 3 < sizeof candidate)
+                        snprintf(candidate + l, sizeof candidate - l, "_%d", ai + 1);
+                }
+                snprintf(pe_names[ai], sizeof pe_names[ai], "%s", candidate);
+                int c = dec_arg_regs[ai];
+                if (c >= 0 && c < 16) {
+                    snprintf(dec_alias_buf[c], sizeof dec_alias_buf[c], "%s", pe_names[ai]);
+                    dec_alias_name[c] = dec_alias_buf[c];
+                }
+            }
+        }
         int emitted_args = 0;
         for (int ai = 0; ai < dec_arg_count; ++ai) {
             if (!arg_used[ai])
@@ -8652,26 +10112,47 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             unsigned asize = 8;
             uint8_t ft = arg_final[ai];
             int is_ptr = ft && dec_ty_is_ptr(ft);
-            if (is_ptr || arg_pointer[ai]) {
-                aty = "void*";
-                asize = 8;
-                buf_lit(&sig, "void* ");
-            } else if (arg_width[ai] == 8) {
-                aty = "u8";
-                asize = 1;
-                buf_lit(&sig, "u8 ");
-            } else if (arg_width[ai] == 16) {
-                aty = "u16";
-                asize = 2;
-                buf_lit(&sig, "u16 ");
-            } else if (arg_width[ai] == 32) {
-                aty = "u32";
-                asize = 4;
-                buf_lit(&sig, "u32 ");
+            if (G.image_format == IMAGE_FMT_PE) {
+                if (ft && dec_ty_name(ft)[0]) {
+                    aty = dec_ty_name(ft);
+                    asize = dec_ty_bytes(ft) ? dec_ty_bytes(ft) : 8;
+                } else if (is_ptr || arg_pointer[ai]) {
+                    aty = "void*";
+                    asize = 8;
+                } else if (arg_width[ai] == 8) {
+                    aty = "u8"; asize = 1;
+                } else if (arg_width[ai] == 16) {
+                    aty = "u16"; asize = 2;
+                } else if (arg_width[ai] == 32) {
+                    aty = "int"; asize = 4;
+                } else {
+                    aty = "u64"; asize = 8;
+                }
+                buf_lit(&sig, aty);
+                buf_ch(&sig, ' ');
+                buf_lit(&sig, pe_names[ai]);
             } else {
-                buf_lit(&sig, "u64 ");
+                if (is_ptr || arg_pointer[ai]) {
+                    aty = "void*";
+                    asize = 8;
+                    buf_lit(&sig, "void* ");
+                } else if (arg_width[ai] == 8) {
+                    aty = "u8";
+                    asize = 1;
+                    buf_lit(&sig, "u8 ");
+                } else if (arg_width[ai] == 16) {
+                    aty = "u16";
+                    asize = 2;
+                    buf_lit(&sig, "u16 ");
+                } else if (arg_width[ai] == 32) {
+                    aty = "u32";
+                    asize = 4;
+                    buf_lit(&sig, "u32 ");
+                } else {
+                    buf_lit(&sig, "u64 ");
+                }
+                buf_lit(&sig, arg_names[ai]);
             }
-            buf_lit(&sig, arg_names[ai]);
             const char *mty = aty;
             unsigned msize = asize;
             if (is_ptr) {
@@ -8684,8 +10165,10 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
                 mty = dec_ty_name(ft);
                 msize = dec_ty_bytes(ft) ? dec_ty_bytes(ft) : asize;
             }
-            dec_emit_var_json(&param_vars, &param_first, arg_names[ai],
-                              strlen(arg_names[ai]), mty, strlen(mty),
+            const char *pname = G.image_format == IMAGE_FMT_PE
+                ? pe_names[ai] : arg_names[ai];
+            dec_emit_var_json(&param_vars, &param_first, pname,
+                              strlen(pname), mty, strlen(mty),
                               "param", emitted_args, 0, 0, msize);
             emitted_args++;
         }
@@ -8800,7 +10283,33 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     }
     dec_emit_eh_annotations(&cfg);
     dec_fold_call_temps();
+    dec_prune_dead_temp_assignments();
     dec_prepend_local_decls(dcx);
+    {
+        uint32_t gotos = 0;
+        for (size_t li = 0; li < s_nlines; ++li)
+            if (s_lines[li].is_goto)
+                gotos++;
+        dcx->unstructured_edges = gotos;
+        if (gotos) {
+            char detail[96];
+            snprintf(detail, sizeof detail, "%u goto edge(s) retained", gotos);
+            dec_ctx_add_partial(dcx, "unstructured_control_flow",
+                                fcopy.addr, detail);
+        }
+        if (cfg.has_unresolved_jump)
+            dec_ctx_add_partial(dcx, "unresolved_jump", fcopy.addr,
+                                "indirect control flow target unresolved");
+        if (cfg.stop && strcmp(cfg.stop_reason, "complete") != 0)
+            dec_ctx_add_partial(dcx, "cfg_incomplete", fcopy.addr,
+                                cfg.stop_reason[0] ? cfg.stop_reason : "cfg stopped");
+        if (dcx->heuristic_arity_calls)
+            dec_ctx_add_partial(dcx, "heuristic_arity", fcopy.addr,
+                                "one or more call argument counts were inferred");
+        if (dcx->unresolved_calls)
+            dec_ctx_add_partial(dcx, "unresolved_indirect_call", fcopy.addr,
+                                "one or more indirect call targets were unresolved");
+    }
     if (notes_any_for_image()) {
         char entry_comment[1024];
         entry_comment[0] = 0;
@@ -8942,6 +10451,83 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     else
         buf_json_cstr(out, cfg.stop_reason, strlen(cfg.stop_reason));
     buf_bool_field(out, "truncated", page_truncated, &first);
+    {
+        int partial = dcx->npartials > 0;
+        buf_key(out, "status", &first);
+        buf_json_cstr(out, partial ? "partial" : "complete",
+                      partial ? 7 : 8);
+        buf_bool_field(out, "partial", partial, &first);
+        buf_key(out, "partial_reasons", &first);
+        buf_ch(out, '[');
+        for (size_t pi = 0; pi < dcx->npartials; ++pi) {
+            if (pi) buf_ch(out, ',');
+            const DecPartial *pp = &dcx->partials[pi];
+            int pf = 1;
+            buf_ch(out, '{');
+            buf_key(out, "reason", &pf);
+            buf_json_cstr(out, pp->reason, strlen(pp->reason));
+            buf_hex_field(out, "at", pp->at, &pf);
+            buf_key(out, "detail", &pf);
+            buf_json_cstr(out, pp->detail, strlen(pp->detail));
+            buf_ch(out, '}');
+        }
+        buf_ch(out, ']');
+        buf_key(out, "inferred", &first);
+        buf_ch(out, '[');
+        dec_put_json_evidence(out, "prototype", fcopy.addr, 1,
+                              "prototype and parameter types inferred from use/API dataflow");
+        buf_ch(out, ',');
+        dec_put_json_evidence(out, "locals", fcopy.addr, 1,
+                              "stack locals and struct types inferred from frame/API use");
+        if (dcx->heuristic_arity_calls) {
+            buf_ch(out, ',');
+            dec_put_json_evidence(out, "call_arity", fcopy.addr, 1,
+                                  "one or more call arities inferred heuristically");
+        }
+        buf_ch(out, ']');
+        buf_key(out, "observed", &first);
+        buf_ch(out, '[');
+        dec_put_json_evidence(out, "abi", fcopy.addr, 1,
+                              G.image_format == IMAGE_FMT_PE ? "win64-ms" : "sysv-amd64");
+        buf_ch(out, ',');
+        if (sp)
+            dec_put_json_evidence(out, "dwarf_subprogram", fcopy.addr, 1,
+                                  "DWARF prototype and parameter metadata");
+        else
+            dec_put_json_evidence(out, "cfg", fcopy.addr, 1,
+                                  "decoded CFG blocks and instructions");
+        buf_ch(out, ',');
+        dec_put_json_evidence(out, "imports", 0, 0,
+                              G.image_format == IMAGE_FMT_PE
+                              ? "PE IAT/GOT slots resolved for direct and indirect calls"
+                              : "PLT/GOT slots resolved for imported calls");
+        buf_ch(out, ']');
+        buf_key(out, "confidence", &first);
+        buf_ch(out, '{');
+        int cf = 1;
+        double conf = 1.0;
+        if (dcx->heuristic_arity_calls)
+            conf -= 0.04 * (double)(dcx->heuristic_arity_calls < 8 ? dcx->heuristic_arity_calls : 8);
+        if (dcx->unstructured_edges)
+            conf -= 0.05 * (double)(dcx->unstructured_edges < 6 ? dcx->unstructured_edges : 6);
+        if (dcx->unresolved_calls)
+            conf -= 0.05 * (double)(dcx->unresolved_calls < 4 ? dcx->unresolved_calls : 4);
+        if (dcx->live_unknown_values)
+            conf -= 0.01 * (double)(dcx->live_unknown_values < 20 ? dcx->live_unknown_values : 20);
+        if (cfg.has_unresolved_jump || cfg.stop)
+            conf -= 0.15;
+        if (conf < 0.0) conf = 0.0;
+        if (conf > 1.0) conf = 1.0;
+        buf_key(out, "min", &cf);
+        char cbuf[32];
+        snprintf(cbuf, sizeof cbuf, "%.2f", conf);
+        buf_lit(out, cbuf);
+        buf_dec_field(out, "abi_assumed_calls", dcx->abi_assumed_calls, &cf);
+        buf_dec_field(out, "heuristic_arity_calls", dcx->heuristic_arity_calls, &cf);
+        buf_dec_field(out, "live_unknown_values", dcx->live_unknown_values, &cf);
+        buf_dec_field(out, "unstructured_edges", dcx->unstructured_edges, &cf);
+        buf_ch(out, '}');
+    }
     buf_ch(out, '}');
     free(line.data);
     free(tmp1.data);
