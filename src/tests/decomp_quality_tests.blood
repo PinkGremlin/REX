@@ -1,0 +1,220 @@
+namespace rex
+
+priv const DQ_TIMEOUT: u64 = 10_000_000_000
+
+priv fn dq_run(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = DQ_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "decompiler structures diamonds loops and shared exits deterministically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-decomp-struct")?
+        defer dir.close_quiet()
+        let src = dir.join("struct.c")?
+        let bin = dir.join("struct")?
+        let source = r#"#include <stdint.h>
+__attribute__((noinline)) int diamond(int a, int b) { int x; if (a > b) x = a - b; else x = b - a; return x * 3; }
+__attribute__((noinline)) int while_sum(int *p, int n) { int s = 0, i = 0; while (i < n) { s += p[i]; i++; } return s; }
+__attribute__((noinline)) int loop_bc(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) { if (p[i] < 0) continue; if (p[i] == 0) break; s += p[i]; } return s; }
+__attribute__((noinline)) int nested_loops(int n, int m) { int s = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < m; ++j) if ((i+j)&1) s += i*j; return s; }
+__attribute__((noinline)) int early_ret(int *p, int n) { for (int i = 0; i < n; ++i) if (p[i] == 42) return i; return -1; }
+__attribute__((noinline)) int shared_tail(int a, int b) { int r; if (a) r = a + b; else r = b - a; return r * 2; }
+int main(void) { return 0; }
+"#
+        std.sys.write_text(src, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O1", "-fno-inline", "-o", bin.clone(), src]
+        cc.timeout_ns = DQ_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert built.status == .Code(0)
+        for name in ["diamond", "while_sum", "loop_bc", "nested_loops", "early_ret", "shared_tail"] {
+            let fq = dq_run(["funcs", bin.clone(), "--name", name.clone()])?
+            assert fq.status == .Code(0) && fq.stderr.is_empty()
+            let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let dec = dq_run(["decompile", bin.clone(), "--va", va.clone()])?
+            assert dec.status == .Code(0) && dec.stderr.is_empty()
+            assert !dec.stdout.contains("goto ")
+            assert !dec.stdout.contains("L_")
+            let again = dq_run(["decompile", bin.clone(), "--va", va.clone()])?
+            assert again.status == .Code(0) && again.stderr.is_empty()
+            assert again.stdout == dec.stdout
+            let dj = std.json.Cursor.new(dec.stdout)
+            assert dj.field("naming_policy")?.as_str()? == "symbol>demangled>prototype>type>vN"
+            let lines = dj.field("lines")?
+            while lines.next_elem()? is .Some(line) {
+                let prov = line.field("provenance")?.as_str()?
+                assert !prov.is_empty()
+                assert line.field("confidence")?.raw()?.len() > 0
+            }
+        }
+        let fq = dq_run(["funcs", bin.clone(), "--name", "while_sum"])?
+        let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let full = dq_run(["decompile", bin.clone(), "--va", va.clone()])?
+        let page1 = dq_run(["decompile", bin.clone(), "--va", va.clone(), "--line-limit", "3"])?
+        assert page1.status == .Code(0) && page1.stderr.is_empty()
+        assert page1.stdout.contains("\"next_line\":3")
+        assert page1.stdout.contains("\"truncated\":true")
+        let page2 = dq_run(["decompile", bin.clone(), "--va", va, "--line-start", "3", "--line-limit", "512"])?
+        assert page2.status == .Code(0) && page2.stderr.is_empty()
+        assert page2.stdout.contains("\"truncated\":false")
+        let total = std.json.Cursor.new(full.stdout).field("total_lines")?.as_u64()?
+        let count1 = std.json.Cursor.new(page1.stdout).field("lines_emitted")?.as_u64()?
+        let count2 = std.json.Cursor.new(page2.stdout).field("lines_emitted")?.as_u64()?
+        assert count1 == 3 && count1 + count2 == total
+    }
+}
+
+@tag("integration")
+test "decompiler names use demangling and stable pseudo slots without registers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-decomp-names")?
+        defer dir.close_quiet()
+        let asm = dir.join("names.s")?
+        let obj = dir.join("names.o")?
+        let source = r#".text
+.globl _Z6helperi
+.type _Z6helperi,@function
+_Z6helperi:
+    lea 1(%rdi),%eax
+    ret
+.size _Z6helperi,.-_Z6helperi
+.globl caller
+.type caller,@function
+caller:
+    jmp _Z6helperi
+.size caller,.-caller
+.globl spin
+.type spin,@function
+spin:
+    xor %eax,%eax
+.Lloop:
+    add %edi,%eax
+    dec %edi
+    jne .Lloop
+    ret
+.size spin,.-spin
+"#
+        std.sys.write_text(asm, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-c", asm, "-o", obj.clone()]
+        cc.timeout_ns = DQ_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert built.status == .Code(0)
+        let cq = dq_run(["funcs", obj.clone(), "--name", "caller"])?
+        let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let cdec = dq_run(["decompile", obj.clone(), "--va", cva])?
+        assert cdec.status == .Code(0) && cdec.stderr.is_empty()
+        assert cdec.stdout.contains("return helper();")
+        assert !cdec.stdout.contains("_Z6helperi")
+        assert !cdec.stdout.contains("reg_")
+        let sq = dq_run(["funcs", obj.clone(), "--name", "spin"])?
+        let sva = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let sdec = dq_run(["decompile", obj, "--va", sva])?
+        assert sdec.status == .Code(0) && sdec.stderr.is_empty()
+        assert sdec.stdout.contains("while (1)")
+        assert sdec.stdout.contains("u64 v0;") && sdec.stdout.contains("u64 v1;")
+        assert !sdec.stdout.contains("reg_")
+        assert !sdec.stdout.contains("v0 = v0")
+        assert !sdec.stdout.contains("tmp_")
+        let sj = std.json.Cursor.new(sdec.stdout)
+        assert sj.field("status")?.as_str()? == "complete"
+        assert sj.field("verification")?.field("failed")?.as_bool()? == false
+    }
+}
+
+@tag("integration")
+test "decompiler per-line uncertainty and self-verification downgrade status" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-decomp-verify")?
+        defer dir.close_quiet()
+        let asm = dir.join("verify.s")?
+        let obj = dir.join("verify.o")?
+        let source = r#".text
+.globl good_fn
+.type good_fn,@function
+good_fn:
+    lea 1(%rdi),%eax
+    ret
+.size good_fn,.-good_fn
+.globl bad_op
+.type bad_op,@function
+bad_op:
+    wrmsr
+    ret
+.size bad_op,.-bad_op
+.globl raw_reg
+.type raw_reg,@function
+raw_reg:
+    mov %rbx,%rax
+    ret
+.size raw_reg,.-raw_reg
+"#
+        std.sys.write_text(asm, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-c", asm, "-o", obj.clone()]
+        cc.timeout_ns = DQ_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert built.status == .Code(0)
+        let gq = dq_run(["funcs", obj.clone(), "--name", "good_fn"])?
+        let gva = std.json.Cursor.new(gq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let gdec = dq_run(["decompile", obj.clone(), "--va", gva])?
+        assert gdec.status == .Code(0) && gdec.stderr.is_empty()
+        let gj = std.json.Cursor.new(gdec.stdout)
+        assert gj.field("status")?.as_str()? == "complete"
+        assert gj.field("verification")?.field("failed")?.as_bool()? == false
+        assert gdec.stdout.contains("\"confidence\":{\"min\":1.00")
+
+        let bq = dq_run(["funcs", obj.clone(), "--name", "bad_op"])?
+        let bva = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let bdec = dq_run(["decompile", obj.clone(), "--va", bva])?
+        assert bdec.status == .Code(0) && bdec.stderr.is_empty()
+        assert bdec.stdout.contains("\"status\":\"partial\"")
+        assert bdec.stdout.contains("\"reason\":\"unsupported_instruction\"")
+        assert bdec.stdout.contains("\"provenance\":\"unlifted\"")
+        assert bdec.stdout.contains("\"confidence\":0.20")
+        let bj = std.json.Cursor.new(bdec.stdout)
+        assert bj.field("verification")?.field("failed")?.as_bool()? == true
+        assert bdec.stdout.contains("\"confidence\":{\"min\":0.20")
+
+        let rq = dq_run(["funcs", obj, "--name", "raw_reg"])?
+        let rva = std.json.Cursor.new(rq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let rdec = dq_run(["decompile", dir.join("verify.o")?, "--va", rva])?
+        assert rdec.status == .Code(0) && rdec.stderr.is_empty()
+        assert rdec.stdout.contains("\"status\":\"partial\"")
+        assert rdec.stdout.contains("\"kind\":\"uninitialized_read\"")
+        assert rdec.stdout.contains("\"reason\":\"uninitialized_read\"")
+        assert !rdec.stdout.contains("\"failed\":false")
+
+        let csrc = dir.join("known.c")?
+        let cbin = dir.join("known")?
+        let csource = r#"#include <stdio.h>
+__attribute__((noinline)) int uses_puts(const char *s) { return puts(s); }
+int main(void) { return uses_puts("x"); }
+"#
+        std.sys.write_text(csrc, csource)?
+        let cl = std.sys.command("clang")
+        cl.args = ["-O1", "-fno-inline", "-o", cbin.clone(), csrc]
+        cl.timeout_ns = DQ_TIMEOUT
+        let cbuilt = try { std.sys.Process.run_status(cl)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        assert cbuilt.status == .Code(0)
+        let uq = dq_run(["funcs", cbin.clone(), "--name", "uses_puts"])?
+        let uva = std.json.Cursor.new(uq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let udec = dq_run(["decompile", cbin, "--va", uva])?
+        assert udec.status == .Code(0) && udec.stderr.is_empty()
+        assert udec.stdout.contains("puts(rdi)")
+        assert !udec.stdout.contains("arity_mismatch")
+        assert udec.stdout.contains("\"failed\":false")
+    }
+}

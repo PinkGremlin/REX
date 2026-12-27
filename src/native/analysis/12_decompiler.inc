@@ -797,12 +797,123 @@ static int cfg_has_block(const CFG *cfg, uint64_t va)
     return 0;
 }
 
+/* Deterministic naming policy layer for decompiler identifiers.
+   Priority: symbol annotation/DWARF name, readable or demangled symbol,
+   prototype parameter name, typed pseudo-name, then a stable vN slot. */
+enum { DEC_PSEUDO_PROMOTED = 0, DEC_PSEUDO_RAW = 1, DEC_PSEUDO_KINDS = 2 };
+static int dec_pseudo_reg_slot[DEC_PSEUDO_KINDS][16];
+static int dec_pseudo_reg_count;
+static uint8_t dec_pseudo_slot_used[32];
+
+static void dec_naming_reset(void)
+{
+    for (int k = 0; k < DEC_PSEUDO_KINDS; ++k)
+        for (int i = 0; i < 16; ++i)
+            dec_pseudo_reg_slot[k][i] = -1;
+    for (int i = 0; i < 32; ++i)
+        dec_pseudo_slot_used[i] = 0;
+    dec_pseudo_reg_count = 0;
+}
+
+static void dec_put_pseudo_reg_kind(Buf *b, int canon, int kind)
+{
+    if (canon < 0 || canon >= 16 || kind < 0 || kind >= DEC_PSEUDO_KINDS) {
+        buf_lit(b, "v0");
+        return;
+    }
+    int slot = dec_pseudo_reg_slot[kind][canon];
+    if (slot < 0) {
+        slot = dec_pseudo_reg_count < 32 ? dec_pseudo_reg_count++ : 31;
+        dec_pseudo_reg_slot[kind][canon] = slot;
+    }
+    dec_pseudo_slot_used[slot] = 1;
+    buf_ch(b, 'v');
+    buf_dec(b, (uint64_t)slot);
+}
+
+static void dec_put_pseudo_reg(Buf *b, int canon)
+{
+    dec_put_pseudo_reg_kind(b, canon, DEC_PSEUDO_RAW);
+}
+
+static int dec_name_looks_mangled(const uint8_t *nm, size_t nl)
+{
+    if (!nm || !nl)
+        return 0;
+    if (nm[0] == '?')
+        return 1;
+    if (nl >= 2 && nm[0] == '_' && (nm[1] == 'Z' || nm[1] == 'R'))
+        return 1;
+    if (nl >= 3 && nm[0] == '_' && nm[1] == '_' && nm[2] == 'R')
+        return 1;
+    return 0;
+}
+
+/* Emit a stable C identifier for a target symbol. Mangled names are
+   demangled into a deterministic identifier when possible; otherwise the
+   original symbol text is preserved. */
+static void dec_emit_ident_name(Buf *b, const uint8_t *nm, size_t nl)
+{
+    if (!nm || !nl) {
+        buf_lit(b, "sub_unknown");
+        return;
+    }
+    if (dec_name_looks_mangled(nm, nl)) {
+        Buf dm = {0};
+        if (demangle_symbol(nm, nl, &dm) && dm.len) {
+            char out[200];
+            size_t n = 0;
+            int last_us = 0;
+            for (size_t i = 0; i < dm.len && n + 2 < sizeof out; ++i) {
+                unsigned char c = dm.data[i];
+                if (c == '(')
+                    break;
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')) {
+                    out[n++] = (char)c;
+                    last_us = 0;
+                } else if (c == ':' || c == '<' || c == '>' || c == ','
+                           || c == ' ' || c == '&' || c == '*' || c == '~'
+                           || c == '$' || c == '.') {
+                    if (!last_us && n > 0) {
+                        out[n++] = '_';
+                        last_us = 1;
+                    }
+                } else if (c == '_') {
+                    out[n++] = '_';
+                    last_us = 1;
+                }
+            }
+            while (n > 0 && out[n - 1] == '_')
+                n--;
+            if (n > 0) {
+                if (out[0] >= '0' && out[0] <= '9') {
+                    memmove(out + 1, out, n);
+                    out[0] = '_';
+                    n++;
+                }
+                out[n] = 0;
+                buf_put(b, (const uint8_t *)out, n);
+                free(dm.data);
+                return;
+            }
+        }
+        free(dm.data);
+    }
+    buf_put(b, nm, nl);
+}
+
 static void dec_put_name(Buf *b, uint64_t target)
 {
     const uint8_t *nm = NULL;
     size_t nl = 0;
     if (find_name_for_target(target, &nm, &nl) && nl > 0) {
-        buf_put(b, nm, nl);
+        dec_emit_ident_name(b, nm, nl);
+        return;
+    }
+    char ann[128];
+    if (note_c_name_for_va(target, ann, sizeof ann) && ann[0]) {
+        buf_lit(b, ann);
         return;
     }
     buf_lit(b, "sub_");
@@ -1838,17 +1949,26 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
     case DEX_REG:
         if (cx && cx->live_unknown_values < 1000000u)
             cx->live_unknown_values++;
-        dec_put_reg_width(out, n->reg, n->width);
-        break;
-    case DEX_PREG:
-        buf_lit(out, "reg_");
-        buf_lit(out, dec_canon_reg_names[n->reg & 15]);
-        break;
-    case DEX_ARG:
-        if (n->text && n->text_len)
-            buf_put(out, n->text, n->text_len);
+        if (n->reg < 16 && (dec_signature_param_mask & (1u << n->reg)))
+            dec_put_reg_width(out, n->reg, n->width);
+        else if (n->reg < 16)
+            dec_put_pseudo_reg(out, n->reg);
         else
             dec_put_reg_width(out, n->reg, n->width);
+        break;
+    case DEX_PREG:
+        dec_put_pseudo_reg_kind(out, n->reg & 15, DEC_PSEUDO_PROMOTED);
+        break;
+    case DEX_ARG:
+        if (n->arg_reg < 16
+            && !(dec_signature_param_mask & (1u << n->arg_reg))
+            && !dec_alias_name[n->arg_reg]) {
+            dec_put_pseudo_reg(out, n->arg_reg);
+        } else if (n->text && n->text_len) {
+            buf_put(out, n->text, n->text_len);
+        } else {
+            dec_put_reg_width(out, n->reg, n->width);
+        }
         break;
     case DEX_LOCAL: {
         int base_slot = -1;
@@ -1878,12 +1998,16 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
     case DEX_CANARY:
         buf_lit(out, "__readfsqword(0x28)");
         break;
-    case DEX_JOIN:
+    case DEX_JOIN: {
+        int jidx = -1;
+        if (cx) {
+            for (uint16_t ji = 0; ji < cx->njoins; ++ji)
+                if (cx->joins[ji].node == id) { jidx = (int)ji; break; }
+        }
         buf_lit(out, "join_");
-        buf_hex(out, (uint64_t)n->imm);
-        buf_ch(out, '_');
-        dec_put_reg_width(out, n->reg, 64);
+        buf_dec(out, (uint64_t)(jidx >= 0 ? jidx : 0));
         break;
+    }
     case DEX_FREG:
         if (n->reg < 16 && dec_xmm_used[n->reg] < (n->width == 32 ? 32 : 64))
             dec_xmm_used[n->reg] = n->width == 32 ? 32 : 64;
@@ -1978,7 +2102,7 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
                 const uint8_t *fnm = NULL;
                 size_t fnl = 0;
                 if (find_name_for_target(addr, &fnm, &fnl) && fnl) {
-                    buf_put(out, fnm, fnl);
+                    dec_emit_ident_name(out, fnm, fnl);
                 } else {
                     buf_hex(out, addr);
                 }
@@ -2075,7 +2199,7 @@ static void dec_expr_emit_prec(DecCtx *cx, Buf *out, uint16_t id, int prec,
 static void dec_call_emit(DecCtx *cx, Buf *out, const DecNode *n, int depth)
 {
     if (n->text && n->text_len) {
-        buf_put(out, n->text, n->text_len);
+        dec_emit_ident_name(out, (const uint8_t *)n->text, n->text_len);
     } else if (n->a) {
         buf_lit(out, "(*");
         dec_expr_emit_prec(cx, out, n->a, 0, depth + 1);
@@ -3493,8 +3617,10 @@ static void dec_emit_lvalue(DecCtx *cx, const DecState *s, Buf *out,
 {
     if (op->type == X86_OP_REG) {
         int c = reg_canon_idx(op->reg);
-        if (c >= 0)
+        if (c >= 0 && (dec_signature_param_mask & (1u << c)))
             dec_put_reg_width(out, c, width_bits ? width_bits : 64);
+        else if (c >= 0)
+            dec_put_pseudo_reg(out, c);
         else
             buf_lit(out, "?");
         return;
@@ -3854,12 +3980,16 @@ static void dec_put_return(Buf *line, DecCtx *cx, const DecState *s)
     } else if (dec_ret_type[0] && strcmp(dec_ret_type, "void") != 0) {
         buf_lit(line, " (");
         buf_lit(line, dec_ret_type);
-        buf_lit(line, ")rax;");
+        buf_lit(line, ")");
+        dec_put_pseudo_reg(line, 0);
+        buf_ch(line, ';');
     } else if ((dec_ret_type[0] && !strcmp(dec_ret_type, "void"))
                || !(cx && (cx->def_mask & 1u))) {
         buf_ch(line, ';');
     } else {
-        buf_lit(line, " rax;");
+        buf_ch(line, ' ');
+        dec_put_pseudo_reg(line, 0);
+        buf_ch(line, ';');
     }
 }
 
@@ -6685,6 +6815,7 @@ static int dec_block_is_return_tail(const CFG *cfg, int bi, int depth)
     int tbi = dec_block_index(cfg, b->succ_va[0]);
     if (tbi < 0 || tbi == bi)
         return 0;
+    int saw_work = 0;
     for (uint32_t k = 0; k < b->insn_count; ++k) {
         const RInsn *ri = &cfg->insns[b->first_insn + k];
         const char *mn = ri->mnemonic;
@@ -6694,6 +6825,8 @@ static int dec_block_is_return_tail(const CFG *cfg, int bi, int depth)
         if ((!strcmp(mn, "add") || !strcmp(mn, "sub"))
             && strstr(ri->operands, "rsp"))
             continue;
+        if (!strcmp(mn, "jmp") && k + 1 == b->insn_count && !saw_work)
+            continue; /* empty trampoline block coalesces into its target */
         if (!strcmp(mn, "mov") || !strcmp(mn, "movabs")
             || !strcmp(mn, "lea") || !strcmp(mn, "movzx")
             || !strcmp(mn, "movsx") || !strcmp(mn, "movsxd")) {
@@ -6710,11 +6843,14 @@ static int dec_block_is_return_tail(const CFG *cfg, int bi, int depth)
                         || (dl == 2 && !strncmp(d, "al", 2));
             if (!dest_ret)
                 return 0;
+            saw_work = 1;
             continue;
         }
         if ((!strcmp(mn, "xor") || !strcmp(mn, "sub"))
-            && !strcmp(ri->operands, "eax, eax"))
+            && !strcmp(ri->operands, "eax, eax")) {
+            saw_work = 1;
             continue;
+        }
         return 0;
     }
     return dec_block_is_return_tail(cfg, tbi, depth + 1);
@@ -7613,6 +7749,14 @@ typedef struct {
     uint8_t *guard_trap;
     uint8_t *ret_only;
     uint8_t *ret_split;
+    uint32_t *bfs_seen;
+    uint32_t bfs_gen;
+    int *bfs_stack;
+    uint32_t *search_mark_a;
+    uint32_t *search_mark_b;
+    uint16_t *search_dist_a;
+    uint16_t *search_dist_b;
+    uint32_t search_gen;
 } StructInfo;
 
 static int si_bit(const uint64_t *bits, int idx)
@@ -7685,6 +7829,12 @@ static void dec_struct_free(StructInfo *si)
     free(si->guard_trap);
     free(si->ret_only);
     free(si->ret_split);
+    free(si->bfs_seen);
+    free(si->bfs_stack);
+    free(si->search_mark_a);
+    free(si->search_mark_b);
+    free(si->search_dist_a);
+    free(si->search_dist_b);
     memset(si, 0, sizeof *si);
 }
 
@@ -7814,13 +7964,22 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
     si->guard_trap = calloc((size_t)n, 1);
     si->ret_only = calloc((size_t)n, 1);
     si->ret_split = calloc((size_t)n, 1);
+    si->bfs_seen = calloc((size_t)n, sizeof *si->bfs_seen);
+    si->bfs_stack = malloc((size_t)n * sizeof *si->bfs_stack);
+    si->search_mark_a = calloc((size_t)n, sizeof *si->search_mark_a);
+    si->search_mark_b = calloc((size_t)n, sizeof *si->search_mark_b);
+    si->search_dist_a = malloc((size_t)n * sizeof *si->search_dist_a);
+    si->search_dist_b = malloc((size_t)n * sizeof *si->search_dist_b);
     int *eu = NULL, *ev = NULL;
     size_t ne = 0, cape = 0;
     if (!si->adj_start || !si->pred_start || !si->idom || !si->ipdom
         || !si->reachable || !si->can_exit || !si->exit_edge || !si->visited
         || !si->loop_header || !si->cond_true || !si->cond_false || !si->jump_to
         || !si->fall_to || !si->switch_jt || !si->cond_true_ext || !si->jump_ext
-        || !si->dom || !si->pdom || !si->guard_trap || !si->ret_only || !si->ret_split)
+        || !si->dom || !si->pdom || !si->guard_trap || !si->ret_only || !si->ret_split
+        || !si->bfs_seen || !si->bfs_stack
+        || !si->search_mark_a || !si->search_mark_b
+        || !si->search_dist_a || !si->search_dist_b)
         goto fail;
     for (int i = 0; i < n; ++i) {
         si->guard_trap[i] = (uint8_t)dec_block_is_abi_trap(cfg, i);
@@ -7888,6 +8047,7 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
             }
             if (v >= 0 && (k == 1 || k == 2) && dec_skip_ret_edge(cfg, (size_t)i, v)) {
                 si->ret_split[v] = 1;
+                si->exit_edge[i] = 1;
                 continue;
             }
             if (v >= 0) {
@@ -8358,6 +8518,199 @@ static int dec_struct_emit_switch(StructInfo *si, int b, const DecBlockRender *b
     return merge;
 }
 
+static int dec_struct_is_latch(const StructInfo *si, int x, int loop_hdr)
+{
+    if (!si || x < 0 || x >= si->n || loop_hdr < 0)
+        return 0;
+    for (int e = si->adj_start[x]; e < si->adj_start[x + 1]; ++e)
+        if (si->adj_items[e] == loop_hdr)
+            return 1;
+    return 0;
+}
+
+/* Bounded reachability restricted to the current loop region. Uses a
+   generation-stamped scratch array so repeated queries stay O(region edges)
+   without per-query allocation. */
+static int dec_struct_can_reach(StructInfo *si, int from, int to,
+                                const uint64_t *loop_set, int loop_hdr)
+{
+    if (!si || from < 0 || to < 0 || from >= si->n || to >= si->n)
+        return 0;
+    if (from == to)
+        return 1;
+    if (!si->bfs_seen || !si->bfs_stack)
+        return 0;
+    uint32_t gen = ++si->bfs_gen;
+    if (gen == 0) {
+        memset(si->bfs_seen, 0, (size_t)si->n * sizeof *si->bfs_seen);
+        gen = ++si->bfs_gen;
+    }
+    int sp = 0;
+    si->bfs_seen[from] = gen;
+    si->bfs_stack[sp++] = from;
+    int steps = 0;
+    while (sp > 0 && steps++ < si->n * 2) {
+        int u = si->bfs_stack[--sp];
+        for (int e = si->adj_start[u]; e < si->adj_start[u + 1]; ++e) {
+            int v = si->adj_items[e];
+            if (v < 0 || v >= si->n || si->bfs_seen[v] == gen)
+                continue;
+            if (v == to)
+                return 1;
+            if (loop_set && loop_hdr >= 0) {
+                if (!si_bit(loop_set, v))
+                    continue;
+            }
+            si->bfs_seen[v] = gen;
+            if (sp < si->n)
+                si->bfs_stack[sp++] = v;
+        }
+    }
+    return 0;
+}
+
+/* Follow a unique-successor chain from one arm looking for a shared exit
+   reachable from the opposite arm. This coalesces tails when one path exits
+   early and the other loops/breaks into the same continuation. */
+static int dec_struct_merge_from_arm(StructInfo *si, int b, int arm, int other,
+                                     int stop, const uint64_t *loop_set,
+                                     int loop_hdr)
+{
+    int c = arm;
+    for (int depth = 0; depth < si->n && c >= 0; ++depth) {
+        if (c != b && !si->loop_header[c] && !si->ret_only[c]) {
+            int is_stop = stop >= 0 && c == stop;
+            if ((is_stop || dec_struct_can_reach(si, other, c, loop_set, loop_hdr))
+                && (is_stop || !dec_struct_can_reach(si, c, b, NULL, -1)))
+                return c;
+        }
+        if (stop >= 0 && c == stop)
+            break;
+        const RBlock *cb = &si->cfg->blocks[c];
+        if (cb->succ_count != 1 || cb->unresolved_indirect
+            || (cb->succ_kind[0] != 1 && cb->succ_kind[0] != 3))
+            break;
+        int nxt = dec_block_index(si->cfg, cb->succ_va[0]);
+        if (nxt < 0 || nxt == c || nxt == b)
+            break;
+        c = nxt;
+    }
+    return -1;
+}
+
+/* Nearest common reachable non-return successor for a diamond whose paths
+   exit early before reconverging. Used outside loops; loop regions handle
+   shared suffix/latch candidates in dec_struct_branch_merge first. */
+static int dec_struct_common_successor(StructInfo *si, int b, int t, int f,
+                                       int loop_hdr)
+{
+    if (!si || loop_hdr >= 0 || t < 0 || f < 0)
+        return -1;
+    if (!si->search_mark_a || !si->search_mark_b
+        || !si->search_dist_a || !si->search_dist_b || !si->bfs_stack)
+        return -1;
+    uint32_t gen = ++si->search_gen;
+    if (gen > 0x7fffffffu) {
+        memset(si->search_mark_a, 0, (size_t)si->n * sizeof *si->search_mark_a);
+        memset(si->search_mark_b, 0, (size_t)si->n * sizeof *si->search_mark_b);
+        si->search_gen = 2;
+        gen = 1;
+    }
+    uint32_t ga = gen * 2u;
+    uint32_t gb = gen * 2u + 1u;
+    int sp = 0;
+    si->search_mark_a[t] = ga;
+    si->search_dist_a[t] = 0;
+    si->bfs_stack[sp++] = t;
+    for (int qh = 0; qh < sp && qh < si->n; ++qh) {
+        int u = si->bfs_stack[qh];
+        uint16_t nd = (uint16_t)(si->search_dist_a[u] + 1);
+        for (int e = si->adj_start[u]; e < si->adj_start[u + 1]; ++e) {
+            int v = si->adj_items[e];
+            if (v < 0 || v >= si->n || si->search_mark_a[v] == ga)
+                continue;
+            si->search_mark_a[v] = ga;
+            si->search_dist_a[v] = nd;
+            if (sp < si->n)
+                si->bfs_stack[sp++] = v;
+        }
+    }
+    sp = 0;
+    si->search_mark_b[f] = gb;
+    si->search_dist_b[f] = 0;
+    si->bfs_stack[sp++] = f;
+    int best = -1, best_score = 0;
+    for (int qh = 0; qh < sp && qh < si->n; ++qh) {
+        int u = si->bfs_stack[qh];
+        if (u != b && u != t && u != f
+            && !si->ret_only[u] && !si->guard_trap[u] && !si->loop_header[u]
+            && si->search_mark_a[u] == ga) {
+            int score = (int)si->search_dist_a[u] + (int)si->search_dist_b[u];
+            if (best < 0 || score < best_score || (score == best_score && u < best)) {
+                best = u;
+                best_score = score;
+            }
+        }
+        uint16_t nd = (uint16_t)(si->search_dist_b[u] + 1);
+        for (int e = si->adj_start[u]; e < si->adj_start[u + 1]; ++e) {
+            int v = si->adj_items[e];
+            if (v < 0 || v >= si->n || si->search_mark_b[v] == gb)
+                continue;
+            si->search_mark_b[v] = gb;
+            si->search_dist_b[v] = nd;
+            if (sp < si->n)
+                si->bfs_stack[sp++] = v;
+        }
+    }
+    if (best >= 0 && dec_struct_can_reach(si, best, b, NULL, -1))
+        return -1;
+    return best;
+}
+
+/* Select the region merge for a conditional branch. Postdominators handle
+   ordinary diamonds; inside a loop, a continuation/latch block reachable
+   from the opposite arm is also a valid merge and avoids emitting a shared
+   loop suffix inside the first arm followed by a goto from the second. When
+   early returns make postdominators unavailable, a shared successor chain
+   from either arm coalesces the common exit. */
+static int dec_struct_branch_merge(StructInfo *si, int b, int t, int f,
+                                   int stop, int loop_hdr,
+                                   const uint64_t *loop_set)
+{
+    int merge = si->ipdom[b];
+    if (merge == b)
+        merge = -1;
+    if (loop_hdr >= 0 && loop_set) {
+        int merge_ok = merge >= 0 && merge != loop_hdr
+                    && si_bit(loop_set, merge);
+        if (!merge_ok) {
+            int t_in = t >= 0 && si_bit(loop_set, t);
+            int f_in = f >= 0 && si_bit(loop_set, f);
+            if (t_in && t != loop_hdr && f_in && f >= 0
+                && dec_struct_is_latch(si, t, loop_hdr)
+                && dec_struct_can_reach(si, f, t, loop_set, loop_hdr)) {
+                merge = t;
+            } else if (f_in && f != loop_hdr && t_in && t >= 0
+                       && dec_struct_is_latch(si, f, loop_hdr)
+                       && dec_struct_can_reach(si, t, f, loop_set, loop_hdr)) {
+                merge = f;
+            }
+        }
+    }
+    if (merge < 0 && t >= 0 && f >= 0) {
+        int cand = dec_struct_merge_from_arm(si, b, t, f, stop,
+                                             loop_set, loop_hdr);
+        if (cand < 0)
+            cand = dec_struct_merge_from_arm(si, b, f, t, stop,
+                                             loop_set, loop_hdr);
+        if (cand < 0)
+            cand = dec_struct_common_successor(si, b, t, f, loop_hdr);
+        if (cand >= 0)
+            merge = cand;
+    }
+    return merge;
+}
+
 static int dec_struct_emit_loop(StructInfo *si, int h)
 {
     uint64_t *set = calloc((size_t)si->words, sizeof *set);
@@ -8541,9 +8894,7 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 b = next;
                 continue;
             }
-            int merge = si->ipdom[b];
-            if (merge == b)
-                merge = -1;
+            int merge = dec_struct_branch_merge(si, b, t, f, stop, loop_hdr, loop_set);
             const DecJoin *branch_join = NULL;
             if (si->dcx) {
                 for (uint16_t j = 0; j < si->dcx->njoins; ++j) {
@@ -8721,7 +9072,7 @@ static void dec_block_hint(const CFG *cfg, uint64_t va, Buf *out)
                     const uint8_t *nm = NULL;
                     size_t nl = 0;
                     if (find_name_for_target(tgt, &nm, &nl) && nl) {
-                        buf_put(out, nm, nl);
+                        dec_emit_ident_name(out, nm, nl);
                     } else {
                         dec_put_name(out, tgt);
                     }
@@ -9140,30 +9491,12 @@ static void dec_prepend_local_decls(DecCtx *cx)
         l->text = nt;
     }
     dec_collect_register_decls(&extra, &nextra, &capextra);
-    for (int c = 0; c < 16; ++c) {
-        if (!(cx->promoted & (1u << c)))
-            continue;
-        char rname[24];
-        snprintf(rname, sizeof rname, "reg_%s", dec_canon_reg_names[c]);
-        int seen = 0;
-        for (size_t li = 0; li < s_nlines && !seen; ++li) {
-            const char *t = s_lines[li].text;
-            if (!t || s_lines[li].is_label)
-                continue;
-            for (size_t k = 0; t[k]; ++k) {
-                if (!strncmp(t + k, rname, strlen(rname))
-                    && (k == 0 || !dec_is_ident_char((unsigned char)t[k - 1]))
-                    && !dec_is_ident_char((unsigned char)t[k + strlen(rname)])) {
-                    seen = 1;
-                    break;
-                }
-            }
-        }
-        if (!seen)
+    for (int slot = 0; slot < dec_pseudo_reg_count; ++slot) {
+        if (!dec_pseudo_slot_used[slot])
             continue;
         Buf decl = {0};
-        buf_lit(&decl, "u64 ");
-        buf_lit(&decl, rname);
+        buf_lit(&decl, "u64 v");
+        buf_dec(&decl, (uint64_t)slot);
         buf_lit(&decl, ";");
         buf_ch(&decl, 0);
         if (decl.failed)
@@ -9451,6 +9784,12 @@ static int dec_structure_function(const CFG *cfg, uint64_t func_start, DecCtx *d
     if (dcx && dcx->promoted) {
         for (int c = 0; c < 16; ++c) {
             if (!(dcx->promoted & (1u << c)) || !dcx->preg_init[c])
+                continue;
+            const DecNode *init = &dcx->nodes[dcx->preg_init[c]];
+            if ((init->kind == DEX_REG || init->kind == DEX_ARG)
+                && init->reg < 16
+                && !(dec_signature_param_mask & (1u << init->reg))
+                && !dec_alias_name[init->reg])
                 continue;
             Buf line = {0};
             dec_expr_emit_prec(dcx, &line, dcx->preg[c], 0, 0);
@@ -9836,26 +10175,132 @@ static void dec_put_json_evidence(Buf *out, const char *kind, uint64_t at,
     buf_ch(out, '}');
 }
 
-static void dec_line_provenance(const SDecLine *sl, const char **prov,
-                                unsigned *permille)
+typedef struct {
+    uint16_t conf;
+    uint8_t status;
+    uint8_t has;
+} DecUncRow;
+
+/* CFG instructions are stored in block-decode order, not global VA order,
+   while blocks are sorted by address before decompilation. Resolve a line VA
+   through the containing block and its ordered instruction slice. */
+static int dec_cfg_insn_index_at(const CFG *cfg, uint64_t va)
+{
+    if (!cfg || !cfg->ninsns || !cfg->nblocks || !va)
+        return -1;
+    size_t lo = 0, hi = cfg->nblocks;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cfg->blocks[mid].start <= va)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (!lo)
+        return -1;
+    const RBlock *b = &cfg->blocks[lo - 1];
+    if (va < b->start || va >= b->end || !b->insn_count
+        || b->first_insn >= cfg->ninsns)
+        return -1;
+    size_t ilo = 0, ihi = b->insn_count;
+    if (b->first_insn + ihi > cfg->ninsns)
+        ihi = cfg->ninsns - b->first_insn;
+    while (ilo < ihi) {
+        size_t mid = ilo + (ihi - ilo) / 2;
+        if (cfg->insns[b->first_insn + mid].va < va)
+            ilo = mid + 1;
+        else
+            ihi = mid;
+    }
+    if (ilo < ihi && cfg->insns[b->first_insn + ilo].va == va)
+        return (int)(b->first_insn + ilo);
+    return -1;
+}
+
+static DecUncRow *dec_build_unc_map(const CFG *cfg, const IRResult *ir)
+{
+    if (!cfg || !cfg->ninsns || !ir)
+        return NULL;
+    DecUncRow *map = malloc(cfg->ninsns * sizeof *map);
+    if (!map)
+        return NULL;
+    for (size_t i = 0; i < cfg->ninsns; ++i) {
+        map[i].conf = 1000;
+        map[i].status = IR_LIFT_FULL;
+        map[i].has = 0;
+    }
+    for (size_t i = 0; i < ir->nrows; ++i) {
+        const IRRow *row = &ir->rows[i];
+        if (row->insn_idx >= cfg->ninsns)
+            continue;
+        map[row->insn_idx].conf = row->node_confidence;
+        map[row->insn_idx].status = row->lift_status;
+        map[row->insn_idx].has = 1;
+    }
+    return map;
+}
+
+static void dec_line_provenance(const SDecLine *sl, const CFG *cfg,
+                                const DecUncRow *unc, const DecCtx *cx,
+                                const char **prov, unsigned *permille)
 {
     const char *t = sl->text ? sl->text : "";
+    unsigned conf = 1000;
+    const char *p = "lifted";
     if (!strncmp(t, "/* unsupported:", 15)) {
-        *prov = "unlifted";
-        *permille = 200;
+        p = "unlifted";
+        conf = 200;
     } else if (sl->is_goto) {
-        *prov = "heuristic";
-        *permille = 550;
+        p = "heuristic";
+        conf = 550;
     } else if (sl->synthetic) {
-        *prov = "synthetic";
-        *permille = 750;
+        p = "synthetic";
+        conf = 750;
+    } else if (!strncmp(t, "/* undecodable */", 17)) {
+        p = "unlifted";
+        conf = 100;
+    } else if (strstr(t, "goto *(")) {
+        p = "heuristic";
+        conf = 450;
+    } else if (strstr(t, "flags_")) {
+        p = "heuristic";
+        conf = 500;
     } else if (strstr(t, "/* inferred")) {
-        *prov = "inferred";
-        *permille = 700;
-    } else {
-        *prov = "lifted";
-        *permille = 1000;
+        p = "inferred";
+        conf = 700;
     }
+    if (!sl->synthetic && sl->va && cfg && unc) {
+        int idx = dec_cfg_insn_index_at(cfg, sl->va);
+        if (idx >= 0 && unc[idx].has) {
+            if (unc[idx].status == IR_LIFT_UNSUPPORTED) {
+                if (conf > 200) { p = "unlifted"; conf = 200; }
+            } else if (unc[idx].status == IR_LIFT_PARTIAL) {
+                unsigned c = unc[idx].conf ? unc[idx].conf : 700;
+                if (c < conf) conf = c;
+                if (!strcmp(p, "lifted"))
+                    p = "inferred";
+            } else if (unc[idx].conf < conf) {
+                conf = unc[idx].conf;
+                if (conf < 900 && !strcmp(p, "lifted"))
+                    p = "inferred";
+            }
+        }
+        if (cx) {
+            for (size_t pi = 0; pi < cx->npartials; ++pi) {
+                const DecPartial *pp = &cx->partials[pi];
+                if (pp->at != sl->va || pp->at == cx->func_addr)
+                    continue;
+                if (conf > 850) {
+                    conf = 850;
+                    if (!strcmp(p, "lifted"))
+                        p = "inferred";
+                }
+            }
+        }
+    }
+    if (conf > 1000) conf = 1000;
+    *prov = p;
+    *permille = conf;
 }
 
 static void dec_verify_add(DecVerify *v, const char *kind, uint64_t at,
@@ -9863,10 +10308,473 @@ static void dec_verify_add(DecVerify *v, const char *kind, uint64_t at,
 {
     if (!v || v->n >= DEC_MAX_VERIFY)
         return;
+    for (size_t i = 0; i < v->n; ++i) {
+        if (v->items[i].at == at && !strcmp(v->items[i].kind, kind)
+            && !strcmp(v->items[i].detail, detail ? detail : ""))
+            return;
+    }
     DecVerifyFail *f = &v->items[v->n++];
     f->kind = kind;
     f->at = at;
     snprintf(f->detail, sizeof f->detail, "%s", detail ? detail : "");
+}
+
+static int dec_verify_ident_char(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '_';
+}
+
+static int dec_verify_parse_uint(const char *s, size_t len, size_t *pos,
+                                 uint64_t *out)
+{
+    size_t i = *pos;
+    while (i < len && (s[i] == ' ' || s[i] == '\t'))
+        i++;
+    if (i < len && s[i] == '(')
+        i++;
+    while (i < len && (s[i] == ' ' || s[i] == '\t'))
+        i++;
+    uint64_t v = 0;
+    int any = 0;
+    if (i + 1 < len && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+        i += 2;
+        while (i < len) {
+            int d;
+            if (s[i] >= '0' && s[i] <= '9') d = s[i] - '0';
+            else if (s[i] >= 'a' && s[i] <= 'f') d = s[i] - 'a' + 10;
+            else if (s[i] >= 'A' && s[i] <= 'F') d = s[i] - 'A' + 10;
+            else break;
+            v = (v << 4) | (uint64_t)d;
+            any = 1;
+            i++;
+        }
+    } else {
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            v = v * 10 + (uint64_t)(s[i] - '0');
+            any = 1;
+            i++;
+        }
+    }
+    if (!any)
+        return 0;
+    while (i < len && (s[i] == 'u' || s[i] == 'U' || s[i] == 'l' || s[i] == 'L'))
+        i++;
+    *pos = i;
+    *out = v;
+    return 1;
+}
+
+static int dec_verify_count_args(const char *s, size_t len, size_t open_pos,
+                                 int *argc)
+{
+    if (open_pos >= len || s[open_pos] != '(')
+        return 0;
+    int depth = 0;
+    int count = 1;
+    int content = 0;
+    int in_str = 0, esc = 0;
+    for (size_t i = open_pos; i < len; ++i) {
+        char c = s[i];
+        if (in_str) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+            content = 1;
+            continue;
+        }
+        if (c == '"') { in_str = 1; content = 1; continue; }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            const char *end = strstr(s + i + 2, "*/");
+            if (!end) break;
+            i = (size_t)(end - s) + 1;
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+            if (depth > 1) content = 1;
+        } else if (c == ')') {
+            depth--;
+            if (depth == 0) {
+                *argc = content ? count : 0;
+                return 1;
+            }
+        } else if (c == ',' && depth == 1) {
+            count++;
+        } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            content = 1;
+        }
+    }
+    return 0;
+}
+
+static int dec_verify_keyword(const char *name, size_t len)
+{
+    static const char *const kw[] = {
+        "if", "else", "while", "for", "switch", "return", "sizeof", "case",
+        "do", "goto", "break", "continue", "default", "void", "u8", "u16",
+        "u32", "u64", "i8", "i16", "i32", "i64", "int", "char", "short",
+        "long", "unsigned", "signed", "static", "extern", "const", "volatile",
+    };
+    for (size_t i = 0; i < sizeof kw / sizeof kw[0]; ++i)
+        if (strlen(kw[i]) == len && !strncmp(kw[i], name, len))
+            return 1;
+    return 0;
+}
+
+static void dec_verify_line_checks(DecVerify *v, const SDecLine *sl)
+{
+    const char *t = sl && sl->text ? sl->text : "";
+    size_t len = strlen(t);
+    /* Impossible comparisons against a width-truncated unsigned cast. */
+    for (size_t i = 0; i < len; ++i) {
+        if (t[i] == '"') {
+            i++;
+            while (i < len && t[i] != '"') {
+                if (t[i] == '\\' && i + 1 < len) i++;
+                i++;
+            }
+            continue;
+        }
+        if (t[i] == '/' && i + 1 < len && t[i + 1] == '*') {
+            const char *end = strstr(t + i + 2, "*/");
+            if (!end) break;
+            i = (size_t)(end - t) + 1;
+            continue;
+        }
+        if (t[i] != '(')
+            continue;
+        unsigned maxv = 0;
+        size_t clen = 0;
+        if (!strncmp(t + i, "(u32)", 5)) { maxv = 0xffffffffu; clen = 5; }
+        else if (!strncmp(t + i, "(u16)", 5)) { maxv = 0xffffu; clen = 5; }
+        else if (!strncmp(t + i, "(u8)", 4)) { maxv = 0xffu; clen = 4; }
+        if (!clen) continue;
+        size_t k = i + clen;
+        while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+        if (k < len && t[k] == '(') {
+            int depth = 1;
+            k++;
+            while (k < len && depth > 0) {
+                if (t[k] == '(') depth++;
+                else if (t[k] == ')') depth--;
+                k++;
+            }
+        } else {
+            while (k < len && dec_verify_ident_char((unsigned char)t[k])) k++;
+        }
+        while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+        int op = 0; /* 1 ==, 2 !=, 3 >, 4 >= */
+        if (k + 1 < len && t[k] == '=' && t[k + 1] == '=') { op = 1; k += 2; }
+        else if (k + 1 < len && t[k] == '!' && t[k + 1] == '=') { op = 2; k += 2; }
+        else if (k + 1 < len && t[k] == '>' && t[k + 1] == '=') { op = 4; k += 2; }
+        else if (k < len && t[k] == '>') { op = 3; k++; }
+        if (!op) continue;
+        uint64_t val = 0;
+        size_t pos = k;
+        if (!dec_verify_parse_uint(t, len, &pos, &val))
+            continue;
+        int bad = 0;
+        if ((op == 1 || op == 2) && val > maxv) bad = 1;
+        else if (op == 3 && val >= maxv) bad = 1;
+        else if (op == 4 && val > maxv) bad = 1;
+        if (bad) {
+            char d[96];
+            snprintf(d, sizeof d,
+                     "constant 0x%llx exceeds cast width 0x%x",
+                     (unsigned long long)val, maxv);
+            dec_verify_add(v, "impossible_comparison", sl->va, d);
+        }
+    }
+    /* Arity mismatches against known prototypes/import tables. */
+    for (size_t i = 0; i < len; ) {
+        char c = t[i];
+        if (c == '"') {
+            i++;
+            while (i < len && t[i] != '"') {
+                if (t[i] == '\\' && i + 1 < len) i++;
+                i++;
+            }
+            if (i < len) i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && t[i + 1] == '*') {
+            const char *end = strstr(t + i + 2, "*/");
+            if (!end) break;
+            i = (size_t)(end - t) + 2;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) {
+            i++;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < len && dec_verify_ident_char((unsigned char)t[j]))
+            j++;
+        size_t nlen = j - i;
+        if (i > 0 && (dec_verify_ident_char((unsigned char)t[i - 1])
+                      || t[i - 1] == '.'))
+            { i = j; continue; }
+        size_t k = j;
+        while (k < len && (t[k] == ' ' || t[k] == '\t')) k++;
+        if (k < len && t[k] == '(' && nlen < 120
+            && !dec_verify_keyword(t + i, nlen)) {
+            char name[128];
+            memcpy(name, t + i, nlen);
+            name[nlen] = 0;
+            int max_only = 0;
+            int ar = dec_known_arity((const uint8_t *)name, nlen, &max_only);
+            if (ar >= 0) {
+                int argc = 0;
+                if (dec_verify_count_args(t, len, k, &argc)) {
+                    if ((max_only && argc < ar) || (!max_only && argc != ar)) {
+                        char d[110];
+                        if (max_only)
+                            snprintf(d, sizeof d,
+                                     "call %s has %d args, prototype expects at least %d",
+                                     name, argc, ar);
+                        else
+                            snprintf(d, sizeof d,
+                                     "call %s has %d args, prototype expects %d",
+                                     name, argc, ar);
+                        dec_verify_add(v, "arity_mismatch", sl->va, d);
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+static int dec_verify_reachable_map(const CFG *cfg, int start, uint8_t *seen)
+{
+    if (!cfg || start < 0 || (size_t)start >= cfg->nblocks || !seen)
+        return 0;
+    int *queue = malloc(cfg->nblocks * sizeof *queue);
+    if (!queue)
+        return 0;
+    size_t qh = 0, qt = 0;
+    seen[start] = 1;
+    queue[qt++] = start;
+    while (qh < qt) {
+        int u = (int)queue[qh++];
+        int succ[260];
+        int ns = dec_block_succs(cfg, (size_t)u, succ, 260);
+        for (int k = 0; k < ns; ++k) {
+            int s = succ[k];
+            if (s < 0 || (size_t)s >= cfg->nblocks || seen[s])
+                continue;
+            seen[s] = 1;
+            queue[qt++] = s;
+        }
+    }
+    free(queue);
+    return 1;
+}
+
+static int dec_verify_line_has_ident(const char *t, const char *name, size_t nl)
+{
+    if (!t || !name || !nl)
+        return 0;
+    size_t tl = strlen(t);
+    for (size_t k = 0; k + nl <= tl; ++k) {
+        if (dec_verify_ident_char((unsigned char)t[k + nl]))
+            continue;
+        if (k && (dec_verify_ident_char((unsigned char)t[k - 1]) || t[k - 1] == '.'))
+            continue;
+        if (!strncmp(t + k, name, nl))
+            return 1;
+    }
+    return 0;
+}
+
+static int dec_verify_find_call_name(const CFG *cfg, const RCall *c,
+                                     char *out, size_t cap, size_t *len_out)
+{
+    if (!cfg || !c || !out || cap < 8)
+        return 0;
+    if (c->name && c->name_len) {
+        if (dec_name_looks_mangled(c->name, c->name_len)) {
+            Buf b = {0};
+            dec_emit_ident_name(&b, c->name, c->name_len);
+            if (b.len) {
+                size_t n = b.len < cap - 1 ? b.len : cap - 1;
+                memcpy(out, b.data, n);
+                out[n] = 0;
+                *len_out = n;
+                free(b.data);
+                return 1;
+            }
+            free(b.data);
+        }
+        size_t n = c->name_len < cap - 1 ? c->name_len : cap - 1;
+        memcpy(out, c->name, n);
+        out[n] = 0;
+        *len_out = n;
+        return 1;
+    }
+    const uint8_t *tn = NULL;
+    size_t tl = 0;
+    if (dec_thunk_import_name(c->target, &tn, &tl) && tn && tl) {
+        size_t n = tl < cap - 1 ? tl : cap - 1;
+        memcpy(out, tn, n);
+        out[n] = 0;
+        *len_out = n;
+        return 1;
+    }
+    if (plt_name_for_va(c->target, NULL, NULL, &tn, &tl) && tn && tl) {
+        size_t n = tl < cap - 1 ? tl : cap - 1;
+        memcpy(out, tn, n);
+        out[n] = 0;
+        *len_out = n;
+        return 1;
+    }
+    const uint8_t *nm = NULL;
+    size_t nl = 0;
+    if (find_name_for_target(c->target, &nm, &nl) && nm && nl) {
+        Buf b = {0};
+        dec_emit_ident_name(&b, nm, nl);
+        if (b.len) {
+            size_t n = b.len < cap - 1 ? b.len : cap - 1;
+            memcpy(out, b.data, n);
+            out[n] = 0;
+            *len_out = n;
+            free(b.data);
+            return 1;
+        }
+        free(b.data);
+    }
+    if (!c->target)
+        return 0;
+    int n = snprintf(out, cap, "sub_%llx",
+                     (unsigned long long)c->target);
+    if (n <= 0 || (size_t)n >= cap)
+        return 0;
+    *len_out = (size_t)n;
+    return 1;
+}
+
+static size_t dec_verify_pseudo_end(const char *t, size_t len, size_t k)
+{
+    if (k < len && t[k] == 'v' && k + 1 < len
+        && t[k + 1] >= '0' && t[k + 1] <= '9') {
+        size_t e = k + 1;
+        while (e < len && t[e] >= '0' && t[e] <= '9') e++;
+        if (e >= len || !dec_verify_ident_char((unsigned char)t[e]))
+            return e;
+        return 0;
+    }
+    if (k + 5 < len && !strncmp(t + k, "join_", 5)
+        && t[k + 5] >= '0' && t[k + 5] <= '9') {
+        size_t e = k + 5;
+        while (e < len && t[e] >= '0' && t[e] <= '9') e++;
+        if (e >= len || !dec_verify_ident_char((unsigned char)t[e]))
+            return e;
+        return 0;
+    }
+    return 0;
+}
+
+static void dec_verify_uninit_pseudo(DecVerify *v)
+{
+    uint8_t assigned[64], declared[64];
+    char names[64][32];
+    size_t nnames = 0;
+    memset(assigned, 0, sizeof assigned);
+    memset(declared, 0, sizeof declared);
+    /* Pass 1: collect declared pseudo identifiers and whether they receive
+       an assignment anywhere in the function. */
+    for (size_t i = 0; i < s_nlines; ++i) {
+        const char *t = s_lines[i].text;
+        if (!t || s_lines[i].is_label)
+            continue;
+        size_t len = strlen(t);
+        for (size_t k = 0; k < len; ) {
+            if (t[k] == '"') {
+                k++;
+                while (k < len && t[k] != '"') {
+                    if (t[k] == '\\' && k + 1 < len) k++;
+                    k++;
+                }
+                if (k < len) k++;
+                continue;
+            }
+            if (t[k] == '/' && k + 1 < len && t[k + 1] == '*') {
+                const char *end = strstr(t + k + 2, "*/");
+                if (!end) break;
+                k = (size_t)(end - t) + 2;
+                continue;
+            }
+            if (k && (dec_verify_ident_char((unsigned char)t[k - 1])
+                      || t[k - 1] == '.')) { k++; continue; }
+            size_t e = dec_verify_pseudo_end(t, len, k);
+            if (!e) { k++; continue; }
+            size_t n = e - k;
+            if (n >= sizeof names[0]) { k = e; continue; }
+            int idx = -1;
+            for (size_t q = 0; q < nnames; ++q)
+                if (strlen(names[q]) == n && !strncmp(names[q], t + k, n))
+                    { idx = (int)q; break; }
+            if (idx < 0 && nnames < 64) {
+                memcpy(names[nnames], t + k, n);
+                names[nnames][n] = 0;
+                idx = (int)nnames++;
+            }
+            if (idx >= 0) {
+                size_t after = e;
+                while (after < len && (t[after] == ' ' || t[after] == '\t'))
+                    after++;
+                if (s_lines[i].synthetic && after < len && t[after] == ';')
+                    declared[idx] = 1;
+                else if (after < len && t[after] == '='
+                         && !(after + 1 < len && t[after + 1] == '='))
+                    assigned[idx] = 1;
+            }
+            k = e;
+        }
+    }
+    /* Pass 2: read of a declared, never-assigned pseudo variable is an
+       uninitialized read. Strings/comments are not code. */
+    for (size_t i = 0; i < s_nlines; ++i) {
+        const char *t = s_lines[i].text;
+        if (!t || s_lines[i].is_label || s_lines[i].synthetic)
+            continue;
+        if (!strncmp(t, "push ", 5) || !strncmp(t, "pop ", 4))
+            continue; /* compiler stack alignment/callee-save noise */
+        size_t len = strlen(t);
+        for (size_t k = 0; k < len; ) {
+            if (t[k] == '"') {
+                k++;
+                while (k < len && t[k] != '"') {
+                    if (t[k] == '\\' && k + 1 < len) k++;
+                    k++;
+                }
+                if (k < len) k++;
+                continue;
+            }
+            if (t[k] == '/' && k + 1 < len && t[k + 1] == '*') {
+                const char *end = strstr(t + k + 2, "*/");
+                if (!end) break;
+                k = (size_t)(end - t) + 2;
+                continue;
+            }
+            if (k && (dec_verify_ident_char((unsigned char)t[k - 1])
+                      || t[k - 1] == '.')) { k++; continue; }
+            size_t e = dec_verify_pseudo_end(t, len, k);
+            if (!e) { k++; continue; }
+            size_t n = e - k;
+            for (size_t q = 0; q < nnames; ++q) {
+                if (strlen(names[q]) == n && !strncmp(names[q], t + k, n)
+                    && declared[q] && !assigned[q]) {
+                    char d[96];
+                    snprintf(d, sizeof d, "%s read without a definition", names[q]);
+                    dec_verify_add(v, "uninitialized_read", s_lines[i].va, d);
+                    break;
+                }
+            }
+            k = e;
+        }
+    }
 }
 
 /* Structural self-verification over emitted lines plus IR pass findings.
@@ -9881,6 +10789,7 @@ static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
     if (labels) {
         for (size_t i = 0; i < nlines; ++i)
             if (s_lines[i].is_label) labels[nlabels++] = s_lines[i].target_va;
+        int has_labels = nlabels > 0;
         for (size_t i = 0; i < nlines; ++i) {
             if (!s_lines[i].is_label) continue;
             for (size_t j = i + 1; j < nlines; ++j)
@@ -9901,6 +10810,26 @@ static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
                                "goto target has no emitted label");
         }
         free(labels);
+        if (has_labels && cfg && cfg->nblocks) {
+            uint8_t *reach = calloc(cfg->nblocks, 1);
+            int entry = dec_block_index(cfg, cfg->func_start);
+            if (entry < 0) entry = 0;
+            if (reach && dec_verify_reachable_map(cfg, entry, reach)) {
+                for (size_t i = 0; i < nlines; ++i) {
+                    if (!s_lines[i].is_label)
+                        continue;
+                    int bi = dec_block_index(cfg, s_lines[i].target_va);
+                    if (bi >= 0 && !reach[bi]) {
+                        char d[96];
+                        snprintf(d, sizeof d,
+                                 "label 0x%llx targets unreachable block",
+                                 (unsigned long long)s_lines[i].target_va);
+                        dec_verify_add(v, "unreachable_label", s_lines[i].va, d);
+                    }
+                }
+            }
+            free(reach);
+        }
     }
     uint64_t unsupported = 0, unsupported_at = 0;
     for (size_t i = 0; i < nlines; ++i) {
@@ -9909,23 +10838,7 @@ static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
             if (!unsupported) unsupported_at = s_lines[i].va;
             unsupported++;
         }
-        /* Impossible comparison against a width-truncated constant. */
-        const char *cast = strstr(t, "(u32)");
-        unsigned maxv = 0xffffffffu;
-        if (!cast) { cast = strstr(t, "(u16)"); maxv = 0xffff; }
-        if (!cast) { cast = strstr(t, "(u8)"); maxv = 0xff; }
-        if (cast) {
-            const char *eq = strstr(cast, "== 0x");
-            if (eq) {
-                uint64_t val = strtoull(eq + 5, NULL, 16);
-                if (val > maxv) {
-                    char d[96];
-                    snprintf(d, sizeof d, "constant 0x%llx exceeds cast width",
-                             (unsigned long long)val);
-                    dec_verify_add(v, "impossible_comparison", s_lines[i].va, d);
-                }
-            }
-        }
+        dec_verify_line_checks(v, &s_lines[i]);
     }
     if (unsupported) {
         char d[96];
@@ -9933,26 +10846,30 @@ static void dec_verify_collect(const CFG *cfg, const IRResult *ir,
                  (unsigned long long)unsupported);
         dec_verify_add(v, "unsupported_instruction", unsupported_at, d);
     }
-    /* Every CFG call site should leave at least one emitted line. */
+    dec_verify_uninit_pseudo(v);
+    /* Every emitted CFG call site should be represented in the pseudocode,
+       including calls folded into an enclosing expression or tail return. */
     if (cfg && cfg->ncalls) {
         size_t limit = cfg->ncalls < 256 ? cfg->ncalls : 256;
         for (size_t ci = 0; ci < limit; ++ci) {
-            uint64_t site = cfg->calls[ci].site;
+            const RCall *c = &cfg->calls[ci];
+            uint64_t site = c->site;
             int found = 0;
             for (size_t i = 0; i < nlines; ++i)
                 if (s_lines[i].va == site) { found = 1; break; }
-            if (!found && cfg->calls[ci].name && cfg->calls[ci].name_len) {
-                const char *nm = (const char *)cfg->calls[ci].name;
-                size_t nl = cfg->calls[ci].name_len;
-                for (size_t i = 0; i < nlines && !found; ++i) {
-                    const char *t = s_lines[i].text;
-                    if (!t) continue;
-                    size_t tl = strlen(t);
-                    for (size_t k = 0; k + nl <= tl; ++k)
-                        if (!memcmp(t + k, nm, nl)) { found = 1; break; }
+            if (!found) {
+                char nm[128];
+                size_t nl = 0;
+                if (dec_verify_find_call_name(cfg, c, nm, sizeof nm, &nl)) {
+                    for (size_t i = 0; i < nlines && !found; ++i) {
+                        const char *t = s_lines[i].text;
+                        if (!t) continue;
+                        if (dec_verify_line_has_ident(t, nm, nl))
+                            found = 1;
+                    }
                 }
             }
-            if (!found && cfg->calls[ci].direct && !cfg->calls[ci].tail) {
+            if (!found && c->direct && !c->tail) {
                 char d[96];
                 snprintf(d, sizeof d, "call at 0x%llx has no emitted line",
                          (unsigned long long)site);
@@ -10000,6 +10917,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     if (G.arch != REX_ARCH_X86_64)
         return emit_arch_decompile_query(out, va, line_start, line_limit);
     dec_abi_init();
+    dec_naming_reset();
     dec_signature_param_mask = 0;
     dec_xmm_param_mask = 0;
     memset(dec_xmm_param_width, 0, sizeof dec_xmm_param_width);
@@ -10125,7 +11043,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         if (note_c_name_for_va(fcopy.addr, ann_fn, sizeof ann_fn))
             buf_lit(&sig, ann_fn);
         else if (fcopy.name && fcopy.name_len)
-            buf_put(&sig, fcopy.name, fcopy.name_len);
+            dec_emit_ident_name(&sig, fcopy.name, fcopy.name_len);
         else
             dec_put_name(&sig, fcopy.addr);
         buf_ch(&sig, '(');
@@ -10186,7 +11104,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         if (note_c_name_for_va(fcopy.addr, ann_fn, sizeof ann_fn))
             buf_lit(&sig, ann_fn);
         else if (fcopy.name && fcopy.name_len)
-            buf_put(&sig, fcopy.name, fcopy.name_len);
+            dec_emit_ident_name(&sig, fcopy.name, fcopy.name_len);
         else
             dec_put_name(&sig, fcopy.addr);
         buf_ch(&sig, '(');
@@ -10459,10 +11377,11 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     dec_fold_call_temps();
     dec_prune_dead_temp_assignments();
     dec_prepend_local_decls(dcx);
+    DecUncRow *unc_map = dec_build_unc_map(&cfg, have_dec_ir ? &dec_ir : NULL);
     DecVerify dec_verify;
     memset(&dec_verify, 0, sizeof dec_verify);
     dec_verify_collect(&cfg, have_dec_ir ? &dec_ir : NULL, &dec_verify);
-    for (size_t vi = 0; vi < dec_verify.n && vi < 4; ++vi)
+    for (size_t vi = 0; vi < dec_verify.n; ++vi)
         dec_ctx_add_partial(dcx, dec_verify.items[vi].kind,
                             dec_verify.items[vi].at,
                             dec_verify.items[vi].detail);
@@ -10548,6 +11467,30 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         }
     }
     size_t total_lines = s_nlines;
+    unsigned line_conf_min = 1000;
+    unsigned line_low_n = 0;
+    uint64_t line_low_va = 0;
+    for (size_t li = 0; li < total_lines; ++li) {
+        const char *p = "lifted";
+        unsigned c = 1000;
+        dec_line_provenance(&s_lines[li], &cfg, unc_map, dcx, &p, &c);
+        if (s_lines[li].synthetic)
+            continue;
+        if (c < line_conf_min)
+            line_conf_min = c;
+        if (c <= 700 || !strcmp(p, "unlifted") || !strcmp(p, "heuristic")) {
+            if (!line_low_n)
+                line_low_va = s_lines[li].va;
+            line_low_n++;
+        }
+    }
+    if (line_low_n) {
+        char detail[96];
+        snprintf(detail, sizeof detail,
+                 "%u low-confidence line(s), minimum %.2f",
+                 line_low_n, (double)line_conf_min / 1000.0);
+        dec_ctx_add_partial(dcx, "low_confidence_node", line_low_va, detail);
+    }
     size_t page_start = line_start < total_lines ? (size_t)line_start : total_lines;
     size_t page_end = page_start + (size_t)line_limit;
     if (page_end > total_lines || page_end < page_start)
@@ -10570,7 +11513,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             buf_bool_field(out, "synthetic", 1, &f);
         const char *lprov = "lifted";
         unsigned lconf = 1000;
-        dec_line_provenance(&s_lines[li], &lprov, &lconf);
+        dec_line_provenance(&s_lines[li], &cfg, unc_map, dcx, &lprov, &lconf);
         buf_key(out, "provenance", &f);
         buf_json_cstr(out, lprov, strlen(lprov));
         buf_key(out, "confidence", &f);
@@ -10707,9 +11650,12 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         if (cfg.has_unresolved_jump || cfg.stop)
             conf -= 0.15;
         if (dec_verify.n)
-            conf -= 0.05 * (double)(dec_verify.n < 4 ? dec_verify.n : 4);
+            conf -= 0.05 * (double)(dec_verify.n < 8 ? dec_verify.n : 8);
         if (have_dec_ir && dec_ir.unsupported_rows)
             conf -= 0.08 * (double)(dec_ir.unsupported_rows < 4 ? dec_ir.unsupported_rows : 4);
+        double line_min = (double)line_conf_min / 1000.0;
+        if (line_min < conf)
+            conf = line_min;
         if (conf < 0.0) conf = 0.0;
         if (conf > 1.0) conf = 1.0;
         buf_key(out, "min", &cf);
@@ -10751,6 +11697,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
         buf_lit(out, "\"symbol>demangled>prototype>type>vN\"");
     }
     buf_ch(out, '}');
+    free(unc_map);
     if (have_dec_ir) ir_result_free(&dec_ir);
     free(line.data);
     free(tmp1.data);
