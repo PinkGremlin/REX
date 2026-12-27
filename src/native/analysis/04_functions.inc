@@ -1504,7 +1504,12 @@ static int x86_direct_call_target(const cs_insn *ci, uint64_t *target)
         return 0;
     int32_t rel = (int32_t)((uint32_t)b[k + 1] | ((uint32_t)b[k + 2] << 8)
                             | ((uint32_t)b[k + 3] << 16) | ((uint32_t)b[k + 4] << 24));
-    *target = ci->address + ci->size + (int64_t)rel;
+    uint64_t resolved = 0;
+    uint64_t next = ci->address + ci->size;
+    if (etrel_rip_target(ci->address, ci->address + k + 1, next, &resolved))
+        *target = resolved;
+    else
+        *target = next + (int64_t)rel;
     return 1;
 }
 

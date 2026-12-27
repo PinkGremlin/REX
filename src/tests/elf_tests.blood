@@ -1340,6 +1340,9 @@ test "compiled C fixture exposes debug lines, DWARF types and pseudocode" {
         let decj = std.json.Cursor.new(dec.stdout)
         assert decj.field("name")?.as_str()? == "use"
         assert decj.field("signature")?.as_str()? == "int use(Point* p)"
+        assert decj.field("variables")?.index(0)?.field("name")?.as_str()? == "p"
+        assert decj.field("variables")?.index(0)?.field("type")?.as_str()? == "Point*"
+        assert decj.field("variables")?.index(0)?.field("kind")?.as_str()? == "param"
         assert decj.field("lines")?.index(0)?.field("text")?.as_str()? != ""
         assert decj.field("stop_reason")?.as_str()? == "complete"
         assert dec.stdout.contains("p->x")
@@ -1863,6 +1866,8 @@ test "decompiler expression folding, locals, conditions and calls recover values
         assert ldec.stdout.contains("local_8 = 0x0;")
         assert ldec.stdout.contains("while (1)")
         assert ldec.stdout.contains("local_8 = local_12 * 0x3 + 0x1 + local_8;")
+        assert ldec.stdout.contains("\"variables\":[")
+        assert ldec.stdout.contains("\"stack_offset\":-8") && ldec.stdout.contains("\"kind\":\"local\"")
 
         let bq = run_rex(["funcs", bin.clone(), "--name", "branchy"])?
         let baddr = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
@@ -3465,6 +3470,37 @@ int_ops:
     btc $3,%rax
     ret
 .size int_ops,.-int_ops
+.globl helper
+.type helper,@function
+helper:
+    lea 1(%rdi),%eax
+    ret
+.size helper,.-helper
+.globl join_call
+.type join_call,@function
+join_call:
+    test %edi,%edi
+    je .Lj
+    mov %esi,%edi
+    call helper
+    mov %rax,%rsi
+.Lj:
+    mov %rsi,%rax
+    ret
+.size join_call,.-join_call
+.globl multi_ret
+.type multi_ret,@function
+multi_ret:
+    test %edi,%edi
+    je .Lmulzero
+    call helper
+    jmp .Lmuldone
+.Lmulzero:
+    mov $3,%eax
+.Lmuldone:
+    nop
+    ret
+.size multi_ret,.-multi_ret
 "#
         let source = dir.join("lift.s")?
         let object = dir.join("lift.o")?
@@ -3480,8 +3516,8 @@ int_ops:
         let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
         let dec = run_rex(["decompile", object.clone(), "--va", va])?
         assert dec.status == .Code(0) && dec.stderr.is_empty()
-        assert dec.stdout.contains("join_") && dec.stdout.contains(" = 0x7;") && dec.stdout.contains(" = 0x9;")
-        assert dec.stdout.contains("return join_") && !dec.stdout.contains("return rax;")
+        assert dec.stdout.contains("return 0x7;") && dec.stdout.contains("return 0x9;")
+        assert !dec.stdout.contains("join_") && !dec.stdout.contains("return rax;")
         assert dec.stdout.contains("\"synthetic\":true")
 
         let sq = run_rex(["funcs", object.clone(), "--name", "zero_then_set"])?
@@ -3517,11 +3553,24 @@ int_ops:
 
         let iq = run_rex(["funcs", object.clone(), "--name", "int_ops"])?
         let iva = std.json.Cursor.new(iq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
-        let iops = run_rex(["decompile", object, "--va", iva])?
+        let iops = run_rex(["decompile", object.clone(), "--va", iva])?
         assert iops.status == .Code(0) && iops.stderr.is_empty()
         assert iops.stdout.contains(" / ") && iops.stdout.contains(" ^ 0x1 << 0x3")
         assert iops.stdout.contains("\"signature\":\"u64 int_ops(u32 rdi)\"")
         assert !iops.stdout.contains("unsupported:")
+
+        let jq = run_rex(["funcs", object.clone(), "--name", "join_call"])?
+        let jva = std.json.Cursor.new(jq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let jdec = run_rex(["decompile", object.clone(), "--va", jva])?
+        assert jdec.status == .Code(0) && jdec.stderr.is_empty()
+        assert jdec.stdout.contains("join_") && jdec.stdout.contains("helper((i32)(rsi))")
+        assert jdec.stdout.contains("return join_")
+        let mq = run_rex(["funcs", object.clone(), "--name", "multi_ret"])?
+        let mva = std.json.Cursor.new(mq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let mdec = run_rex(["decompile", object.clone(), "--va", mva])?
+        assert mdec.status == .Code(0) && mdec.stderr.is_empty()
+        assert mdec.stdout.contains("return 0x3;") && mdec.stdout.contains("return helper();")
+        assert !mdec.stdout.contains("goto ") && !mdec.stdout.contains("L_")
     }
 }
 

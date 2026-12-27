@@ -117,6 +117,7 @@ static uint8_t dec_alias_width[16];
 static char dec_ret_type[96];
 typedef struct {
     int64_t off;
+    int64_t stack_offset;
     uint8_t size;
 } DecLocal;
 static DecLocal dec_locals[128];
@@ -128,7 +129,7 @@ static int dec_local_compare(const void *a, const void *b)
     return la->off < lb->off ? -1 : la->off > lb->off ? 1 : 0;
 }
 
-static void dec_local_add(int64_t off, uint8_t size)
+static void dec_local_add(int64_t off, uint8_t size, int64_t stack_offset)
 {
     if (off <= 0 || dec_nlocals >= 128)
         return;
@@ -139,7 +140,9 @@ static void dec_local_add(int64_t off, uint8_t size)
             return;
         }
     }
-    dec_locals[dec_nlocals++] = (DecLocal){ off, size ? size : 8 };
+    dec_locals[dec_nlocals++] = (DecLocal){
+        .off = off, .stack_offset = stack_offset, .size = size ? size : 8
+    };
 }
 static const char *const dec_canon_reg_names[16] = {
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
@@ -789,7 +792,7 @@ typedef struct {
 
 typedef struct {
     uint16_t block, pred[2], value[2], node;
-    uint8_t reg;
+    uint8_t reg, branch_pred;
 } DecJoin;
 
 typedef struct {
@@ -2056,6 +2059,8 @@ static uint16_t dec_build_call(DecCtx *cx, const DecState *s,
     size_t iname_len = 0;
     if (op->type == X86_OP_IMM) {
         target = (uint64_t)op->imm;
+        if (!x86_direct_call_target(ci, &target))
+            target = (uint64_t)op->imm;
         direct = 1;
     } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
         uint64_t got = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
@@ -3300,10 +3305,28 @@ static int dec_block_is_ret_only(const CFG *cfg, int bi)
     if (!cfg || bi < 0 || (size_t)bi >= cfg->nblocks)
         return 0;
     const RBlock *b = &cfg->blocks[bi];
-    if (b->insn_count != 1)
+    if (b->insn_count == 0)
         return 0;
-    const RInsn *ri = &cfg->insns[b->first_insn];
-    return !strcmp(ri->mnemonic, "ret") || !strncmp(ri->mnemonic, "ret", 3);
+    const RInsn *last = &cfg->insns[b->first_insn + b->insn_count - 1];
+    if (strncmp(last->mnemonic, "ret", 3))
+        return 0;
+    for (uint32_t k = 0; k + 1 < b->insn_count; ++k) {
+        const RInsn *ri = &cfg->insns[b->first_insn + k];
+        const char *mn = ri->mnemonic;
+        if (!strcmp(mn, "leave") || !strcmp(mn, "pop") || !strcmp(mn, "nop")
+            || !strcmp(mn, "nopw") || !strcmp(mn, "nopl")
+            || !strcmp(mn, "endbr64") || !strcmp(mn, "endbr32"))
+            continue;
+        if (!strcmp(mn, "add") || !strcmp(mn, "sub")) {
+            if (strstr(ri->operands, "rsp"))
+                continue;
+        }
+        if (!strcmp(mn, "mov") && strstr(ri->operands, "rsp")
+            && strstr(ri->operands, "rbp"))
+            continue;
+        return 0;
+    }
+    return 1;
 }
 
 /* A conditional branch to a bare return block is a shared return, not a
@@ -3400,7 +3423,10 @@ static void dec_ctx_find_joins(DecCtx *cx, size_t entry)
     if (cfg->nblocks < 3 || cfg->stop || cfg->has_unresolved_jump
         || cfg->neh_edges || cx->failed)
         return;
-    struct Incoming { uint16_t pred[2]; uint8_t count, complex; };
+    struct Incoming {
+        uint16_t pred[2], other[2];
+        uint8_t count, complex, cond[2];
+    };
     struct Incoming *incoming = calloc(cfg->nblocks, sizeof *incoming);
     if (!incoming)
         return;
@@ -3410,40 +3436,78 @@ static void dec_ctx_find_joins(DecCtx *cx, size_t entry)
         int ns = dec_block_succs(cfg, bi, succ, 260);
         int simple = b->succ_count == 1 && ns == 1 && !b->unresolved_indirect
             && (b->succ_kind[0] == 1 || b->succ_kind[0] == 3);
+        int cond_branch = 0;
+        if (!simple && b->succ_count == 2 && ns == 2 && !b->unresolved_indirect) {
+            int kinds = 0;
+            for (uint8_t e = 0; e < b->succ_count; ++e)
+                kinds |= 1 << b->succ_kind[e];
+            cond_branch = (kinds & (1 << 2)) != 0;
+        }
         for (int k = 0; k < ns; ++k) {
-            struct Incoming *in = &incoming[succ[k]];
-            if (!simple || bi == (size_t)succ[k] || !cx->has[bi] || in->count == 2) {
+            int s = succ[k];
+            struct Incoming *in = &incoming[s];
+            if (bi == (size_t)s || !cx->has[bi] || in->count == 2) {
                 in->complex = 1;
                 continue;
             }
-            in->pred[in->count++] = (uint16_t)bi;
+            if (simple) {
+                in->pred[in->count] = (uint16_t)bi;
+                in->cond[in->count] = 0;
+                in->other[in->count] = 0xffff;
+                in->count++;
+            } else if (cond_branch) {
+                in->pred[in->count] = (uint16_t)bi;
+                in->cond[in->count] = 1;
+                in->other[in->count] = (uint16_t)succ[k == 0 ? 1 : 0];
+                in->count++;
+            } else {
+                in->complex = 1;
+            }
         }
     }
     for (size_t bi = 0; bi < cfg->nblocks && cx->njoins < DEC_MAX_JOINS && !cx->failed; ++bi) {
         struct Incoming *in = &incoming[bi];
         if (bi == entry || in->complex || in->count != 2 || !cx->has[bi])
             continue;
-        DecState a = cx->entry[in->pred[0]], b = cx->entry[in->pred[1]];
-        dec_eval_block(cx, in->pred[0], &a);
-        dec_eval_block(cx, in->pred[1], &b);
+        int ret_block = dec_block_is_ret_only(cfg, (int)bi);
+        if (ret_block)
+            continue; /* return predecessors are inlined directly */
+        int p0 = in->pred[0], p1 = in->pred[1];
+        if (in->cond[0] || in->cond[1]) {
+            int ci = in->cond[0] ? 0 : 1;
+            int si = 1 - ci;
+            /* The conditional predecessor must pass through the simple one
+               on the non-joining path, so the join assignment in the branch
+               block is overwritten before the join on that path. */
+            if (in->cond[si] || in->other[ci] != in->pred[si])
+                continue;
+        }
+        DecState a = cx->entry[p0], b = cx->entry[p1];
+        dec_eval_block(cx, p0, &a);
+        dec_eval_block(cx, p1, &b);
         for (int r = 0; r < 16 && cx->njoins < DEC_MAX_JOINS; ++r) {
             uint16_t x = a.reg[r], y = b.reg[r];
-            if (r == 6 || r == 7 || !(cx->live_in[bi] & (1u << r))
+            if (r == 7 || !(cx->live_in[bi] & (1u << r))
                 || cx->entry[bi].reg[r] != DEC_UNKNOWN
                 || !x || !y || x == DEC_UNKNOWN || y == DEC_UNKNOWN || x == y)
                 continue;
             const DecNode *nx = &cx->nodes[x], *ny = &cx->nodes[y];
-            if ((nx->kind != DEX_IMM && nx->kind != DEX_ARG)
-                || (ny->kind != DEX_IMM && ny->kind != DEX_ARG)
-                || nx->width != ny->width || (nx->width != 32 && nx->width != 64))
+            int xok = nx->kind == DEX_IMM || nx->kind == DEX_ARG || nx->kind == DEX_TEMP
+                   || nx->kind == DEX_BIN || nx->kind == DEX_UN || nx->kind == DEX_CAST;
+            int yok = ny->kind == DEX_IMM || ny->kind == DEX_ARG || ny->kind == DEX_TEMP
+                   || ny->kind == DEX_BIN || ny->kind == DEX_UN || ny->kind == DEX_CAST;
+            if (!xok || !yok || nx->width != ny->width
+                || (nx->width != 32 && nx->width != 64))
                 continue;
             DecNode node = { .kind = DEX_JOIN, .width = nx->width,
                              .reg = (uint8_t)r, .imm = (int64_t)cfg->blocks[bi].start };
             uint16_t id = dec_node_intern(cx, &node);
             if (!id)
                 break;
+            uint8_t branch_pred = (uint8_t)(in->cond[0] ? 0 : in->cond[1] ? 1 : 2);
             cx->joins[cx->njoins++] = (DecJoin){ .block = (uint16_t)bi,
-                .pred = {in->pred[0], in->pred[1]}, .value = {x, y}, .node = id, .reg = (uint8_t)r };
+                .pred = {(uint16_t)p0, (uint16_t)p1}, .value = {x, y}, .node = id,
+                .reg = (uint8_t)r, .branch_pred = branch_pred };
         }
     }
     free(incoming);
@@ -3611,6 +3675,8 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
             int direct = 0;
             if (nop >= 1 && x->operands[0].type == X86_OP_IMM) {
                 target = (uint64_t)x->operands[0].imm;
+                if (!insn_imm_target(ci, &target))
+                    target = (uint64_t)x->operands[0].imm;
                 direct = 1;
             }
             if (ci->id == X86_INS_JMP) {
@@ -3682,16 +3748,36 @@ static void dec_render_block(const CFG *cfg, const RBlock *block,
         }
         dec_step_insn(cx, &env, ci, ri, idx, &cond, 1);
     }
+    if (block->succ_count == 1 && !block->unresolved_indirect && block->insn_count
+        && (block->succ_kind[0] == 1 || block->succ_kind[0] == 3)) {
+        int tbi = dec_block_index(cfg, block->succ_va[0]);
+        if (tbi >= 0 && tbi != bi && dec_block_is_ret_only(cfg, tbi)) {
+            Buf ret = {0};
+            dec_put_return(&ret, cx, &env);
+            if (ret.len) {
+                const RInsn *last = &cfg->insns[block->first_insn + block->insn_count - 1];
+                size_t before = s_nlines;
+                sline_push(last->va, (const char *)ret.data, ret.len, 0, 0);
+                if (s_nlines > before)
+                    s_lines[s_nlines - 1].synthetic = 1;
+            }
+            free(ret.data);
+        }
+    }
     for (uint16_t j = 0; j < cx->njoins; ++j) {
         const DecJoin *join = &cx->joins[j];
         int edge = join->pred[0] == bi ? 0 : join->pred[1] == bi ? 1 : -1;
         if (edge < 0 || !block->insn_count)
             continue;
+        if (join->branch_pred < 2 && join->pred[join->branch_pred] == bi)
+            continue; /* emitted on the explicit branch path by structuring */
         buf_reset(&line);
+        uint16_t value = env.reg[join->reg];
+        if (value == DEC_UNKNOWN || !value)
+            value = join->value[edge];
         dec_expr_emit_prec(cx, &line, join->node, 0, 0);
         buf_lit(&line, " = ");
-        uint16_t value = env.reg[join->reg];
-        dec_expr_emit_prec(cx, &line, value && value != DEC_UNKNOWN ? value : join->value[edge], 0, 0);
+        dec_expr_emit_prec(cx, &line, value, 0, 0);
         buf_ch(&line, ';');
         const RInsn *last = &cfg->insns[block->first_insn + block->insn_count - 1];
         size_t before = s_nlines;
@@ -3956,6 +4042,18 @@ static int dec_struct_prepare(const CFG *cfg, StructInfo *si)
                 }
             } else if (k == 4) {
                 si->exit_edge[i] = 1;
+            }
+            if (v >= 0 && si->ret_only[v] && b->succ_count == 1
+                && !b->unresolved_indirect && (k == 1 || k == 3) && v != i) {
+                si->ret_split[v] = 1;
+                si->exit_edge[i] = 1;
+                if (k == 1) {
+                    si->fall_to[i] = -1;
+                    si->cond_false[i] = -1;
+                } else {
+                    si->jump_to[i] = -1;
+                }
+                continue;
             }
             if (v >= 0 && (k == 1 || k == 2) && dec_skip_ret_edge(cfg, (size_t)i, v)) {
                 si->ret_split[v] = 1;
@@ -4581,6 +4679,17 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
             int merge = si->ipdom[b];
             if (merge == b)
                 merge = -1;
+            const DecJoin *branch_join = NULL;
+            if (si->dcx) {
+                for (uint16_t j = 0; j < si->dcx->njoins; ++j) {
+                    const DecJoin *cj = &si->dcx->joins[j];
+                    if (cj->block == merge && cj->branch_pred < 2
+                        && cj->pred[cj->branch_pred] == b) {
+                        branch_join = cj;
+                        break;
+                    }
+                }
+            }
             if (merge == f) {
                 Buf condline = {0};
                 buf_lit(&condline, "if (");
@@ -4591,6 +4700,18 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 s_indent++;
                 dec_struct_build(si, t, merge, loop_hdr, loop_after, loop_set, 0);
                 s_indent--;
+                if (branch_join) {
+                    dec_push_brace_line(bva, "} else {");
+                    s_indent++;
+                    Buf jl = {0};
+                    dec_expr_emit_prec(si->dcx, &jl, branch_join->node, 0, 0);
+                    buf_lit(&jl, " = ");
+                    dec_expr_emit_prec(si->dcx, &jl, branch_join->value[branch_join->branch_pred], 0, 0);
+                    buf_ch(&jl, ';');
+                    sline_push(bva, (const char *)jl.data, jl.len, 0, 0);
+                    free(jl.data);
+                    s_indent--;
+                }
                 dec_push_brace_line(bva, "}");
                 free(br.cond.data); free(br.cond_neg.data);
                 b = merge;
@@ -4606,6 +4727,18 @@ static int dec_struct_build(StructInfo *si, int start, int stop, int loop_hdr,
                 s_indent++;
                 dec_struct_build(si, f, merge, loop_hdr, loop_after, loop_set, 0);
                 s_indent--;
+                if (branch_join) {
+                    dec_push_brace_line(bva, "} else {");
+                    s_indent++;
+                    Buf jl = {0};
+                    dec_expr_emit_prec(si->dcx, &jl, branch_join->node, 0, 0);
+                    buf_lit(&jl, " = ");
+                    dec_expr_emit_prec(si->dcx, &jl, branch_join->value[branch_join->branch_pred], 0, 0);
+                    buf_ch(&jl, ';');
+                    sline_push(bva, (const char *)jl.data, jl.len, 0, 0);
+                    free(jl.data);
+                    s_indent--;
+                }
                 dec_push_brace_line(bva, "}");
                 free(br.cond.data); free(br.cond_neg.data);
                 b = merge;
@@ -5509,6 +5642,30 @@ static void dec_infer_fp_args(const CFG *cfg, uint8_t used[8], uint8_t width[8])
     free(queued);
 }
 
+static void dec_emit_var_json(Buf *out, int *first, const char *name,
+                              size_t name_len, const char *type, size_t type_len,
+                              const char *kind, int arg_index, int has_stack,
+                              int64_t stack_offset, unsigned size)
+{
+    if (!*first) buf_ch(out, ',');
+    *first = 0;
+    buf_ch(out, '{');
+    int f = 1;
+    buf_key(out, "name", &f);
+    buf_json_str(out, (const uint8_t *)name, name_len);
+    buf_key(out, "type", &f);
+    buf_json_str(out, (const uint8_t *)type, type_len);
+    buf_key(out, "kind", &f);
+    buf_json_cstr(out, kind, strlen(kind));
+    if (arg_index >= 0)
+        buf_dec_field(out, "arg_index", (uint64_t)arg_index, &f);
+    if (has_stack)
+        buf_i64_field(out, "stack_offset", stack_offset, &f);
+    if (size)
+        buf_dec_field(out, "size", size, &f);
+    buf_ch(out, '}');
+}
+
 static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint64_t line_limit)
 {
     dec_abi_init();
@@ -5572,7 +5729,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
                           || (bi == 7 && op->mem.disp > -0x20001 && op->mem.disp < 0x20001);
                     if (ok) {
                         int64_t off = op->mem.disp < 0 ? -op->mem.disp : op->mem.disp;
-                        dec_local_add(off, op->size);
+                        dec_local_add(off, op->size, op->mem.disp);
                     }
                 }
             }
@@ -5606,6 +5763,8 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     buf_bool_field(out, "symbol", fcopy.name != NULL && fcopy.name_len > 0, &first);
     buf_bool_field(out, "heuristic", 1, &first);
     Buf sig = {0};
+    Buf param_vars = {0};
+    int param_first = 1;
     const RexDwarfType *sp = NULL;
     DbgBlob dbg_info = {0};
     if (dbg_section(".debug_info", &dbg_info)) {
@@ -5639,18 +5798,32 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             if (nparams) buf_lit(&sig, ", ");
             Buf ptype = {0};
             dwarf_type_label_into(m->type_off, &ptype, 0);
+            const char *pt = ptype.len ? (const char *)ptype.data : "u64";
+            size_t ptl = ptype.len ? ptype.len : 3;
             if (ptype.len)
                 buf_put(&sig, ptype.data, ptype.len);
             else
                 buf_lit(&sig, "u64");
-            free(ptype.data);
+            char vname_buf[32];
+            const char *vname;
+            size_t vname_len;
             if (m->name_len) {
                 buf_ch(&sig, ' ');
                 buf_put(&sig, m->name, m->name_len);
+                vname = (const char *)m->name;
+                vname_len = m->name_len;
             } else {
                 buf_lit(&sig, " arg");
                 buf_dec(&sig, (uint64_t)nparams);
+                snprintf(vname_buf, sizeof vname_buf, "arg%d", nparams);
+                vname = vname_buf;
+                vname_len = strlen(vname);
             }
+            unsigned vsize = m->has_type
+                ? dwarf_type_width_bits(m->type_off) / 8u : 0;
+            dec_emit_var_json(&param_vars, &param_first, vname, vname_len,
+                              pt, ptl, "param", nparams, 0, 0, vsize);
+            free(ptype.data);
             nparams++;
         }
         if (nparams == 0)
@@ -5697,18 +5870,30 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             if (!arg_used[ai])
                 continue;
             if (emitted_args) buf_lit(&sig, ", ");
+            const char *aty = "u64";
+            unsigned asize = 8;
             if (arg_pointer[ai]) {
+                aty = "void*";
                 buf_lit(&sig, "void* ");
             } else if (arg_width[ai] == 8) {
+                aty = "u8";
+                asize = 1;
                 buf_lit(&sig, "u8 ");
             } else if (arg_width[ai] == 16) {
+                aty = "u16";
+                asize = 2;
                 buf_lit(&sig, "u16 ");
             } else if (arg_width[ai] == 32) {
+                aty = "u32";
+                asize = 4;
                 buf_lit(&sig, "u32 ");
             } else {
                 buf_lit(&sig, "u64 ");
             }
             buf_lit(&sig, arg_names[ai]);
+            dec_emit_var_json(&param_vars, &param_first, arg_names[ai],
+                              strlen(arg_names[ai]), aty, strlen(aty),
+                              "param", emitted_args, 0, 0, asize);
             emitted_args++;
         }
         for (int i = 0; i < 8; ++i) {
@@ -5718,6 +5903,12 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
             buf_lit(&sig, dec_xmm_param_width[i] == 32 ? "float " : "double ");
             buf_lit(&sig, "xmm");
             buf_dec(&sig, (uint64_t)i);
+            char xn[16];
+            snprintf(xn, sizeof xn, "xmm%d", i);
+            const char *fty = dec_xmm_param_width[i] == 32 ? "float" : "double";
+            dec_emit_var_json(&param_vars, &param_first, xn, strlen(xn),
+                              fty, strlen(fty), "param", emitted_args, 0, 0,
+                              dec_xmm_param_width[i] / 8u);
             emitted_args++;
         }
         if (!emitted_args)
@@ -5780,6 +5971,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     DecCtx *dcx = dec_ctx_prepare(&cfg, fcopy.addr, ir_ret_width);
     if (!dcx) {
         free(sig.data);
+        free(param_vars.data);
         cfg_free(&cfg);
         return AN_ERR_OOM;
     }
@@ -5809,6 +6001,7 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     if (!dec_structure_function(&cfg, fcopy.addr, dcx) || s_oom) {
         sline_free_all();
         dec_ctx_free_current();
+        free(param_vars.data);
         cfg_free(&cfg);
         return AN_ERR_OOM;
     }
@@ -5841,6 +6034,33 @@ static int emit_decompile_query(Buf *out, uint64_t va, uint64_t line_start, uint
     free(text.data);
     sline_free_all();
     buf_ch(out, ']');
+    Buf local_vars = {0};
+    int local_first = 1;
+    for (size_t li = 0; li < dec_nlocals && li < DEC_MAX_LOCALS; ++li) {
+        if (!dcx->local_used[li])
+            continue;
+        char lname[32];
+        snprintf(lname, sizeof lname, "local_%llu",
+                 (unsigned long long)dec_locals[li].off);
+        Buf ltype = {0};
+        dec_put_type(&ltype, dec_locals[li].size);
+        dec_emit_var_json(&local_vars, &local_first, lname, strlen(lname),
+                          ltype.data ? (const char *)ltype.data : "u8",
+                          ltype.data ? ltype.len : 2, "local", -1, 1,
+                          dec_locals[li].stack_offset, dec_locals[li].size);
+        free(ltype.data);
+    }
+    buf_key(out, "variables", &first);
+    buf_ch(out, '[');
+    if (param_vars.len)
+        buf_put(out, param_vars.data, param_vars.len);
+    if (param_vars.len && local_vars.len)
+        buf_ch(out, ',');
+    if (local_vars.len)
+        buf_put(out, local_vars.data, local_vars.len);
+    buf_ch(out, ']');
+    free(param_vars.data);
+    free(local_vars.data);
     buf_dec_field(out, "lines_emitted", emitted, &first);
     if (page_truncated)
         buf_dec_field(out, "next_line", line_start + emitted, &first);

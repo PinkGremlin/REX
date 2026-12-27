@@ -1052,6 +1052,13 @@ static int insn_imm_target(const cs_insn *insn, uint64_t *target)
     if (op->type != X86_OP_IMM)
         return 0;
     *target = (uint64_t)op->imm;
+    uint64_t next = insn->address + insn->size;
+    uint64_t off = insn->detail->x86.encoding.imm_offset;
+    uint64_t field = off && off + 4 <= insn->size
+        ? insn->address + off : insn->size >= 4 ? next - 4 : next;
+    uint64_t resolved = 0;
+    if (etrel_rip_target(insn->address, field, next, &resolved))
+        *target = resolved;
     return 1;
 }
 
