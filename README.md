@@ -54,6 +54,7 @@ never executes the input.
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`) and normalized 256-byte FLIRT-style signatures with arbitrary `??` wildcard database patterns and optional any-length matching (`sig`) |
+| IR and dataflow | Compact per-function IR query with register defs/uses, constant and origin propagation, stack-slot tracking, pointer-argument inference (used by the decompiler), and resolved constant indirect call targets |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, string/immediate annotations and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
@@ -169,6 +170,9 @@ and `search` for server-side string/byte/symbol lookup.
 # CFG-validated references to an ELF virtual address (xrefs is an alias)
 ./build/rex xrefs ./program --va 0x310030 --limit 64
 ./build/rex refs ./program --va 0x310030 --limit 64
+
+# Compact IR/dataflow view of a function
+./build/rex ir ./program --va 0x401000 --limit 512
 
 # Static ELF model
 ./build/rex summary ./program
@@ -394,13 +398,18 @@ binary, the first query for an address outside symbol/FDE coverage pays the
 one-time recursive discovery cost so boundaries match the post-`analyze` state.
 
 The new indexing path is bounded and memory-conscious: on `build/rex`,
-`index` builds a 2,574-function / ~17k-edge cache in ~0.55 s with ~24 MiB peak
+`index` builds a ~2.6k-function / ~17k-edge cache in ~0.55 s with ~24 MiB peak
 RSS, subsequent `graph` queries run in ~3-4 ms / ~3.6 MiB RSS using the
-mmap-backed cache, and `refs` runs in ~213 ms on `/usr/bin/perf` (~11 MiB RSS).
-CFG-aware `refs` uses function-range linear candidate scans and parses the CFG
-only for functions containing candidate hits or indirect jumps; on small
-fixtures it stays around 1-2 ms. `similar` and signature matching are bounded
-by function/CFG limits and use compact fixed-size sketches/patterns.
+mmap-backed cache, and CFG-aware `refs` runs in ~60 ms on `/usr/bin/perf`
+(~11 MiB RSS) using raw target-byte prefilters plus CFG validation for only
+candidate/indirect-jump functions; small fixtures stay around 1-2 ms. Warmed
+`analyze`/`funcs --discover` reuse the validated function cache (~1 ms);
+cold single-core discovery is ~140-150 ms on the self-hosted `build/rex`
+fixture. `similar` and signature matching are bounded by function/CFG limits
+and use compact fixed-size sketches/patterns. Current `bench/features.py`
+results keep every task under the 150 ms gate (most under 1 ms, refs ~60 ms).
+The 150 ms gate also keeps fixtures sub-millisecond and checks coverage/status
+fields rather than skipping work.
 
 The speedup comes from keeping results unchanged while removing repeated
 whole-binary work: the linear executable sweep uses a detail-free decoder and
@@ -517,6 +526,14 @@ REX is pre-1.0 and currently focuses on read-only static analysis of
 little-endian Linux x86-64 ELF images. Static analysis never executes the
 input.
 
+Persistent function-discovery cache: after `analyze` (or discovery), the full
+normalized function table and analysis counters are saved under the cache
+directory (identity-validated like the graph cache) and reused by later CLI/MCP
+sessions, so warmed `analyze`/`funcs --discover` queries are ~1 ms while cold
+discovery stays bounded. `ir_function`/`ir` exposes the compact IR and
+dataflow facts; straight-line constant/stack propagation resolves simple
+indirect calls and pointer parameters.
+
 `refs`/`references` (and the `xrefs`/`find_xrefs` CLI/MCP aliases) are
 CFG-aware: references are validated against recovered function instruction
 boundaries, classified by role (`call`, `tail_call`, `jump`,
@@ -543,13 +560,14 @@ budget; signatures serialize up to a 256-byte pattern with automatic masking
 of branches/addresses/immediates, and databases may contain arbitrary `??`
 wildcards (contiguous or space-separated bytes) with `*` length wildcard.
 `deps` resolves direct and transitive `DT_NEEDED` libraries through
-RPATH/RUNPATH/`$ORIGIN`/`LD_LIBRARY_PATH` and standard directories (bounded to
-64 libraries), and `resolve` matches undefined dynamic imports (including GNU
-version requirements from `.gnu.version_r`) against each dependency's `.dynsym`
-and `.gnu.version_d` exports with exact/unversioned fallback reporting.
-Dependency parsing requires section headers for `.dynsym`/version tables; local
-file identity is used for cache validation rather than a daemon or global
-database.
+RPATH/RUNPATH/`$ORIGIN`/`LD_LIBRARY_PATH`, `/etc/ld.so.conf` /
+`/etc/ld.so.conf.d`, and standard directories (bounded to 64 libraries), and
+`resolve` matches undefined dynamic imports (including GNU version requirements
+from `.gnu.version_r`) against each dependency's `.dynsym` and
+`.gnu.version_d` exports with exact/unversioned fallback reporting. Dependency
+parsing falls back to DT_SYMTAB/DT_STRTAB plus DT_HASH/GNU_HASH when section
+headers are absent; local file identity is used for cache validation rather
+than a daemon or global database.
 
 The decompiler is a heuristic lifter: it computes dominators/postdominators
 and natural loops to emit structured `if`/`else`, `while`/`break`/`continue` and
