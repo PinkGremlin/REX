@@ -1,0 +1,210 @@
+namespace rex
+
+priv const DS_TIMEOUT: u64 = 10_000_000_000
+
+priv fn ds_run(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = DS_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "decompiler structures loops branches switches and irreducible fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-decstruct")?
+        defer dir.close_quiet()
+
+        let src = dir.join("flows.c")?
+        let bin = dir.join("flows")?
+        let source = r#"volatile int sink;
+__attribute__((noinline)) int nested_loops(int n, int m) {
+    int s = 0;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < m; j++)
+            s += i * j;
+    return s;
+}
+__attribute__((noinline)) int do_loops(int n) {
+    int s = 0;
+    do {
+        n--;
+        if ((n & 1) == 0) continue;
+        s += n;
+    } while (n > 0);
+    return s;
+}
+__attribute__((noinline)) int break_loop(int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        if (i == 3) break;
+        if (i == 1) continue;
+        s += i;
+    }
+    return s;
+}
+__attribute__((noinline)) int shared_return(int x, int y) {
+    int r;
+    if (x > y) r = x - y;
+    else r = y - x;
+    return r;
+}
+__attribute__((noinline)) int guards(int x) {
+    if (x < 0) return -1;
+    if (x == 0) return 0;
+    if (x > 10) return 2;
+    return 1;
+}
+__attribute__((noinline)) int if_else(int x) {
+    int r;
+    if (x < 0) r = -1;
+    else if (x == 0) r = 0;
+    else if (x < 10) r = 1;
+    else r = 2;
+    sink = r;
+    return r;
+}
+int main(int argc, char **argv) {
+    int n = argc + 1;
+    return nested_loops(n, 3) + do_loops(n) + break_loop(n)
+        + shared_return(n, 2) + guards(n) + if_else(n);
+}
+"#
+        std.sys.write_text(src, source)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-fno-stack-protector", "-fno-pie", "-no-pie", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = DS_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let nq = ds_run(["funcs", bin.clone(), "--name", "nested_loops"])?
+        let nva = std.json.Cursor.new(nq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let nd1 = ds_run(["decompile", bin.clone(), "--va", nva.clone()])?
+        let nd2 = ds_run(["decompile", bin.clone(), "--va", nva])?
+        assert nd1.status == .Code(0) && nd1.stderr.is_empty()
+        assert nd1.stdout == nd2.stdout
+        assert nd1.stdout.contains("for (")
+        assert nd1.stdout.contains("local_")
+        assert !nd1.stdout.contains("goto ")
+        assert !nd1.stdout.contains("L_")
+        assert !nd1.stdout.contains("duplicate_label") && !nd1.stdout.contains("dangling_goto")
+
+        let dq = ds_run(["funcs", bin.clone(), "--name", "do_loops"])?
+        let dva = std.json.Cursor.new(dq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let dd = ds_run(["decompile", bin.clone(), "--va", dva])?
+        assert dd.status == .Code(0) && dd.stderr.is_empty()
+        assert dd.stdout.contains("do {")
+        assert dd.stdout.contains("} while (")
+        assert dd.stdout.contains("continue;")
+        assert !dd.stdout.contains("goto ")
+
+        let bq = ds_run(["funcs", bin.clone(), "--name", "break_loop"])?
+        let bva = std.json.Cursor.new(bq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let bd = ds_run(["decompile", bin.clone(), "--va", bva])?
+        assert bd.status == .Code(0) && bd.stderr.is_empty()
+        assert bd.stdout.contains("for (")
+        assert bd.stdout.contains("break;")
+        assert !bd.stdout.contains("goto ")
+        assert !bd.stdout.contains("duplicate_label") && !bd.stdout.contains("dangling_goto")
+
+        let sq = ds_run(["funcs", bin.clone(), "--name", "shared_return"])?
+        let sva = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let sd = ds_run(["decompile", bin.clone(), "--va", sva])?
+        assert sd.status == .Code(0) && sd.stderr.is_empty()
+        assert sd.stdout.contains("if (")
+        assert sd.stdout.contains("} else {")
+        assert sd.stdout.contains("return ")
+        assert !sd.stdout.contains("goto ")
+        assert !sd.stdout.contains("duplicate_label") && !sd.stdout.contains("dangling_goto")
+
+        let gq = ds_run(["funcs", bin.clone(), "--name", "guards"])?
+        let gva = std.json.Cursor.new(gq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let gd = ds_run(["decompile", bin.clone(), "--va", gva])?
+        assert gd.status == .Code(0) && gd.stderr.is_empty()
+        assert gd.stdout.contains("return ")
+        assert !gd.stdout.contains("goto ")
+        assert !gd.stdout.contains("duplicate_label") && !gd.stdout.contains("dangling_goto")
+
+        let iq = ds_run(["funcs", bin.clone(), "--name", "if_else"])?
+        let iva = std.json.Cursor.new(iq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let id = ds_run(["decompile", bin.clone(), "--va", iva])?
+        assert id.status == .Code(0) && id.stderr.is_empty()
+        assert id.stdout.contains("if (")
+        assert id.stdout.contains("} else {")
+        assert id.stdout.contains("return ")
+        assert !id.stdout.contains("goto ")
+        assert !id.stdout.contains("duplicate_label") && !id.stdout.contains("dangling_goto")
+
+        let swsrc = dir.join("sw.c")?
+        let swbin = dir.join("sw")?
+        let swsource = r#"volatile int sink;
+__attribute__((noinline)) int bigsw(int x) {
+    switch (x) {
+    case 0: sink += 1; return 11;
+    case 1: sink *= 2; return 22;
+    case 2: sink ^= 3; return 33;
+    case 3: sink -= 4; return 44;
+    case 4: sink += 5; return 55;
+    case 5: sink *= 6; return 66;
+    case 6: sink ^= 7; return 77;
+    case 7: sink -= 8; return 88;
+    default: sink = 0; return 99;
+    }
+}
+int main(int argc, char **argv) { return bigsw(argc); }
+"#
+        std.sys.write_text(swsrc, swsource)?
+        let sc = std.sys.command("clang")
+        sc.args = ["-O2", "-fno-pie", "-no-pie", "-o", swbin.clone(), swsrc.clone()]
+        sc.timeout_ns = DS_TIMEOUT
+        assert (std.sys.Process.run_status(sc)?).status == .Code(0)
+        let wq = ds_run(["funcs", swbin.clone(), "--name", "bigsw"])?
+        let wva = std.json.Cursor.new(wq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let wd1 = ds_run(["decompile", swbin.clone(), "--va", wva.clone()])?
+        let wd2 = ds_run(["decompile", swbin.clone(), "--va", wva])?
+        assert wd1.status == .Code(0) && wd1.stderr.is_empty()
+        assert wd1.stdout == wd2.stdout
+        assert wd1.stdout.contains("switch (")
+        assert wd1.stdout.contains("case 0:")
+        assert wd1.stdout.contains("case 7:")
+        assert !wd1.stdout.contains("goto ")
+        assert !wd1.stdout.contains("duplicate_label") && !wd1.stdout.contains("dangling_goto")
+        assert !wd1.stdout.contains("dropped_side_effect")
+
+        let asm = dir.join("irr.s")?
+        let obj = dir.join("irr.o")?
+        let asmsource = r#".text
+.globl irr
+.type irr,@function
+irr:
+    xor %eax,%eax
+    test %edi,%edi
+    je .L2
+.L1:
+    add $1,%eax
+    cmp $10,%eax
+    jge .Ldone
+.L2:
+    add $2,%eax
+    cmp $3,%edi
+    jne .L1
+.Ldone:
+    ret
+.size irr,.-irr
+"#
+        std.sys.write_text(asm, asmsource)?
+        let ac = std.sys.command("clang")
+        ac.args = ["-c", asm.clone(), "-o", obj.clone()]
+        ac.timeout_ns = DS_TIMEOUT
+        assert (std.sys.Process.run_status(ac)?).status == .Code(0)
+        let rq = ds_run(["funcs", obj.clone(), "--name", "irr"])?
+        let rva = std.json.Cursor.new(rq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let rd1 = ds_run(["decompile", obj.clone(), "--va", rva.clone()])?
+        let rd2 = ds_run(["decompile", obj.clone(), "--va", rva])?
+        assert rd1.status == .Code(0) && rd1.stderr.is_empty()
+        assert rd1.stdout == rd2.stdout
+        assert rd1.stdout.contains("goto ")
+        assert rd1.stdout.contains("/* target:")
+        assert rd1.stdout.contains("unstructured_control_flow")
+        assert !rd1.stdout.contains("duplicate_label") && !rd1.stdout.contains("dangling_goto")
+    }
+}
