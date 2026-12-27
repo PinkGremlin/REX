@@ -333,7 +333,7 @@ static int find_etrel_section_va(int fd, const uint8_t *h, uint64_t size,
    -10 invalid count, -11/-12/-13 program headers,
    -14 invalid load, -15 decoder, -20 zero_fill, -21 unmapped,
    -22 ambiguous, -23 short read, -24 output too small. */
-static uint8_t disasm_native_buf[128 * 1200 + 512];
+static uint8_t disasm_native_buf[128 * 1200 + 1536];
 
 int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
                              uint64_t count, uint8_t *out, size_t out_cap)
@@ -498,7 +498,7 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
     ArchDecode *ad = arch_decode_get(eh.arch, thumb);
     if (!ad)
         return -15;
-    if (out_cap < 512)
+    if (out_cap < 1024)
         return -24;
     char *p = (char *)out;
     char *end = (char *)out + out_cap;
@@ -552,7 +552,8 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
     p = rex_put_hex(p, va + consumed);
     REX_LIT(p, "\",\"stop_reason\":\"");
     p = rex_put_lit(p, stop);
-    REX_LIT(p, "\"}");
+    *p++ = '"';
+    p = rex_put_fast_meta(p, "disassemble");
     int32_t used = (int32_t)(p - (char *)out);
     if (native) {
         rex_native_ptr = out;

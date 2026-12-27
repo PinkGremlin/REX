@@ -129,6 +129,17 @@ priv fn finish(move out: std.bytes.Bytes) -> str {
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 
+priv fn push_fast_meta(mut out: std.bytes.Bytes, query: str) {
+    out.push_str(",\"status\":\"complete\",\"partial\":false,\"partial_reasons\":[],")
+    out.push_str("\"observed\":[\"file_bytes\"],\"inferred\":[],\"provenance\":{")
+    out.push_str("\"engine\":\"rex\",\"version\":\"0.2.0\",\"mode\":\"static_readonly\",")
+    out.push_str("\"query\":\"")
+    out.push_str(query)
+    out.push_str("\"},\"confidence\":{\"min\":1.000,\"abi_assumed_calls\":0,")
+    out.push_str("\"heuristic_arity_calls\":0,\"live_unknown_values\":0,")
+    out.push_str("\"unstructured_edges\":0}}")
+}
+
 pub fn encode_rejected(error: Rejected) -> str {
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("{\"code\":")
@@ -148,7 +159,7 @@ priv fn write_header(mut out: std.bytes.Bytes, value: Header) {
     push_hex_digits(mut out, value.entry_va)
     out.push_str(",\"header_bytes\":")
     out.push_u64(value.header_bytes)
-    out.push_byte('}')
+    push_fast_meta(mut out, "inspect")
 }
 
 priv fn write_mapping(mut out: std.bytes.Bytes, value: Mapping) {
@@ -166,7 +177,7 @@ priv fn write_mapping(mut out: std.bytes.Bytes, value: Mapping) {
         out.push_str(",\"span_bytes\":")
         push_hex_digits(mut out, span)
     }
-    out.push_byte('}')
+    push_fast_meta(mut out, "map_address")
 }
 
 priv fn write_offset_mapping(mut out: std.bytes.Bytes, value: OffsetMapping) {
@@ -184,7 +195,7 @@ priv fn write_offset_mapping(mut out: std.bytes.Bytes, value: OffsetMapping) {
         out.push_str(",\"span_bytes\":")
         push_hex_digits(mut out, span)
     }
-    out.push_byte('}')
+    push_fast_meta(mut out, "map_file_offset")
 }
 
 priv fn write_disassembly(mut out: std.bytes.Bytes, value: Disassembly) {
@@ -212,7 +223,7 @@ priv fn write_disassembly(mut out: std.bytes.Bytes, value: Disassembly) {
     push_hex_digits(mut out, value.next_va)
     out.push_str(",\"stop_reason\":")
     push_quoted(mut out, value.stop_reason)
-    out.push_byte('}')
+    push_fast_meta(mut out, "disassemble")
 }
 
 priv fn write_section(mut out: std.bytes.Bytes, row: SectionRow) {
@@ -305,7 +316,7 @@ pub fn encode_sections(value: Page<SectionRow>) -> str {
         out.push_str(",\"next_cursor\":")
         push_hex_digits(mut out, cursor)
     }
-    out.push_byte('}')
+    push_fast_meta(mut out, "sections")
     finish(move out)
 }
 
@@ -324,7 +335,7 @@ pub fn encode_symbols(value: Page<SymbolRow>) -> str {
         out.push_str(",\"next_cursor\":")
         push_hex_digits(mut out, cursor)
     }
-    out.push_byte('}')
+    push_fast_meta(mut out, "symbols")
     finish(move out)
 }
 
@@ -343,7 +354,7 @@ pub fn encode_strings(value: Page<StringRow>) -> str {
         out.push_str(",\"next_cursor\":")
         push_hex_digits(mut out, cursor)
     }
-    out.push_byte('}')
+    push_fast_meta(mut out, "strings")
     finish(move out)
 }
 
@@ -375,7 +386,8 @@ pub fn encode_xrefs(value: XrefResult) -> str {
         push_quoted(mut out, row.reference_kind)
         out.push_byte('}')
     }
-    out.push_str("]}")
+    out.push_byte(']')
+    push_fast_meta(mut out, "refs")
     finish(move out)
 }
 

@@ -124,8 +124,8 @@ priv fn inspect_error(rc: i32) -> Rejected {
 }
 
 priv fn inspect_json_fast(path: str) -> ElfAnswer needs { X86Decoder } {
-    let out = Vec.filled<u8>(256, 0)
-    let rc = X86Decoder.inspect_json(path, mut out.items.slice_mut(0, 256))
+    let out = Vec.filled<u8>(1024, 0)
+    let rc = X86Decoder.inspect_json(path, mut out.items.slice_mut(0, 1024))
     if rc < 0 { return .Failed(inspect_error(rc)) }
     out.truncate(rc.to_u64())
     .JsonReady { json: std.Vec.into_str(move out) ?? "" }

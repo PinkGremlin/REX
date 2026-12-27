@@ -223,7 +223,7 @@ static int32_t symbols_scan_impl(const uint8_t *path, size_t path_len,
             if (want_len && (truncated || !name_matches(np, nlen, want, want_len)))
                 continue;
             int valid = rex_utf8_valid(np, nlen);
-            if (used + nlen * 6 + 368 > out_cap) {
+            if (used + nlen * 6 + 768 > out_cap) {
                 next_cursor = ((sec << 32) | (row - 1));
                 stop = 1;
                 goto finish;
@@ -244,7 +244,7 @@ static int32_t symbols_scan_impl(const uint8_t *path, size_t path_len,
 
 finish:
     {
-        if (used + 128 > out_cap) {
+        if (used + 512 > out_cap) {
             stats[3] = 5;
             return -1;
         }
@@ -259,7 +259,7 @@ finish:
             p = rex_put_hex(p, next_cursor);
             *p++ = '"';
         }
-        *p++ = '}';
+        p = rex_put_fast_meta(p, "symbols");
         used = (size_t)(p - (char *)out);
     }
     stats[0] = rows;

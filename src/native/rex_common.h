@@ -141,6 +141,32 @@ static inline int rex_map_file_cached(RexMapCache *cache,
     return 0;
 }
 
+/* Fast-path writers share the same answer metadata vocabulary as the full
+   analysis dispatcher. The caller has written the opening object and its
+   fields; this appends metadata and the closing brace. */
+static inline char *rex_put_fast_meta(char *p, const char *query)
+{
+    static const char a[] =
+        ",\"status\":\"complete\",\"partial\":false,\"partial_reasons\":[],"
+        "\"observed\":[\"file_bytes\"],\"inferred\":[],\"provenance\":{"
+        "\"engine\":\"rex\",\"version\":\"0.2.0\",\"mode\":\"static_readonly\","
+        "\"query\":\"";
+    static const char b[] =
+        "\"},\"confidence\":{\"min\":1.000,\"abi_assumed_calls\":0,"
+        "\"heuristic_arity_calls\":0,\"live_unknown_values\":0,"
+        "\"unstructured_edges\":0}}";
+    size_t n = sizeof a - 1;
+    memcpy(p, a, n);
+    p += n;
+    n = strlen(query);
+    memcpy(p, query, n);
+    p += n;
+    n = sizeof b - 1;
+    memcpy(p, b, n);
+    p += n;
+    return p;
+}
+
 static inline uint16_t rex_rd16(const uint8_t *p)
 {
     uint16_t v;

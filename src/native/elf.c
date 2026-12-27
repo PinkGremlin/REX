@@ -353,7 +353,7 @@ static int32_t sections_scan_impl(const uint8_t *path, size_t path_len,
             name = np;
             valid = rex_utf8_valid(name, nlen);
         }
-        if ((size_t)(end - p) < nlen * 6 + 400) {
+        if ((size_t)(end - p) < nlen * 6 + 800) {
             next_cursor = i;
             stop = 1;
             goto finish;
@@ -400,7 +400,7 @@ static int32_t sections_scan_impl(const uint8_t *path, size_t path_len,
     }
 
 finish:
-    if ((size_t)(end - p) < 128) {
+    if ((size_t)(end - p) < 512) {
         stats[3] = SEC_ERR_BUFFER;
         return -1;
     }
@@ -413,7 +413,7 @@ finish:
         p = rex_put_hex(p, next_cursor);
         *p++ = '"';
     }
-    *p++ = '}';
+    p = rex_put_fast_meta(p, "sections");
     stats[0] = rows;
     stats[1] = stop;
     stats[2] = next_cursor;
@@ -546,7 +546,7 @@ void rex_prefetch_sections(void)
    -1 open, -2 read/stat, -3 not regular, -4 truncated, -5 not ELF,
    -6 unsupported class/endian/machine, -7 invalid header, -8 unsupported type,
    -9 output buffer. */
-static uint8_t inspect_native_buf[256];
+static uint8_t inspect_native_buf[1024];
 
 int32_t rex_inspect_json(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_cap)
 {
@@ -601,7 +601,7 @@ int32_t rex_inspect_json(const uint8_t *path, size_t path_len, uint8_t *out, siz
     if (pr != 0)
         return -7;
     uint16_t kind = eh.type;
-    if (out_cap < 256)
+    if (out_cap < 768)
         return -9;
     char *p = (char *)out;
     REX_LIT(p, "{\"schema_version\":1,\"format\":");
@@ -618,7 +618,7 @@ int32_t rex_inspect_json(const uint8_t *path, size_t path_len, uint8_t *out, siz
     p = rex_put_hex(p, eh.entry);
     REX_LIT(p, "\",\"header_bytes\":");
     p = rex_put_dec(p, eh.ehsize);
-    *p++ = '}';
+    p = rex_put_fast_meta(p, "inspect");
     int32_t used = (int32_t)(p - (char *)out);
     if (native) {
         rex_native_ptr = out;

@@ -274,7 +274,7 @@ static int32_t strings_scan_impl(const char *path, size_t path_len,
     }
 
     static const char prefix[] = "{\"schema_version\":1,\"items\":[";
-    if (out_cap < sizeof prefix + 128) {
+    if (out_cap < sizeof prefix + 512) {
         stats[3] = 4;
         return -1;
     }
@@ -363,7 +363,7 @@ static int32_t strings_scan_impl(const char *path, size_t path_len,
     }
 done:
     {
-        if ((size_t)(end - p) < 128) {
+        if ((size_t)(end - p) < 512) {
             stats[3] = 4;
             return -1;
         }
@@ -376,7 +376,7 @@ done:
             p = rex_put_hex(p, next_cursor);
             *p++ = '"';
         }
-        *p++ = '}';
+        p = rex_put_fast_meta(p, "strings");
         size_t used = (size_t)(p - (char *)out);
         if ((size_t)used > out_cap) {
             stats[3] = 4;
