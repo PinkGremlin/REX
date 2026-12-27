@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1860" viewBox="0 0 1280 1860" font-family="Inter, Segoe UI, sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#eef2f7"/></linearGradient></defs>
+<rect x="0.0" y="0.0" width="1280.0" height="1860.0" rx="0" fill="url(#bg)" stroke="none" />
+<text x="48.0" y="64.0" font-size="32" fill="#0f172a" font-weight="750" text-anchor="start" >REX vs Ghidra vs ZWord — DecBench sample-set</text>
+<text x="48.0" y="98.0" font-size="16" fill="#475569" font-weight="400" text-anchor="start" >Measured locally on the same machine • DecBench sample-set (2026-12-24 snapshot) • REX primary support: Linux x86-64 ELF</text>
+<text x="1232.0" y="64.0" font-size="14" fill="#64748b" font-weight="500" text-anchor="end" >26 Dec 2026</text>
+<rect x="32.0" y="126.0" width="1216.0" height="310.0" rx="14" fill="#ffffff" stroke="#e2e8f0" />
+<text x="56.0" y="163.0" font-size="21" fill="#0f172a" font-weight="700" text-anchor="start" >1 · Speed — wall time per binary/function (cold, fresh cache/store)</text>
+<text x="56.0" y="187.0" font-size="13" fill="#64748b" font-weight="400" text-anchor="start" >158 stripped x86-64 ELF sample binaries, one target each. Lower is better. Log scale.</text>
+<line x1="250.0" y1="210.0" x2="250.0" y2="350.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="250.0" y="372.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >1 ms</text>
+<line x1="392.0" y1="210.0" x2="392.0" y2="350.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="392.0" y="372.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >10 ms</text>
+<line x1="534.0" y1="210.0" x2="534.0" y2="350.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="534.0" y="372.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >100 ms</text>
+<line x1="676.0" y1="210.0" x2="676.0" y2="350.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="676.0" y="372.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >1 s</text>
+<line x1="818.0" y1="210.0" x2="818.0" y2="350.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="818.0" y="372.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >10 s</text>
+<line x1="960.0" y1="210.0" x2="960.0" y2="350.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="960.0" y="372.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >100 s</text>
+<text x="64.0" y="244.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="start" >REX</text>
+<rect x="250.0" y="226.0" width="82.0" height="30.0" rx="5" fill="#2563eb" stroke="none" />
+<text x="342.0" y="246.0" font-size="14" fill="#0f172a" font-weight="650" text-anchor="start" >3.78 ms</text>
+<text x="64.0" y="288.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="start" >ZWord</text>
+<rect x="250.0" y="270.0" width="213.4" height="30.0" rx="5" fill="#059669" stroke="none" />
+<text x="473.4" y="290.0" font-size="14" fill="#0f172a" font-weight="650" text-anchor="start" >31.82 ms</text>
+<text x="64.0" y="332.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="start" >Ghidra</text>
+<rect x="250.0" y="314.0" width="596.4" height="30.0" rx="5" fill="#dc2626" stroke="none" />
+<text x="856.4" y="334.0" font-size="14" fill="#0f172a" font-weight="650" text-anchor="start" >15,845.9 ms</text>
+<text x="1010.0" y="236.0" font-size="16" fill="#b91c1c" font-weight="750" text-anchor="start" >Ghidra / REX = 4,194.3×</text>
+<text x="1010.0" y="260.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >median ratio: 4,653×</text>
+<text x="1010.0" y="292.0" font-size="16" fill="#047857" font-weight="750" text-anchor="start" >ZWord / REX = 8.42×</text>
+<text x="1010.0" y="322.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >REX 0.597 s total vs ZWord 5.028 s</text>
+<text x="1010.0" y="342.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >(158 binaries, same targets)</text>
+<rect x="32.0" y="454.0" width="1216.0" height="300.0" rx="14" fill="#ffffff" stroke="#e2e8f0" />
+<text x="56.0" y="491.0" font-size="21" fill="#0f172a" font-weight="700" text-anchor="start" >2 · Peak memory — maximum resident set size per binary/process</text>
+<text x="56.0" y="515.0" font-size="13" fill="#64748b" font-weight="400" text-anchor="start" >Lower is better. Log scale. Ghidra measured on 6 targeted binaries (JVM + auto-analysis); REX/ZWord on all 158.</text>
+<line x1="250.0" y1="540.0" x2="250.0" y2="670.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="250.0" y="692.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >1 MiB</text>
+<line x1="446.5" y1="540.0" x2="446.5" y2="670.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="446.5" y="692.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >10 MiB</text>
+<line x1="643.1" y1="540.0" x2="643.1" y2="670.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="643.1" y="692.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >100 MiB</text>
+<line x1="839.6" y1="540.0" x2="839.6" y2="670.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="839.6" y="692.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >1,000 MiB</text>
+<line x1="960.0" y1="540.0" x2="960.0" y2="670.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="960.0" y="692.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="middle" >4,096 MiB</text>
+<text x="64.0" y="572.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="start" >REX</text>
+<rect x="250.0" y="554.0" width="144.0" height="28.0" rx="5" fill="#2563eb" stroke="none" />
+<text x="404.0" y="573.0" font-size="14" fill="#0f172a" font-weight="650" text-anchor="start" >5.40 MiB</text>
+<text x="64.0" y="614.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="start" >ZWord</text>
+<rect x="250.0" y="596.0" width="301.7" height="28.0" rx="5" fill="#059669" stroke="none" />
+<text x="561.7" y="615.0" font-size="14" fill="#0f172a" font-weight="650" text-anchor="start" >34.26 MiB</text>
+<text x="64.0" y="656.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="start" >Ghidra</text>
+<rect x="250.0" y="638.0" width="598.9" height="28.0" rx="5" fill="#dc2626" stroke="none" />
+<text x="858.9" y="657.0" font-size="14" fill="#0f172a" font-weight="650" text-anchor="start" >1,114.9 MiB</text>
+<text x="1010.0" y="562.0" font-size="16" fill="#b91c1c" font-weight="750" text-anchor="start" >Ghidra / REX peak = 206.5×</text>
+<text x="1010.0" y="586.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >mean ratio: 179.9×</text>
+<text x="1010.0" y="618.0" font-size="16" fill="#047857" font-weight="750" text-anchor="start" >ZWord / REX peak = 6.34×</text>
+<text x="1010.0" y="648.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >REX mean 4.80 MiB · ZWord mean 29.65 MiB</text>
+<rect x="32.0" y="780.0" width="1216.0" height="420.0" rx="14" fill="#ffffff" stroke="#e2e8f0" />
+<text x="56.0" y="817.0" font-size="21" fill="#0f172a" font-weight="700" text-anchor="start" >3 · Accuracy — full DecBench sample-set (250 functions)</text>
+<text x="56.0" y="841.0" font-size="13" fill="#64748b" font-weight="400" text-anchor="start" >Perfect-score percentage. Higher is better. Official published Ghidra 12.1 and ZWord 0.2.5 C-only scores; REX local scorer on its 158 x86-64 ELF targets.</text>
+<rect x="56.0" y="855.0" width="14.0" height="14.0" rx="3" fill="#2563eb" stroke="none" />
+<text x="76.0" y="867.0" font-size="13" fill="#334155" font-weight="600" text-anchor="start" >REX</text>
+<rect x="166.0" y="855.0" width="14.0" height="14.0" rx="3" fill="#dc2626" stroke="none" />
+<text x="186.0" y="867.0" font-size="13" fill="#334155" font-weight="600" text-anchor="start" >Ghidra</text>
+<rect x="276.0" y="855.0" width="14.0" height="14.0" rx="3" fill="#059669" stroke="none" />
+<text x="296.0" y="867.0" font-size="13" fill="#334155" font-weight="600" text-anchor="start" >ZWord</text>
+<line x1="110.0" y1="1106.0" x2="1200.0" y2="1106.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1110.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >0%</text>
+<line x1="110.0" y1="1064.2" x2="1200.0" y2="1064.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1068.2" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >10%</text>
+<line x1="110.0" y1="1022.4" x2="1200.0" y2="1022.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1026.4" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >20%</text>
+<line x1="110.0" y1="980.5" x2="1200.0" y2="980.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="984.5" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >30%</text>
+<line x1="110.0" y1="938.7" x2="1200.0" y2="938.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="942.7" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >40%</text>
+<line x1="110.0" y1="896.9" x2="1200.0" y2="896.9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="900.9" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >50%</text>
+<text x="246.2" y="1126.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >Union (n=250)</text>
+<rect x="177.2" y="1065.9" width="42.0" height="40.1" rx="4" fill="#2563eb" stroke="none" />
+<text x="198.2" y="1059.9" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >9.6%</text>
+<rect x="225.2" y="995.6" width="42.0" height="110.4" rx="4" fill="#dc2626" stroke="none" />
+<text x="246.2" y="989.6" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >26.4%</text>
+<rect x="273.2" y="945.4" width="42.0" height="160.6" rx="4" fill="#059669" stroke="none" />
+<text x="294.2" y="939.4" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >38.4%</text>
+<text x="518.8" y="1126.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >GED (n=246)</text>
+<rect x="449.8" y="1068.6" width="42.0" height="37.4" rx="4" fill="#2563eb" stroke="none" />
+<text x="470.8" y="1062.6" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >8.9%</text>
+<rect x="497.8" y="1012.5" width="42.0" height="93.5" rx="4" fill="#dc2626" stroke="none" />
+<text x="518.8" y="1006.5" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >22.4%</text>
+<rect x="545.8" y="958.1" width="42.0" height="147.9" rx="4" fill="#059669" stroke="none" />
+<text x="566.8" y="952.1" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >35.4%</text>
+<text x="791.2" y="1126.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >Type (n=236)</text>
+<rect x="722.2" y="1102.5" width="42.0" height="3.5" rx="4" fill="#2563eb" stroke="none" />
+<text x="743.2" y="1096.5" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >0.8%</text>
+<rect x="770.2" y="1079.4" width="42.0" height="26.6" rx="4" fill="#dc2626" stroke="none" />
+<text x="791.2" y="1073.4" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >6.4%</text>
+<rect x="818.2" y="1068.8" width="42.0" height="37.2" rx="4" fill="#059669" stroke="none" />
+<text x="839.2" y="1062.8" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >8.9%</text>
+<text x="1063.8" y="1126.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >Byte (n=158)</text>
+<rect x="994.8" y="1098.1" width="42.0" height="7.9" rx="4" fill="#2563eb" stroke="none" />
+<text x="1015.8" y="1092.1" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >1.9%</text>
+<rect x="1042.8" y="1095.4" width="42.0" height="10.6" rx="4" fill="#dc2626" stroke="none" />
+<text x="1063.8" y="1089.4" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >2.5%</text>
+<rect x="1090.8" y="1087.5" width="42.0" height="18.5" rx="4" fill="#059669" stroke="none" />
+<text x="1111.8" y="1081.5" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >4.4%</text>
+<text x="56.0" y="1154.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >REX scope: 158/250 functions are x86-64 ELF; the remaining 92 ARM ELF32 / PE32 functions are unsupported and counted as misses here.</text>
+<text x="56.0" y="1172.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >REX beats Ghidra on control-flow (GED) on its supported x86-64 subset (14.01% vs 12.74% of 157 measured), but Ghidra/ZWord still lead Union, Type and Byte.</text>
+<rect x="32.0" y="1216.0" width="1216.0" height="420.0" rx="14" fill="#ffffff" stroke="#e2e8f0" />
+<text x="56.0" y="1253.0" font-size="21" fill="#0f172a" font-weight="700" text-anchor="start" >4 · Accuracy — same-scope x86-64 ELF subset (158 functions, common denominator)</text>
+<text x="56.0" y="1277.0" font-size="13" fill="#64748b" font-weight="400" text-anchor="start" >Local DecBench current scorer: GED via rust-joern + VJ-GED; Type via DWARF ground truth; Byte via gcc recompile. Unmeasured entries counted as misses.</text>
+<rect x="56.0" y="1291.0" width="14.0" height="14.0" rx="3" fill="#2563eb" stroke="none" />
+<text x="76.0" y="1303.0" font-size="13" fill="#334155" font-weight="600" text-anchor="start" >REX</text>
+<rect x="166.0" y="1291.0" width="14.0" height="14.0" rx="3" fill="#dc2626" stroke="none" />
+<text x="186.0" y="1303.0" font-size="13" fill="#334155" font-weight="600" text-anchor="start" >Ghidra</text>
+<rect x="276.0" y="1291.0" width="14.0" height="14.0" rx="3" fill="#059669" stroke="none" />
+<text x="296.0" y="1303.0" font-size="13" fill="#334155" font-weight="600" text-anchor="start" >ZWord</text>
+<line x1="110.0" y1="1542.0" x2="1200.0" y2="1542.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1546.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >0%</text>
+<line x1="110.0" y1="1500.2" x2="1200.0" y2="1500.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1504.2" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >10%</text>
+<line x1="110.0" y1="1458.4" x2="1200.0" y2="1458.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1462.4" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >20%</text>
+<line x1="110.0" y1="1416.5" x2="1200.0" y2="1416.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1420.5" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >30%</text>
+<line x1="110.0" y1="1374.7" x2="1200.0" y2="1374.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1378.7" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >40%</text>
+<line x1="110.0" y1="1332.9" x2="1200.0" y2="1332.9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.0" y="1336.9" font-size="12" fill="#64748b" font-weight="400" text-anchor="end" >50%</text>
+<text x="246.2" y="1562.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >Union (n=158)</text>
+<rect x="177.2" y="1478.5" width="42.0" height="63.5" rx="4" fill="#2563eb" stroke="none" />
+<text x="198.2" y="1472.5" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >15.2%</text>
+<rect x="225.2" y="1465.2" width="42.0" height="76.8" rx="4" fill="#dc2626" stroke="none" />
+<text x="246.2" y="1459.2" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >18.4%</text>
+<rect x="273.2" y="1407.0" width="42.0" height="135.0" rx="4" fill="#059669" stroke="none" />
+<text x="294.2" y="1401.0" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >32.3%</text>
+<text x="518.8" y="1562.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >GED (n=158)</text>
+<rect x="449.8" y="1483.8" width="42.0" height="58.2" rx="4" fill="#2563eb" stroke="none" />
+<text x="470.8" y="1477.8" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >13.9%</text>
+<rect x="497.8" y="1489.1" width="42.0" height="52.9" rx="4" fill="#dc2626" stroke="none" />
+<text x="518.8" y="1483.1" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >12.7%</text>
+<rect x="545.8" y="1430.8" width="42.0" height="111.2" rx="4" fill="#059669" stroke="none" />
+<text x="566.8" y="1424.8" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >26.6%</text>
+<text x="791.2" y="1562.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >Type (n=158)</text>
+<rect x="722.2" y="1536.7" width="42.0" height="5.3" rx="4" fill="#2563eb" stroke="none" />
+<text x="743.2" y="1530.7" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >1.3%</text>
+<rect x="770.2" y="1512.9" width="42.0" height="29.1" rx="4" fill="#dc2626" stroke="none" />
+<text x="791.2" y="1506.9" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >7.0%</text>
+<rect x="818.2" y="1497.0" width="42.0" height="45.0" rx="4" fill="#059669" stroke="none" />
+<text x="839.2" y="1491.0" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >10.8%</text>
+<text x="1063.8" y="1562.0" font-size="13" fill="#334155" font-weight="600" text-anchor="middle" >Byte (n=158)</text>
+<rect x="994.8" y="1534.1" width="42.0" height="7.9" rx="4" fill="#2563eb" stroke="none" />
+<text x="1015.8" y="1528.1" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >1.9%</text>
+<rect x="1042.8" y="1531.4" width="42.0" height="10.6" rx="4" fill="#dc2626" stroke="none" />
+<text x="1063.8" y="1525.4" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >2.5%</text>
+<rect x="1090.8" y="1526.1" width="42.0" height="15.9" rx="4" fill="#059669" stroke="none" />
+<text x="1111.8" y="1520.1" font-size="11" fill="#0f172a" font-weight="700" text-anchor="middle" >3.8%</text>
+<text x="56.0" y="1590.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >x86-64 ELF subset: 158 stripped sample binaries. REX 24/158 Union, 22/158 GED; Ghidra 29/158 Union, 20/158 GED; ZWord 51/158 Union, 42/158 GED.</text>
+<text x="56.0" y="1608.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >Status: REX wins speed and memory by huge margins (4,195× faster / 206× lower peak RSS than Ghidra) and wins GED vs Ghidra on this subset; ZWord remains the accuracy leader.</text>
+<text x="48.0" y="1680.0" font-size="15" fill="#0f172a" font-weight="700" text-anchor="start" >Math notes</text>
+<text x="48.0" y="1704.0" font-size="13" fill="#475569" font-weight="400" text-anchor="start" >Speed: Ghidra/REX = 15,845.9 ms / 3.778 ms = 4,194.3×.  Median: 14,839.5 / 3.189 = 4,653×.  ZWord/REX = 31.821 / 3.778 = 8.42×.</text>
+<text x="48.0" y="1728.0" font-size="13" fill="#475569" font-weight="400" text-anchor="start" >Memory: peak = 1,114.9 MiB / 5.40 MiB = 206.5×; mean = 863.3 / 4.80 = 179.9×. ZWord peak/REX peak = 34.26 / 5.40 = 6.34×.</text>
+<text x="48.0" y="1756.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >Sources: Noelo-Lab/decbench sample-set manifest &amp; per-function results (configs/sample-set/function_results.json); Noelo-Lab/decbench-dataset HF binaries/source CFGs; ZWord 0.2.5/0.2.6 benchmarks/results/decbench-0.2.5; local runs 2026-12-27.</text>
+<text x="48.0" y="1778.0" font-size="12" fill="#64748b" font-weight="400" text-anchor="start" >Ghidra 12.2 headless (pyghidra, JDK 25) local speed/memory subset; Ghidra 12.1 published accuracy values. ZWord 0.2.6 prebuilt Linux x86-64 measured locally. REX build: feat/static-analysis-core + discovery/decompiler changes.</text>
+</svg>
