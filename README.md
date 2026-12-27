@@ -12,10 +12,14 @@
 </p>
 
 REX gives people and coding agents a compact, read-only static analysis engine
-for ELF, PE, Mach-O and bytecode/container formats. ELF has the deepest
-coverage across x86-64, x86-32, ARM/Thumb and AArch64; PE32/PE32+ and thin
-Mach-O support address mapping, disassembly, function/CFG recovery, IR and
-heuristic decompilation. Java class files, DEX and WebAssembly support bounded
+for ELF, PE/COFF, .NET CLR, PDB, Mach-O and bytecode/container formats. ELF has
+the deepest coverage across x86-64, x86-32, ARM/Thumb and AArch64; Windows
+coverage includes deep PE metadata, COFF objects/import libraries, .NET CLR
+metadata and CIL decoding, bounded standalone PDB symbols/types/source lines,
+an MSVC C++ demangler and PE32/PE32+ code analysis. Thin x86-64 Mach-O deep
+analysis covers segments/sections, symbols, dyld exports, bind/weak/lazy
+imports, chained fixups, relocations, function starts and build/security
+metadata. Java class files, DEX, WebAssembly and .NET IL support bounded
 bytecode listing, disassembly, CFG recovery and heuristic pseudocode through
 `bytecode`. Results are structured and bounded rather than dumping an entire
 binary into context.
@@ -53,8 +57,10 @@ never executes the input.
 | Search | File substrings, symbol/import names and raw hex byte patterns with pagination |
 | Functions and CFG | Multi-evidence discovery from symbols/FDEs/entry/init/ctor arrays/PLT plus relocations, bounded aligned data/vtable pointers, Go `.gopclntab` names, recursive stripped-binary call/immediate/`endbr64`/gap recovery (`analyze`/`funcs --discover`), 100% disjoint `.text` range coverage, per-source discovery diagnostics, cross-block jump-table recovery (4/8-byte plus byte/word relative-base and PIC base+index variants, bounded computed-goto propagation), unresolved jump evidence (`unresolved_jump_sites`), paged CFG, call graph with resolution confidence and reverse `callers` |
 | References and index | CFG-validated `refs`/`xrefs` with call/branch/switch-table/data/code roles plus vtable-dispatch `virtual_call` hits, target-kind classification (`function`, `string`, `global`, `typeinfo`, `type_name`, `vtable`, `data`/`rodata`/`bss`, `import`, `library`), relocation/pointer data refs, paged persistent whole-program reference-graph cache (`index`/`graph`) across sessions with `virtual_call`/`vtable_reference`/`dependency_import` edges, per-function BSim fingerprints, cache-reusing `refs` provenance, and bounded dependency resolution (`deps`/`resolve`) with `/etc/ld.so.cache`, `$LIB`/`$PLATFORM`, shared-library symbol/version matching and diagnostics |
-| Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
-| Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
+| Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, external `.gnu_debuglink` files, and standalone PDB 7.0 streams/modules/sections/symbols/aggregate fields/enumerators/C13 source lines |
+| Symbols and C++ data | Itanium C++, legacy Rust, Rust v0 and bounded MSVC C++ demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
+| Windows static formats | PE32/PE32+ deep metadata (Rich header, resources/version/manifest, delay imports, load config/CFG, debug/RSDS, TLS, `.pdata` unwind, certificates, forwarded/ordinal exports), COFF objects/import libraries/archives, .NET CLR metadata and CIL, standalone PDB symbols/types/lines, and Windows API prototypes in the decompiler |
+| Mach-O static analysis | Thin/fat headers, segments/sections, dylibs, symbols, GOT/PLT, function starts, build/source versions, header security flags, dyld export trie, bind/weak/lazy imports, chained-fixup imports, relocations, code signature/UUID and catalog views (`sections`/`symbols`/`imports`/`functions`) |
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`), persistent cross-binary BSim fingerprint DBs (`bsim build`/`bsim`, `similar --db`), and FLIRT-style signatures (`sig`) with 8192-byte full-length wildcard patterns, length ranges, CRC32/tail checks, arbitrary `??` patterns, and both REXSIG3 text and native REXSIGB1 binary databases |
 | IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
@@ -130,14 +136,14 @@ is reserved for MCP messages and diagnostics go to stderr.
 | MCP tool | Purpose |
 |---|---|
 | `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly for supported x86-64 images |
-| `detect_format`, `pe_info`, `macho_info`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, bounded metadata queries and bytecode listing/disassembly/CFG/pseudocode; see the [support matrix](#scope-and-limits) |
+| `detect_format`, `pe_info`, `macho_info`, `coff_info`, `clr_info`, `pdb_info`, `archive_members`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, Windows/Mach-O/container metadata, PDB/CLR/COFF analysis, archive/package catalogs and bytecode listing/disassembly/CFG/pseudocode |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
 | `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
 | `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
 | `references` | Executable xrefs attributed to functions plus relocation/pointer `data_refs` |
 | `read_bytes`, `search`, `wstrings` | Bounded byte reads, string/symbol/hex search and UTF-16LE string pages |
-| `line`, `dwarf`, `decompile`, `decompile_all`, `inline` | DWARF line lookup, DWARF units/types/variables/ranges/locations, pageable heuristic C-like pseudocode (single function or function pages) and reconstructed inlined call frames |
-| `analyze`, `vtables`, `demangle`, `signatures` | Bounded whole-binary coverage stats, C++ RTTI/vtables, symbol demangling and signature make/match |
+| `line`, `dwarf`, `decompile`, `decompile_all`, `inline` | DWARF or PDB C13 source-line lookup, DWARF units/types/variables/ranges/locations, pageable heuristic C-like pseudocode (single function or function pages) and reconstructed inlined call frames |
+| `analyze`, `vtables`, `demangle`, `signatures`, `similar_functions`, `bsim_build`, `build_index`, `reference_graph`, `ir_function`, `dataflow_function`, `dependencies`, `resolve_imports`, `diff_binaries`, `annotate`, `list_annotations`, `delete_annotation`, `patch_preview`, `patch_apply`, `emulate_function`, `debug_run`, `cache_gc`, `query`, `btf`, `ctf`, `go_symbols`, `core_dump`, `debug_info`, `inspect_foreign` | Coverage, RTTI/vtables, demangling/signatures, similarity/BSim, persistent graph cache, IR/dataflow, dependency resolution, diff/patch/annotation workflows, bounded emulation/debug launch, cache GC, capability-scoped queries and additional metadata readers |
 
 Legacy `browse_elf` symbol/function/import views reflect ELF symbol tables and return
 `no_symbol_table` when none exist; use `list_functions`/`analyze` for discovered
@@ -155,6 +161,10 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex detect ./program.exe
 ./build/rex pe ./program.exe
 ./build/rex macho ./program.o
+./build/rex coff ./program.obj
+./build/rex clr ./managed.exe --limit 16
+./build/rex pdb ./program.pdb --name main
+./build/rex line ./program.pdb --va 0x1020
 ./build/rex apk ./application.apk --limit 32
 
 # Address and file-offset mapping
@@ -482,14 +492,15 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 59 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 60 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
 pseudocode, DWARF line/type/variable/inline metadata, external `.gnu_debuglink`
 lookup, type-aware decompilation and stack locals, multi-architecture ELF/PE32 and
-JVM/DEX/Wasm bytecode analysis with CLI/MCP parity, static pointer data
-references, UTF-16LE strings, C++/legacy Rust/Rust v0/Go demangling,
+JVM/DEX/Wasm bytecode analysis with CLI/MCP parity, Windows PE/COFF/CLR/IL/PDB
+analysis and Mach-O deep metadata/catalog queries, static pointer data
+references, UTF-16LE strings, Itanium/legacy Rust/Rust v0/Go/MSVC demangling,
 RTTI/vtables (including stripped relocation recovery), exact masked signature
 make/match, decompiler use-type/prototype/ABI-clear recovery, DWARF location lists and `inline` frame/variable reconstruction,
 Go build metadata summaries, stripped coverage analysis, CFG-aware typed
@@ -557,17 +568,22 @@ every query or file variant.
 |---|---|---|
 | Little-endian x86-64 ELF | Primary target: disassembly, CFGs, native decompilation, DWARF and ELF-specific views | `inspect` / `inspect`; `summary` / `summary` |
 | Other little-endian ELF (x86-32, ARM/Thumb, AArch64) | Generic ELF32/64 parsing, disassembly, functions, CFGs, IR/dataflow, refs/callers/graph and heuristic decompilation (architecture-specific semantics remain heuristic) | `inspect` / `inspect`; `summary` / `summary` |
-| x86-64 PE32+, PE32 i386 and little-endian thin x86-64 Mach-O | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; PE imports/exports/`.pdata`/TLS seeds, Mach-O symbols/stubs/function starts | `pe` / `pe_info`; `macho` / `macho_info` |
+| x86-64 PE32+, PE32 i386 and little-endian thin x86-64 Mach-O | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; PE imports/exports/`.pdata`/TLS seeds, Mach-O symbols/stubs/function starts | `pe` / `pe_info`; `macho` / `macho_info`; generic `sections`/`symbols`/`imports`/`functions` |
 | Other PE machines and other Mach-O slices | Metadata only | `pe` / `pe_info`; `macho` / `macho_info` |
+| COFF objects, `.lib`/`.a`/thin archives, standalone PDB 7.0 | COFF symbols/sections/relocations and function recovery; PDB symbols/types/source lines | `coff` / `coff_info`; `ar` / `archive_members`; `pdb` / `pdb_info`; `line` PDB RVA lookup |
+| .NET CLR PE assemblies | Metadata reader (types, fields, methods, P/Invoke, nested/interface info) plus bounded IL bytecode decoding/CFG/pseudocode | `clr` / `clr_info`; `bytecode` |
 | APK, ZIP and JAR | Metadata and central-directory listing; no container extraction or APK-wide bytecode decompilation | `apk` / `apk_info`; `zip` / `zip_entries` |
 | Standalone Java class, DEX and WebAssembly | Method/function listing, bounded instruction disassembly, CFG recovery (including handlers/switches) and heuristic pseudocode | `bytecode` / `bytecode`; `dex` / `dex_info`; `class` / `java_class`; `wasm` / `wasm_info` |
 
 For PE and Mach-O, `inspect`, `map`, `disasm`, `funcs`, `cfg` and
 `decompile` use image addresses, not runtime addresses or PE RVAs. Mapping
 covers sections, not the full loader layout. ELF-specific metadata queries
-such as `dynamic`, `relocs` and `dwarf` do not apply. PE PDB data, Mach-O
-object relocations, fat-slice code analysis and full source-level lifting for
-unsupported architectures remain out of scope. Pseudocode is heuristic:
+such as `dynamic`, `relocs` and `dwarf` do not apply. Standalone PDB line/type
+queries use PE RVAs (`address_space:"rva"`); PE files do not automatically
+load adjacent PDBs. Mach-O catalog views and deep metadata evaluate the first
+fat slice; Mach-O object section relocation tables, Objective-C runtime
+metadata, PDB local/scope/type-server tables and full source-level lifting
+for unsupported architectures remain out of scope. Pseudocode is heuristic:
 unresolved control flow, unsupported instructions and truncated or malformed
 bytecode remain explicitly marked rather than guessed.
 
@@ -700,9 +716,10 @@ Rust, a Rust v0 subset, and Go symbol escapes/middle-dot/ABI suffixes; summary
 exposes Go build ID/version/buildinfo/pclntab/type/func metadata, while full
 Go type/pclntab tables are not parsed.
 
-Not yet implemented: runtime debugging, core-dump inspection, binary
-comparison, copy-only patching, emulation, full DWARF location lists,
-annotations/comments persistence and non-ELF formats. Paged index/refs cache,
-cross-binary BSim databases, native binary signatures and section-less
-dependency parsing are implemented; signature
-patterns cover up to 256 bytes.
+Not included in v0.2.0: live process attach, process-memory writes and broad
+runtime instrumentation (deferred to v0.3.0), zstd-compressed DWARF decoding
+(reported explicitly as unsupported), full PDB local/scope/type-server tables,
+Mach-O Objective-C metadata/section relocation tables, exhaustive multi-slice
+fat-binary analysis and compiler-exact C recovery. Signature patterns cover
+up to 8,192 bytes; uncommon DWARF location-expression opcodes fall back to hex
+text. PDB source-line lookup uses RVA addresses.
