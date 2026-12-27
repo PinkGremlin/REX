@@ -4008,6 +4008,16 @@ def nlist(name,section,va):
 syms=nlist(b'_first',1,0)+nlist(b'_second',1,6)+nlist(b'_not_code',2,12)
 macho=header+seg+symcmd+startcmd+code+b'\x0f'+syms+strings+b'\x06\0'
 (d/'text.o').write_bytes(macho)
+# minimal Mach-O with build/source versions, export trie and dyld bind stream
+trie=bytes([0,1])+b'foo\0'+bytes([7])+bytes([2,0,0x20,0])
+bind=bytes([0x11,0x40])+b'_printf\0'+bytes([0x70,0x20,0x90,0])
+mseg=struct.pack('<II16sQQQQIIII',0x19,72,b'__TEXT',0x100000000,0x1000,0,0x1000,7,5,0,0)
+mbuild=struct.pack('<IIIIII',0x32,24,1,0x000b0203,0x000d0000,0)
+msrc=struct.pack('<IIQ',0x2a,16,(1<<40)|(2<<30)|(3<<20)|(4<<10)|5)
+trie_off=32+72+24+16+48; bind_off=trie_off+len(trie)
+mdyld=struct.pack('<IIIIIIIIIIII',0x80000022,48,0,0,bind_off,len(bind),0,0,0,0,trie_off,len(trie))
+mhdr=struct.pack('<IIIIIIII',0xfeedfacf,0x01000007,3,2,4,len(mseg)+len(mbuild)+len(msrc)+len(mdyld),0,0)
+(d/'meta.macho').write_bytes(mhdr+mseg+mbuild+msrc+mdyld+trie+bind)
 (d/'badcmd.o').write_bytes(macho[:36]+struct.pack('<I',cmdsz+8)+macho[40:])
 (d/'empty-fat.macho').write_bytes(b'\xca\xfe\xba\xbe\0\0\0\0')
 # Java class A
@@ -4138,6 +4148,22 @@ eocd=struct.pack('<IHHHHIIH',0x06054b50,0,0,65535,65535,len(central),0,0)
         assert md.status == .Code(0) && md.stdout.contains("\"engine_supported\":true")
         let meta = run_rex(["macho", object.clone()])?
         assert meta.status == .Code(0)
+        let msec = run_rex(["sections", object.clone(), "--limit", "4"])?
+        assert msec.status == .Code(0) && msec.stdout.contains("\"name\":\"__text\"")
+        assert msec.stdout.contains("\"segment\":\"__TEXT\"") && msec.stdout.contains("\"va\":\"0x0\"")
+        let msym = run_rex(["symbols", object.clone(), "--limit", "4"])?
+        assert msym.status == .Code(0) && msym.stdout.contains("\"name\":\"_first\"")
+        assert msym.stdout.contains("\"normalized_name\":\"first\"")
+        let mfn = run_rex(["functions", object.clone(), "--limit", "4"])?
+        assert mfn.status == .Code(0) && mfn.stdout.contains("\"name\":\"_first\"")
+        assert mfn.stdout.contains("\"table\":\"export\"")
+        let mdeep = run_rex(["macho", dir.join("meta.macho")?, "--limit", "5"])?
+        assert mdeep.status == .Code(0) && mdeep.stderr.is_empty()
+        assert mdeep.stdout.contains("\"min_os\":\"11.2.3\"") && mdeep.stdout.contains("\"sdk\":\"13.0.0\"")
+        assert mdeep.stdout.contains("\"source_version_string\":\"1.2.3.4.5\"")
+        assert mdeep.stdout.contains("\"name\":\"foo\"") && mdeep.stdout.contains("\"address\":\"0x100000020\"")
+        assert mdeep.stdout.contains("\"name\":\"_printf\"") && mdeep.stdout.contains("\"dylib_ordinal\":1")
+        assert mdeep.stdout.contains("\"exports_total\":1") && mdeep.stdout.contains("\"bindings_total\":1")
         let header = run_rex(["inspect", object.clone()])?
         assert header.status == .Code(0) && header.stdout.contains("\"format\":\"Mach-O\"")
         let mapped = run_rex(["map", object.clone(), "--va", "0x0"])?

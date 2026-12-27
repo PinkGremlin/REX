@@ -7,6 +7,202 @@ static int pe_catalog_name_match(const uint8_t *nm, size_t nl,
     return nl == flen && memcmp(nm, filter, flen) == 0;
 }
 
+static const uint8_t *mach_catalog_name(const uint8_t *nm, size_t nl,
+                                        size_t *dl)
+{
+    if (nm && nl > 1 && nm[0] == '_') {
+        if (dl) *dl = nl - 1;
+        return nm + 1;
+    }
+    if (dl) *dl = nl;
+    return nm;
+}
+
+static int mach_catalog_match(const uint8_t *nm, size_t nl,
+                              const uint8_t *filter, size_t flen)
+{
+    if (!flen) return 1;
+    if (pe_catalog_name_match(nm, nl, filter, flen)) return 1;
+    size_t dl = 0;
+    const uint8_t *dn = mach_catalog_name(nm, nl, &dl);
+    return pe_catalog_name_match(dn, dl, filter, flen);
+}
+
+static int emit_macho_cat_sections(Buf *out, const uint8_t *map, size_t sz,
+                                   uint64_t cursor, uint64_t limit,
+                                   const uint8_t *name, size_t name_len)
+{
+    MachCat c;
+    if (!mach_cat_open(map, sz, &c)) return AN_ERR_FORMAT;
+    if (cursor > c.nsecs) return AN_ERR_CURSOR;
+    buf_ch(out, '{');
+    int f = 1;
+    buf_dec_field(out, "schema_version", 1, &f);
+    buf_key(out, "items", &f);
+    buf_ch(out, '[');
+    uint64_t emitted = 0, more = 0, next = 0;
+    int first = 1;
+    for (uint64_t i = cursor; i < c.nsecs; ++i) {
+        const MachCatSec *x = &c.secs[i];
+        size_t nl = strlen(x->sect);
+        if (!mach_catalog_match((const uint8_t *)x->sect, nl, name, name_len))
+            continue;
+        if (emitted >= limit) { more = 1; next = i; break; }
+        if (!first) buf_ch(out, ',');
+        first = 0;
+        emitted++;
+        uint32_t stype = x->flags & 0xffu;
+        int zerofill = stype == 1 || stype == 0x0c || stype == 0x12;
+        int flags = ((x->initprot & 1u) ? 2 : 0)
+                  | ((x->initprot & 2u) ? 1 : 0)
+                  | ((x->initprot & 4u) ? 4 : 0);
+        buf_ch(out, '{');
+        int xf = 1;
+        buf_dec_field(out, "index", i, &xf);
+        buf_str_field(out, "name", (const uint8_t *)x->sect, nl, &xf);
+        buf_str_field(out, "segment", (const uint8_t *)x->seg, strlen(x->seg), &xf);
+        buf_dec_field(out, "section_type", stype, &xf);
+        buf_hex_field(out, "flags", (uint64_t)flags, &xf);
+        buf_hex_field(out, "size", x->size, &xf);
+        buf_hex_field(out, "virtual_size", x->size, &xf);
+        buf_hex_field(out, "virtual_address", x->addr, &xf);
+        buf_hex_field(out, "raw_offset", zerofill ? 0 : x->offset, &xf);
+        buf_hex_field(out, "raw_size", zerofill ? 0 : x->size, &xf);
+        if (!zerofill) buf_hex_field(out, "file_offset", x->offset, &xf);
+        buf_hex_field(out, "va", x->addr, &xf);
+        buf_hex_field(out, "characteristics", x->flags, &xf);
+        if (x->reserved1) buf_hex_field(out, "reserved1", x->reserved1, &xf);
+        if (x->reserved2) buf_hex_field(out, "reserved2", x->reserved2, &xf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    if (more) { buf_key(out, "next_cursor", &f); buf_hex_str(out, next); }
+    buf_key(out, "stop_reason", &f);
+    buf_json_cstr(out, more ? "page_limit" : "end", more ? 10 : 3);
+    buf_ch(out, '}');
+    return AN_OK;
+}
+
+static int emit_macho_cat_symbols(Buf *out, const uint8_t *map, size_t sz,
+                                  uint64_t cursor, uint64_t limit,
+                                  const uint8_t *name, size_t name_len,
+                                  int imports_only)
+{
+    MachCat c;
+    if (!mach_cat_open(map, sz, &c)) return AN_ERR_FORMAT;
+    buf_ch(out, '{');
+    int f = 1;
+    buf_dec_field(out, "schema_version", 1, &f);
+    buf_key(out, "items", &f);
+    buf_ch(out, '[');
+    uint64_t row = 0, emitted = 0, more = 0, next = 0;
+    int first = 1;
+    if (c.have_symtab && c.nsyms <= 2000000) {
+        for (uint64_t i = 0; i < c.nsyms; ++i) {
+            size_t nl = 0;
+            uint8_t ntype = 0, sect = 0;
+            uint64_t val = 0;
+            uint16_t desc = 0;
+            const uint8_t *nm = mach_cat_sym(&c, i, &nl, &ntype, &sect, &val, &desc);
+            if (!nm || (ntype & 0xe0)) continue;
+            uint8_t type = ntype & 0x0e;
+            int ext = (ntype & 0x01) != 0;
+            const char *kind = NULL;
+            const char *table = "symbol";
+            int symtype = 0;
+            if (type == 0x00 && ext) { kind = "import"; table = "import"; }
+            else if ((type == 0x0e || type == 0x0c) && ext) { kind = "export"; table = "export"; symtype = 2; }
+            else if (type == 0x02) { kind = "section"; symtype = (val < c.text_vm ? 0 : 2); }
+            else continue;
+            if (imports_only && !(type == 0x00 && ext)) continue;
+            if (!mach_catalog_match(nm, nl, name, name_len)) continue;
+            uint64_t ridx = row++;
+            if (ridx < cursor) continue;
+            if (emitted >= limit) { more = 1; next = ridx; break; }
+            if (!first) buf_ch(out, ',');
+            first = 0;
+            emitted++;
+            buf_ch(out, '{');
+            int xf = 1;
+            buf_dec_field(out, "index", ridx, &xf);
+            buf_str_field(out, "name", nm, nl, &xf);
+            size_t dl = 0;
+            const uint8_t *dn = mach_catalog_name(nm, nl, &dl);
+            if (dl != nl) buf_str_field(out, "normalized_name", dn, dl, &xf);
+            buf_hex_field(out, "value", val, &xf);
+            buf_hex_field(out, "size", 0, &xf);
+            buf_key(out, "table", &xf);
+            buf_json_cstr(out, table, strlen(table));
+            buf_dec_field(out, "binding", ext ? 1 : 0, &xf);
+            buf_dec_field(out, "symbol_type", symtype, &xf);
+            buf_dec_field(out, "section", sect, &xf);
+            buf_hex_field(out, "desc", desc, &xf);
+            buf_key(out, "kind", &xf);
+            buf_json_cstr(out, kind, strlen(kind));
+            buf_ch(out, '}');
+        }
+    }
+    /* Chained-fixups import list when no symbol-table imports suffice. */
+    if (imports_only && row == 0 && emitted < limit && !more && c.chained_off && c.chained_size >= 28
+        && c.chained_off <= c.len && c.chained_size <= c.len - c.chained_off) {
+        const uint8_t *d = c.base + c.chained_off;
+        uint32_t imports_off = c.h.be ? fmt_rd32be(d + 8) : rex_rd32(d + 8);
+        uint32_t symbols_off = c.h.be ? fmt_rd32be(d + 12) : rex_rd32(d + 12);
+        uint32_t count = c.h.be ? fmt_rd32be(d + 16) : rex_rd32(d + 16);
+        uint32_t fmt = c.h.be ? fmt_rd32be(d + 20) : rex_rd32(d + 20);
+        uint32_t sfmt = c.h.be ? fmt_rd32be(d + 24) : rex_rd32(d + 24);
+        uint64_t row_sz = fmt == 1 ? 4 : fmt == 2 ? 8 : fmt == 3 ? 16 : 0;
+        if (row_sz && sfmt == 0) {
+            for (uint64_t i = 0; i < count && i < 4096; ++i) {
+                uint64_t eoff = (uint64_t)imports_off + i * row_sz;
+                if (eoff + row_sz > c.chained_size) break;
+                uint64_t raw = rex_rd64(d + eoff);
+                uint32_t noff = (uint32_t)(raw >> 32);
+                if (fmt == 1) {
+                    raw = rex_rd32(d + eoff);
+                    noff = (uint32_t)(raw >> 9);
+                } else if (fmt == 2) {
+                    raw = rex_rd32(d + eoff);
+                    noff = (uint32_t)(raw >> 9);
+                }
+                uint64_t pos = (uint64_t)symbols_off + noff;
+                if (pos >= c.chained_size) continue;
+                const uint8_t *nm = d + pos;
+                const uint8_t *z = memchr(nm, 0, c.chained_size - pos);
+                if (!z) continue;
+                size_t nl = (size_t)(z - nm);
+                if (!mach_catalog_match(nm, nl, name, name_len)) continue;
+                uint64_t ridx = row++;
+                if (ridx < cursor) continue;
+                if (emitted >= limit) { more = 1; next = ridx; break; }
+                if (!first) buf_ch(out, ',');
+                first = 0;
+                emitted++;
+                buf_ch(out, '{');
+                int xf = 1;
+                buf_dec_field(out, "index", ridx, &xf);
+                buf_str_field(out, "name", nm, nl, &xf);
+                buf_hex_field(out, "value", 0, &xf);
+                buf_hex_field(out, "size", 0, &xf);
+                buf_key(out, "table", &xf);
+                buf_json_cstr(out, "import", 6);
+                buf_dec_field(out, "binding", 1, &xf);
+                buf_dec_field(out, "symbol_type", 0, &xf);
+                buf_dec_field(out, "section", 0, &xf);
+                buf_key(out, "kind", &xf);
+                buf_json_cstr(out, "import", 6);
+                buf_ch(out, '}');
+            }
+        }
+    }
+    buf_ch(out, ']');
+    if (more) { buf_key(out, "next_cursor", &f); buf_hex_str(out, next); }
+    buf_key(out, "stop_reason", &f);
+    buf_json_cstr(out, more ? "page_limit" : "end", more ? 10 : 3);
+    buf_ch(out, '}');
+    return AN_OK;
+}
+
 static void coff_cat_section_bases(const uint8_t *map, const CoffInfo *ci,
                                    uint64_t *bases, uint8_t *execs)
 {
@@ -188,8 +384,9 @@ static int emit_image_sections_query(Buf *out, const uint8_t *path, size_t path_
             fmt_close_map(map, sz);
             return cr;
         }
+        int cr = emit_macho_cat_sections(out, map, sz, cursor, limit, name, name_len);
         fmt_close_map(map, sz);
-        return AN_ERR_FORMAT;
+        return cr;
     }
     if (cursor > m.nsecs) { fmt_close_map(map, sz); return AN_ERR_CURSOR; }
     buf_ch(out, '{');
@@ -253,8 +450,13 @@ static int emit_image_imports_query(Buf *out, const uint8_t *path, size_t path_l
 
     PeMeta m;
     if (!pe_parse_meta(map, sz, &m)) {
+        int cr = emit_macho_cat_symbols(out, map, sz, cursor, limit, name, name_len, 1);
+        if (cr == AN_ERR_FORMAT) {
+            fmt_close_map(map, sz);
+            return AN_ERR_FORMAT;
+        }
         fmt_close_map(map, sz);
-        return AN_ERR_FORMAT;
+        return cr;
     }
     buf_ch(out, '{');
     int f = 1;
@@ -369,8 +571,9 @@ static int emit_image_symbols_query(Buf *out, const uint8_t *path, size_t path_l
             fmt_close_map(map, sz);
             return cr;
         }
+        int cr = emit_macho_cat_symbols(out, map, sz, cursor, limit, name, name_len, 0);
         fmt_close_map(map, sz);
-        return AN_ERR_FORMAT;
+        return cr;
     }
     buf_ch(out, '{');
     int f = 1;
@@ -474,7 +677,7 @@ static void pe_cat_add_func(PeCatFunc *arr, size_t *n, size_t cap,
                             uint64_t va, uint64_t size, const uint8_t *nm,
                             size_t nl, const char *table)
 {
-    if (!va || *n >= cap) return;
+    if (*n >= cap) return;
     for (size_t i = 0; i < *n; ++i) {
         if (arr[i].va == va) {
             if (strcmp(table, "export") == 0 && arr[i].ext_name == NULL) {
@@ -500,6 +703,92 @@ static void pe_cat_add_func(PeCatFunc *arr, size_t *n, size_t cap,
     }
 }
 
+static int emit_macho_cat_functions(Buf *out, const uint8_t *map, size_t sz,
+                                    uint64_t cursor, uint64_t limit,
+                                    const uint8_t *name, size_t name_len)
+{
+    MachCat c;
+    if (!mach_cat_open(map, sz, &c)) return AN_ERR_FORMAT;
+    size_t cap = 8192, n = 0;
+    PeCatFunc *arr = calloc(cap, sizeof *arr);
+    if (!arr) return AN_ERR_OOM;
+    if (c.have_symtab && c.nsyms <= 2000000) {
+        for (uint64_t i = 0; i < c.nsyms && n < cap; ++i) {
+            size_t nl = 0;
+            uint8_t ntype = 0, sect = 0;
+            uint64_t val = 0;
+            const uint8_t *nm = mach_cat_sym(&c, i, &nl, &ntype, &sect, &val, NULL);
+            if (!nm || (ntype & 0xe0)) continue;
+            uint8_t type = ntype & 0x0e;
+            int ext = (ntype & 0x01) != 0;
+            if (type != 0x0e && type != 0x0c) continue;
+            if (sect == 0 || sect > c.nsecs) continue;
+            const MachCatSec *ms = &c.secs[sect - 1];
+            if (!((ms->flags & 0x80000400u) || (ms->flags & 0xffu) == 8))
+                continue;
+            if (val < ms->addr || val >= ms->addr + ms->size) continue;
+            pe_cat_add_func(arr, &n, cap, val, 0, nm, nl, ext ? "export" : "symbol");
+        }
+    }
+    if (c.have_text && c.fnstarts_off && c.fnstarts_size
+        && c.fnstarts_off <= c.len && c.fnstarts_size <= c.len - c.fnstarts_off
+        && c.fnstarts_size <= (8u << 20)) {
+        const uint8_t *fp = c.base + c.fnstarts_off;
+        size_t fsz = (size_t)c.fnstarts_size, pos = 0;
+        uint64_t cur = c.text_vm;
+        while (pos < fsz && n < cap) {
+            uint64_t d = 0;
+            if (!macho_uleb(fp, fsz, &pos, &d) || d == 0) break;
+            if (cur > UINT64_MAX - d) break;
+            cur += d;
+            pe_cat_add_func(arr, &n, cap, cur, 0, NULL, 0, "function_starts");
+        }
+    }
+    if (n > 1) qsort(arr, n, sizeof *arr, pe_cat_func_cmp);
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (!arr[i].size && arr[i + 1].va > arr[i].va)
+            arr[i].size = arr[i + 1].va - arr[i].va;
+    buf_ch(out, '{');
+    int f = 1;
+    buf_dec_field(out, "schema_version", 1, &f);
+    buf_key(out, "items", &f);
+    buf_ch(out, '[');
+    uint64_t emitted = 0, more = 0, next = 0;
+    int first = 1;
+    for (uint64_t i = cursor; i < n; ++i) {
+        const uint8_t *nm = arr[i].ext_name ? arr[i].ext_name
+                                            : (const uint8_t *)arr[i].name;
+        size_t nl = arr[i].ext_name ? arr[i].ext_len : strlen(arr[i].name);
+        if (!mach_catalog_match(nm, nl, name, name_len)) continue;
+        if (emitted >= limit) { more = 1; next = i; break; }
+        if (!first) buf_ch(out, ',');
+        first = 0;
+        emitted++;
+        buf_ch(out, '{');
+        int xf = 1;
+        buf_dec_field(out, "index", i, &xf);
+        buf_str_field(out, "name", nm, nl, &xf);
+        size_t dl = 0;
+        const uint8_t *dn = mach_catalog_name(nm, nl, &dl);
+        if (dl != nl) buf_str_field(out, "normalized_name", dn, dl, &xf);
+        buf_hex_field(out, "value", arr[i].va, &xf);
+        buf_hex_field(out, "size", arr[i].size, &xf);
+        buf_key(out, "table", &xf);
+        buf_json_cstr(out, arr[i].table, strlen(arr[i].table));
+        buf_dec_field(out, "binding", 1, &xf);
+        buf_dec_field(out, "symbol_type", 2, &xf);
+        buf_dec_field(out, "section", 0, &xf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    if (more) { buf_key(out, "next_cursor", &f); buf_hex_str(out, next); }
+    buf_key(out, "stop_reason", &f);
+    buf_json_cstr(out, more ? "page_limit" : "end", more ? 10 : 3);
+    buf_ch(out, '}');
+    free(arr);
+    return AN_OK;
+}
+
 static int emit_image_functions_query(Buf *out, const uint8_t *path, size_t path_len,
                                       uint64_t cursor, uint64_t limit,
                                       const uint8_t *name, size_t name_len)
@@ -518,8 +807,9 @@ static int emit_image_functions_query(Buf *out, const uint8_t *path, size_t path
             fmt_close_map(map, sz);
             return cr;
         }
+        int cr = emit_macho_cat_functions(out, map, sz, cursor, limit, name, name_len);
         fmt_close_map(map, sz);
-        return AN_ERR_FORMAT;
+        return cr;
     }
     size_t cap = 8192, n = 0;
     PeCatFunc *arr = calloc(cap, sizeof *arr);

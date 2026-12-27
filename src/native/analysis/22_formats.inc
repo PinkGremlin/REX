@@ -814,6 +814,623 @@ static const char *macho_filetype_name(uint32_t t)
     }
 }
 
+typedef struct {
+    char name[17];
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    uint32_t nsects;
+} MachSegInfo;
+
+typedef struct {
+    Buf *out;
+    const uint8_t *trie;
+    size_t size;
+    uint8_t *seen;
+    uint64_t visited;
+    uint64_t total;
+    uint64_t emitted;
+    uint64_t cap;
+    int truncated;
+    int first;
+    uint64_t text_vm;
+    int have_text;
+} MachTrieWalk;
+
+static int mach_sleb(const uint8_t *p, size_t sz, size_t *pos, int64_t *out)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    uint8_t b = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (*pos >= sz) return 0;
+        b = p[(*pos)++];
+        v |= (uint64_t)(b & 0x7f) << shift;
+        shift += 7;
+        if (!(b & 0x80)) break;
+    }
+    if (shift < 64 && (b & 0x40))
+        v |= ~0ull << shift;
+    *out = (int64_t)v;
+    return 1;
+}
+
+static void mach_fmt_version(uint32_t v, char *out, size_t cap)
+{
+    snprintf(out, cap, "%u.%u.%u", (v >> 16) & 0xffffu,
+             (v >> 8) & 0xffu, v & 0xffu);
+}
+
+static void mach_fmt_source_version(uint64_t v, char *out, size_t cap)
+{
+    snprintf(out, cap, "%llu.%llu.%llu.%llu.%llu",
+             (unsigned long long)((v >> 40) & 0xffffffu),
+             (unsigned long long)((v >> 30) & 0x3ffu),
+             (unsigned long long)((v >> 20) & 0x3ffu),
+             (unsigned long long)((v >> 10) & 0x3ffu),
+             (unsigned long long)(v & 0x3ffu));
+}
+
+static const char *mach_platform_name(uint32_t p)
+{
+    switch (p) {
+    case 1: return "macos";
+    case 2: return "ios";
+    case 3: return "tvos";
+    case 4: return "watchos";
+    case 5: return "bridgeos";
+    case 6: return "maccatalyst";
+    case 7: return "iossimulator";
+    case 8: return "tvossimulator";
+    case 9: return "watchossimulator";
+    case 10: return "driverkit";
+    default: return "unknown";
+    }
+}
+
+static const char *mach_tool_name(uint32_t t)
+{
+    switch (t) {
+    case 1: return "clang";
+    case 2: return "swift";
+    case 3: return "ld";
+    default: return "unknown";
+    }
+}
+
+static const char *mach_bind_type_name(int t)
+{
+    switch (t) {
+    case 0: return "pointer";
+    case 1: return "text_absolute32";
+    case 2: return "text_pcrel32";
+    default: return "unknown";
+    }
+}
+
+static const char *mach_reloc_type_name(uint32_t cpu, uint32_t t)
+{
+    if (cpu == 0x01000007) {
+        static const char *const x[] = {
+            "X86_64_RELOC_UNSIGNED", "X86_64_RELOC_SIGNED",
+            "X86_64_RELOC_BRANCH", "X86_64_RELOC_GOT_LOAD",
+            "X86_64_RELOC_GOT", "X86_64_RELOC_SUBTRACTOR",
+            "X86_64_RELOC_SIGNED_1", "X86_64_RELOC_SIGNED_2",
+            "X86_64_RELOC_SIGNED_4", "X86_64_RELOC_TLV",
+            "X86_64_RELOC_PAIR",
+        };
+        return t < sizeof x / sizeof x[0] ? x[t] : "unknown";
+    }
+    if (cpu == 0x0100000c) {
+        static const char *const a[] = {
+            "ARM64_RELOC_UNSIGNED", "ARM64_RELOC_SUBTRACTOR",
+            "ARM64_RELOC_BRANCH26", "ARM64_RELOC_PAGE21",
+            "ARM64_RELOC_PAGEOFF12", "ARM64_RELOC_GOT_LOAD_PAGE21",
+            "ARM64_RELOC_GOT_LOAD_PAGEOFF12", "ARM64_RELOC_POINTER_TO_GOT",
+            "ARM64_RELOC_TLVP_LOAD_PAGE21", "ARM64_RELOC_TLVP_LOAD_PAGEOFF12",
+            "ARM64_RELOC_ADDEND", "ARM64_RELOC_AUTHENTICATED_POINTER",
+        };
+        return t < sizeof a / sizeof a[0] ? a[t] : "unknown";
+    }
+    return "unknown";
+}
+
+static void mach_trie_walk(MachTrieWalk *w, uint64_t node, const char *prefix,
+                           size_t plen, int depth)
+{
+    if (depth > 64 || node >= w->size || w->visited >= 8192) {
+        w->truncated = 1;
+        return;
+    }
+    if (w->seen[node]) return;
+    w->seen[node] = 1;
+    w->visited++;
+    size_t pos = (size_t)node;
+    uint64_t tsize = 0;
+    if (!macho_uleb(w->trie, w->size, &pos, &tsize) || tsize > w->size - pos)
+        return;
+    size_t tend = pos + (size_t)tsize;
+    if (tsize) {
+        size_t q = pos;
+        uint64_t flags = 0, val = 0, ord = 0;
+        int reexport = 0, weak = 0, stub_resolver = 0, have_val = 0;
+        const uint8_t *imp = NULL;
+        size_t il = 0;
+        if (macho_uleb(w->trie, tend, &q, &flags)) {
+            reexport = (flags & 0x08u) != 0;
+            weak = (flags & 0x04u) != 0;
+            stub_resolver = (flags & 0x10u) != 0;
+            if (reexport) {
+                if (macho_uleb(w->trie, tend, &q, &ord) && q < tend) {
+                    const uint8_t *z = memchr(w->trie + q, 0, tend - q);
+                    if (z) { imp = w->trie + q; il = (size_t)(z - imp); }
+                }
+            } else if (macho_uleb(w->trie, tend, &q, &val)) {
+                have_val = 1;
+                if (stub_resolver && q < tend) {
+                    uint64_t resolver = 0;
+                    (void)macho_uleb(w->trie, tend, &q, &resolver);
+                }
+            }
+        }
+        w->total++;
+        if (w->emitted >= w->cap) {
+            w->truncated = 1;
+        } else {
+            if (!w->first) buf_ch(w->out, ',');
+            w->first = 0;
+            w->emitted++;
+            buf_ch(w->out, '{');
+            int xf = 1;
+            buf_str_field(w->out, "name", (const uint8_t *)prefix, plen, &xf);
+            buf_hex_field(w->out, "flags", flags, &xf);
+            buf_dec_field(w->out, "kind", flags & 3u, &xf);
+            buf_bool_field(w->out, "weak", weak, &xf);
+            if (reexport) {
+                buf_bool_field(w->out, "reexport", 1, &xf);
+                buf_dec_field(w->out, "reexport_ordinal", ord, &xf);
+                if (imp) buf_str_field(w->out, "reexport_name", imp, il, &xf);
+            } else if (have_val) {
+                uint64_t va = w->have_text && val <= UINT64_MAX - w->text_vm
+                            ? w->text_vm + val : val;
+                buf_hex_field(w->out, "address", va, &xf);
+                buf_hex_field(w->out, "offset", val, &xf);
+                if (stub_resolver) buf_bool_field(w->out, "stub_and_resolver", 1, &xf);
+            }
+            buf_ch(w->out, '}');
+        }
+    }
+    pos = tend;
+    if (pos < w->size) {
+        uint8_t nchild = w->trie[pos++];
+        for (uint32_t i = 0; i < nchild; ++i) {
+            if (pos >= w->size) return;
+            const uint8_t *nm = w->trie + pos;
+            const uint8_t *z = memchr(nm, 0, w->size - pos);
+            if (!z) return;
+            size_t nl = (size_t)(z - nm);
+            pos += nl + 1;
+            uint64_t child = 0;
+            if (!macho_uleb(w->trie, w->size, &pos, &child)) return;
+            if (plen + nl >= 255) { w->truncated = 1; continue; }
+            char next[256];
+            memcpy(next, prefix, plen);
+            memcpy(next + plen, nm, nl);
+            next[plen + nl] = 0;
+            mach_trie_walk(w, child, next, plen + nl, depth + 1);
+        }
+    }
+}
+
+static void mach_emit_exports(Buf *out, const uint8_t *map, size_t sz,
+                              uint64_t off, uint64_t len, uint64_t limit,
+                              uint64_t text_vm, int have_text, int *f)
+{
+    buf_key(out, "export_items", f);
+    buf_ch(out, '[');
+    uint64_t total = 0, emitted = 0;
+    int trunc = 0;
+    if (off && len && off <= sz && len <= sz - off && len <= (4ull << 20)) {
+        MachTrieWalk w;
+        memset(&w, 0, sizeof w);
+        w.out = out;
+        w.trie = map + off;
+        w.size = (size_t)len;
+        w.seen = calloc((size_t)len, 1);
+        w.cap = limit && limit < 512 ? limit : 512;
+        w.first = 1;
+        w.text_vm = text_vm;
+        w.have_text = have_text;
+        if (w.seen) {
+            mach_trie_walk(&w, 0, "", 0, 0);
+            total = w.total;
+            emitted = w.emitted;
+            trunc = w.truncated;
+            free(w.seen);
+        } else {
+            trunc = 1;
+        }
+    } else if (len) {
+        trunc = 1;
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "exports_total", total, f);
+    buf_dec_field(out, "exports_emitted", emitted, f);
+    buf_bool_field(out, "exports_truncated", trunc, f);
+}
+
+typedef struct {
+    Buf *out;
+    const MachSegInfo *segs;
+    size_t nsegs;
+    const uint8_t *const *dylibs;
+    const size_t *dylib_lens;
+    size_t ndylibs;
+    const uint8_t *symtab;
+    uint64_t nsyms;
+    const uint8_t *strtab;
+    uint64_t strsize;
+    const MachHdr *hdr;
+    uint64_t total, emitted, cap;
+    int first, trunc;
+    const char *stream_name;
+} MachBindCtx;
+
+static void mach_emit_bind_one(MachBindCtx *bc, int ordinal, int type,
+                               int segidx, uint64_t segoff, int64_t addend,
+                               const char *sym, size_t symlen, int symflags,
+                               int is_lazy)
+{
+    bc->total++;
+    if (bc->emitted >= bc->cap) { bc->trunc = 1; return; }
+    if (!bc->first) buf_ch(bc->out, ',');
+    bc->first = 0;
+    bc->emitted++;
+    buf_ch(bc->out, '{');
+    int xf = 1;
+    buf_key(bc->out, "stream", &xf);
+    buf_json_cstr(bc->out, bc->stream_name, strlen(bc->stream_name));
+    buf_str_field(bc->out, "name", (const uint8_t *)sym, symlen, &xf);
+    buf_hex_field(bc->out, "type", (uint64_t)type, &xf);
+    buf_key(bc->out, "type_name", &xf);
+    buf_json_cstr(bc->out, mach_bind_type_name(type), strlen(mach_bind_type_name(type)));
+    buf_i64_field(bc->out, "dylib_ordinal", ordinal, &xf);
+    const uint8_t *dyl = NULL;
+    size_t dyl_len = 0;
+    if (ordinal > 0 && (size_t)ordinal <= bc->ndylibs) {
+        dyl = bc->dylibs[ordinal - 1];
+        dyl_len = bc->dylib_lens[ordinal - 1];
+    } else if (ordinal == -1) {
+        dyl = (const uint8_t *)"main_executable";
+        dyl_len = 15;
+    } else if (ordinal == -2) {
+        dyl = (const uint8_t *)"flat_lookup";
+        dyl_len = 11;
+    } else if (ordinal == -3) {
+        dyl = (const uint8_t *)"weak_lookup";
+        dyl_len = 11;
+    } else if (ordinal == 0) {
+        dyl = (const uint8_t *)"self";
+        dyl_len = 4;
+    }
+    if (dyl) buf_str_field(bc->out, "dylib", dyl, dyl_len, &xf);
+    if (segidx >= 0 && (size_t)segidx < bc->nsegs) {
+        buf_dec_field(bc->out, "segment", (uint64_t)segidx, &xf);
+        buf_hex_field(bc->out, "segment_offset", segoff, &xf);
+        uint64_t va = bc->segs[segidx].vmaddr;
+        if (va <= UINT64_MAX - segoff)
+            buf_hex_field(bc->out, "address", va + segoff, &xf);
+    }
+    if (addend) buf_i64_field(bc->out, "addend", addend, &xf);
+    if (symflags & 1) buf_bool_field(bc->out, "weak_import", 1, &xf);
+    if (is_lazy) buf_bool_field(bc->out, "lazy", 1, &xf);
+    buf_ch(bc->out, '}');
+}
+
+static void mach_emit_bind_stream(MachBindCtx *bc, const uint8_t *stream,
+                                  size_t size, int ptrsize, int is_lazy)
+{
+    size_t pos = 0;
+    uint64_t ops = 0;
+    int ordinal = 0, type = 0, flags = 0, segidx = -1;
+    uint64_t segoff = 0;
+    int64_t addend = 0;
+    char sym[512];
+    size_t symlen = 0;
+    while (pos < size && ops++ < 16384) {
+        uint8_t b = stream[pos++];
+        uint8_t op = b & 0xf0u, imm = b & 0x0fu;
+        if (op == 0x00) continue;
+        if (op == 0x10) { ordinal = imm; continue; }
+        if (op == 0x20) {
+            uint64_t v = 0;
+            if (!macho_uleb(stream, size, &pos, &v)) break;
+            ordinal = (int)v;
+            continue;
+        }
+        if (op == 0x30) {
+            ordinal = (imm & 8u) ? (int)(int8_t)(imm | 0xf0u) : (int)imm;
+            continue;
+        }
+        if (op == 0x40) {
+            flags = imm;
+            size_t z = pos;
+            while (z < size && stream[z]) z++;
+            if (z >= size) break;
+            symlen = z - pos;
+            if (symlen >= sizeof sym) symlen = sizeof sym - 1;
+            memcpy(sym, stream + pos, symlen);
+            sym[symlen] = 0;
+            pos = z + 1;
+            continue;
+        }
+        if (op == 0x50) { type = imm; continue; }
+        if (op == 0x60) {
+            if (!mach_sleb(stream, size, &pos, &addend)) break;
+            continue;
+        }
+        if (op == 0x70) {
+            uint64_t v = 0;
+            if (!macho_uleb(stream, size, &pos, &v)) break;
+            segidx = imm;
+            segoff = v;
+            continue;
+        }
+        if (op == 0x80) {
+            uint64_t v = 0;
+            if (!macho_uleb(stream, size, &pos, &v)) break;
+            segoff += v;
+            continue;
+        }
+        if (op == 0x90) {
+            mach_emit_bind_one(bc, ordinal, type, segidx, segoff, addend,
+                               sym, symlen, flags, is_lazy);
+            segoff += (uint64_t)ptrsize;
+            continue;
+        }
+        if (op == 0xa0) {
+            uint64_t v = 0;
+            if (!macho_uleb(stream, size, &pos, &v)) break;
+            mach_emit_bind_one(bc, ordinal, type, segidx, segoff, addend,
+                               sym, symlen, flags, is_lazy);
+            segoff += v + (uint64_t)ptrsize;
+            continue;
+        }
+        if (op == 0xb0) {
+            mach_emit_bind_one(bc, ordinal, type, segidx, segoff, addend,
+                               sym, symlen, flags, is_lazy);
+            segoff += (uint64_t)imm * (uint64_t)ptrsize + (uint64_t)ptrsize;
+            continue;
+        }
+        if (op == 0xc0) {
+            uint64_t count = 0, skip = 0;
+            if (!macho_uleb(stream, size, &pos, &count)
+                || !macho_uleb(stream, size, &pos, &skip))
+                break;
+            if (count > 4096) count = 4096;
+            for (uint64_t i = 0; i < count; ++i) {
+                mach_emit_bind_one(bc, ordinal, type, segidx, segoff, addend,
+                                   sym, symlen, flags, is_lazy);
+                segoff += skip + (uint64_t)ptrsize;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+static void mach_emit_chained(Buf *out, const uint8_t *map, size_t sz,
+                              uint64_t off, uint64_t len, uint64_t limit, int *f)
+{
+    buf_key(out, "chained_fixups", f);
+    if (!off || !len || off > sz || len > sz - off || len < 28) {
+        buf_lit(out, "null");
+        return;
+    }
+    const uint8_t *d = map + off;
+    uint32_t version = rex_rd32(d), starts_off = rex_rd32(d + 4);
+    uint32_t imports_off = rex_rd32(d + 8), symbols_off = rex_rd32(d + 12);
+    uint32_t imports_count = rex_rd32(d + 16), imports_format = rex_rd32(d + 20);
+    uint32_t symbols_format = rex_rd32(d + 24);
+    (void)starts_off;
+    buf_ch(out, '{');
+    int cf = 1;
+    buf_hex_field(out, "version", version, &cf);
+    buf_hex_field(out, "imports_format", imports_format, &cf);
+    buf_hex_field(out, "symbols_format", symbols_format, &cf);
+    buf_dec_field(out, "imports_count", imports_count, &cf);
+    uint64_t row_sz = imports_format == 1 ? 4 : imports_format == 2 ? 8
+                    : imports_format == 3 ? 16 : 0;
+    int symbols_ok = symbols_format == 0 && symbols_off <= len
+                  && imports_off <= len && row_sz;
+    uint64_t cap = limit && limit < 512 ? limit : 512;
+    uint64_t emitted = 0, parsed = 0;
+    int trunc = 0;
+    buf_key(out, "import_items", &cf);
+    buf_ch(out, '[');
+    if (symbols_ok) {
+        for (uint64_t i = 0; i < imports_count && i < 4096; ++i) {
+            uint64_t eoff = (uint64_t)imports_off + i * row_sz;
+            if (eoff < imports_off || eoff + row_sz < eoff || eoff + row_sz > len) {
+                trunc = 1;
+                break;
+            }
+            uint64_t name_off = 0;
+            int64_t addend = 0;
+            uint32_t lib_ord = 0;
+            int weak = 0;
+            if (imports_format == 1) {
+                uint32_t raw32 = rex_rd32(d + eoff);
+                lib_ord = raw32 & 0xffu;
+                weak = (int)((raw32 >> 8) & 1u);
+                name_off = raw32 >> 9;
+            } else if (imports_format == 2) {
+                uint32_t raw32 = rex_rd32(d + eoff);
+                lib_ord = raw32 & 0xffu;
+                weak = (int)((raw32 >> 8) & 1u);
+                name_off = raw32 >> 9;
+                addend = (int32_t)rex_rd32(d + eoff + 4);
+            } else {
+                uint64_t raw = rex_rd64(d + eoff);
+                lib_ord = (uint32_t)(raw & 0xffffu);
+                weak = (int)((raw >> 16) & 1u);
+                name_off = raw >> 32;
+                addend = (int64_t)rex_rd64(d + eoff + 8);
+            }
+            parsed++;
+            if (emitted >= cap) { trunc = 1; continue; }
+            if (!symbols_ok) continue;
+            uint64_t noff = (uint64_t)symbols_off + name_off;
+            if (noff >= len) { trunc = 1; continue; }
+            const uint8_t *nm = d + noff;
+            const uint8_t *z = memchr(nm, 0, len - noff);
+            size_t nl = z ? (size_t)(z - nm) : (len - noff < 256 ? (size_t)(len - noff) : 256);
+            if (emitted) buf_ch(out, ',');
+            buf_ch(out, '{');
+            int xf = 1;
+            buf_dec_field(out, "index", i, &xf);
+            buf_str_field(out, "name", nm, nl, &xf);
+            buf_hex_field(out, "lib_ordinal", lib_ord, &xf);
+            buf_bool_field(out, "weak_import", weak, &xf);
+            buf_hex_field(out, "symbol_offset", name_off, &xf);
+            if (addend) buf_i64_field(out, "addend", addend, &xf);
+            buf_ch(out, '}');
+            emitted++;
+            if (emitted == cap && i + 1 < imports_count) { trunc = 1; }
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "imports_parsed", parsed, &cf);
+    buf_dec_field(out, "imports_emitted", emitted, &cf);
+    buf_bool_field(out, "imports_truncated", trunc, &cf);
+    buf_ch(out, '}');
+}
+
+static void mach_emit_function_starts(Buf *out, const uint8_t *map, size_t sz,
+                                      uint64_t off, uint64_t len, uint64_t limit,
+                                      uint64_t text_vm, int have_text, int *f)
+{
+    uint64_t total = 0, emitted = 0;
+    int trunc = 0;
+    buf_key(out, "function_starts", f);
+    buf_ch(out, '[');
+    if (have_text && off && len && off <= sz && len <= sz - off && len <= (8ull << 20)) {
+        const uint8_t *p = map + off;
+        size_t fsz = (size_t)len, pos = 0;
+        uint64_t cur = text_vm;
+        while (pos < fsz && total < 262144) {
+            uint64_t d = 0;
+            if (!macho_uleb(p, fsz, &pos, &d) || d == 0) break;
+            if (cur > UINT64_MAX - d) break;
+            cur += d;
+            total++;
+            if (emitted >= (limit && limit < 512 ? limit : 512)) {
+                trunc = 1;
+                continue;
+            }
+            if (emitted) buf_ch(out, ',');
+            buf_hex_str(out, cur);
+            emitted++;
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "function_starts_total", total, f);
+    buf_dec_field(out, "function_starts_emitted", emitted, f);
+    buf_bool_field(out, "function_starts_truncated", trunc, f);
+}
+
+static const uint8_t *mach_sym_name_at(const uint8_t *map, size_t sz, uint64_t off,
+                                       uint64_t len, const MachHdr *h, uint64_t idx,
+                                       uint64_t symoff, uint64_t nsyms,
+                                       uint64_t stroff, uint64_t strsize,
+                                       size_t *outlen)
+{
+    if (!h || idx >= nsyms || symoff > off + len || stroff > off + len) return NULL;
+    size_t entsz = h->is64 ? 16 : 12;
+    uint64_t sym_off = off + symoff + idx * entsz;
+    if (sym_off + entsz > off + len) return NULL;
+    const uint8_t *np = map + sym_off;
+    uint32_t strx = h->be ? fmt_rd32be(np) : rex_rd32(np);
+    if (strx >= strsize || off + stroff + strx >= sz) return NULL;
+    const uint8_t *nm = map + off + stroff + strx;
+    size_t maxl = (size_t)(strsize - strx);
+    size_t nl = 0;
+    while (nl < maxl && nm[nl]) nl++;
+    if (outlen) *outlen = nl;
+    return nm;
+}
+
+static void mach_emit_relocs(Buf *out, const uint8_t *map, size_t sz, uint64_t off,
+                             uint64_t len, const MachHdr *h, uint64_t ext_off,
+                             uint64_t ext_count, uint64_t loc_off, uint64_t loc_count,
+                             uint64_t limit, uint64_t symoff, uint64_t nsyms,
+                             uint64_t stroff, uint64_t strsize, int *f)
+{
+    uint64_t total = ext_count + loc_count;
+    uint64_t cap = limit && limit < 512 ? limit : 512;
+    uint64_t emitted = 0;
+    int trunc = 0;
+    buf_key(out, "relocation_items", f);
+    buf_ch(out, '[');
+    for (int table = 0; table < 2; ++table) {
+        uint64_t roff = table == 0 ? ext_off : loc_off;
+        uint64_t rcount = table == 0 ? ext_count : loc_count;
+        if (rcount > 4096) rcount = 4096;
+        for (uint64_t i = 0; i < rcount; ++i) {
+            if (roff > len || (uint64_t)i > (len - roff) / 8
+                || off > sz || off + roff + (uint64_t)i * 8 + 8 > sz
+                || off + roff + (uint64_t)i * 8 + 8 < off) {
+                trunc = 1;
+                break;
+            }
+            uint64_t eoff = off + roff + i * 8;
+            const uint8_t *rp = map + eoff;
+            uint32_t w0 = h->be ? fmt_rd32be(rp) : rex_rd32(rp);
+            uint32_t w1 = h->be ? fmt_rd32be(rp + 4) : rex_rd32(rp + 4);
+            int scattered = (w0 & 0x80000000u) != 0;
+            if (emitted >= cap) { trunc = 1; continue; }
+            if (emitted) buf_ch(out, ',');
+            buf_ch(out, '{');
+            int xf = 1;
+            buf_dec_field(out, "index", emitted, &xf);
+            buf_key(out, "table", &xf);
+            buf_json_cstr(out, table == 0 ? "external" : "local", table == 0 ? 8 : 5);
+            if (scattered) {
+                buf_bool_field(out, "scattered", 1, &xf);
+                buf_hex_field(out, "raw0", w0, &xf);
+                buf_hex_field(out, "raw1", w1, &xf);
+            } else {
+                int32_t addr = (int32_t)w0;
+                uint32_t symnum = w1 & 0x00ffffffu;
+                uint32_t pcrel = (w1 >> 24) & 1u;
+                uint32_t length = (w1 >> 25) & 3u;
+                uint32_t ext = (w1 >> 27) & 1u;
+                uint32_t rtype = (w1 >> 28) & 0x0fu;
+                buf_i64_field(out, "address", addr, &xf);
+                buf_hex_field(out, "symbolnum", symnum, &xf);
+                buf_bool_field(out, "pcrel", (int)pcrel, &xf);
+                buf_dec_field(out, "length", length, &xf);
+                buf_bool_field(out, "extern", (int)ext, &xf);
+                buf_dec_field(out, "type", rtype, &xf);
+                buf_key(out, "type_name", &xf);
+                const char *tn = mach_reloc_type_name(h->cputype, rtype);
+                buf_json_cstr(out, tn, strlen(tn));
+                if (ext && symnum < nsyms) {
+                    size_t nl = 0;
+                    const uint8_t *nm = mach_sym_name_at(map, sz, off, len, h,
+                                                         symnum, symoff, nsyms,
+                                                         stroff, strsize, &nl);
+                    if (nm && nl) buf_str_field(out, "symbol", nm, nl, &xf);
+                }
+            }
+            buf_ch(out, '}');
+            emitted++;
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "relocations_total", total, f);
+    buf_dec_field(out, "relocations_emitted", emitted, f);
+    buf_bool_field(out, "relocations_truncated", trunc || total > emitted, f);
+}
+
 static void mach_emit_thin(Buf *out, const uint8_t *map, size_t sz,
                            uint64_t off, uint64_t len, uint64_t cursor,
                            uint64_t limit, int *f)
@@ -843,6 +1460,13 @@ static void mach_emit_thin(Buf *out, const uint8_t *map, size_t sz,
     buf_hex_field(out, "filetype_id", h.filetype, &hf);
     buf_dec_field(out, "ncmds", h.ncmds, &hf);
     buf_hex_field(out, "flags", h.flags, &hf);
+    buf_bool_field(out, "pie", (h.flags & 0x200000u) != 0, &hf);
+    buf_bool_field(out, "allow_stack_execution", (h.flags & 0x20000u) != 0, &hf);
+    buf_bool_field(out, "nx_stack", (h.flags & 0x20000u) == 0, &hf);
+    buf_bool_field(out, "no_heap_execution", (h.flags & 0x1000000u) != 0, &hf);
+    buf_bool_field(out, "two_level", (h.flags & 0x80u) != 0, &hf);
+    buf_bool_field(out, "weak_defines", (h.flags & 0x8000u) != 0, &hf);
+    buf_bool_field(out, "setuid_safe", (h.flags & 0x80000u) != 0, &hf);
     buf_ch(out, '}');
 
     uint64_t hdrsz = h.is64 ? 32 : 28;
@@ -858,17 +1482,28 @@ static void mach_emit_thin(Buf *out, const uint8_t *map, size_t sz,
     int have_symtab = 0;
     uint32_t code_sig_off = 0, code_sig_size = 0;
     int have_codesig = 0;
+    uint64_t dyld_rebase_off = 0, dyld_rebase_size = 0;
+    uint64_t dyld_bind_off = 0, dyld_bind_size = 0;
+    uint64_t dyld_weak_bind_off = 0, dyld_weak_bind_size = 0;
+    uint64_t dyld_lazy_bind_off = 0, dyld_lazy_bind_size = 0;
+    uint64_t dyld_export_off = 0, dyld_export_size = 0;
+    uint64_t dyld_exports_trie_off = 0, dyld_exports_trie_size = 0;
+    uint64_t chained_off = 0, chained_size = 0;
+    uint64_t fnstarts_off = 0, fnstarts_size = 0;
+    uint64_t dysym_extrel_off = 0, dysym_extrel_count = 0;
+    uint64_t dysym_locrel_off = 0, dysym_locrel_count = 0;
+    uint32_t enc_off = 0, enc_size = 0, enc_id = 0;
+    int have_enc = 0;
+    uint32_t build_platform = 0, build_minos = 0, build_sdk = 0, build_ntools = 0;
+    int have_build = 0, have_minver = 0;
+    uint64_t source_version = 0;
+    int have_source_version = 0;
     char uuid[64] = {0};
     const uint8_t *dylibs[64];
     size_t dylib_lens[64];
     size_t ndylibs = 0;
 
-    typedef struct {
-        char name[17];
-        uint64_t vmaddr, vmsize, fileoff, filesize;
-        uint32_t nsects;
-    } MachSeg;
-    MachSeg segs[64];
+    MachSegInfo segs[64];
     size_t nsegs = 0;
     buf_key(out, "sections", f);
     buf_ch(out, '[');
@@ -966,6 +1601,52 @@ static void mach_emit_thin(Buf *out, const uint8_t *map, size_t sz,
                 code_sig_off = CRD32(8);
                 code_sig_size = CRD32(12);
                 have_codesig = 1;
+            } else if (cmd == 0x0b && cmdsz >= 80) {
+                dysym_extrel_off = CRD32(64);
+                dysym_extrel_count = CRD32(68);
+                dysym_locrel_off = CRD32(72);
+                dysym_locrel_count = CRD32(76);
+            } else if (cmd == 0x26 && cmdsz >= 16) {
+                fnstarts_off = CRD32(8);
+                fnstarts_size = CRD32(12);
+            } else if (cmd == 0x22 || cmd == 0x80000022u) {
+                if (cmdsz >= 48) {
+                    dyld_rebase_off = CRD32(8);
+                    dyld_rebase_size = CRD32(12);
+                    dyld_bind_off = CRD32(16);
+                    dyld_bind_size = CRD32(20);
+                    dyld_weak_bind_off = CRD32(24);
+                    dyld_weak_bind_size = CRD32(28);
+                    dyld_lazy_bind_off = CRD32(32);
+                    dyld_lazy_bind_size = CRD32(36);
+                    dyld_export_off = CRD32(40);
+                    dyld_export_size = CRD32(44);
+                }
+            } else if (cmd == 0x80000033u && cmdsz >= 16) {
+                dyld_exports_trie_off = CRD32(8);
+                dyld_exports_trie_size = CRD32(12);
+            } else if (cmd == 0x80000034u && cmdsz >= 16) {
+                chained_off = CRD32(8);
+                chained_size = CRD32(12);
+            } else if (cmd == 0x32 && cmdsz >= 24) {
+                build_platform = CRD32(8);
+                build_minos = CRD32(12);
+                build_sdk = CRD32(16);
+                build_ntools = CRD32(20);
+                have_build = 1;
+            } else if ((cmd == 0x24 || cmd == 0x25 || cmd == 0x27) && cmdsz >= 16) {
+                build_platform = cmd == 0x24 ? 1 : cmd == 0x25 ? 2 : 4;
+                build_minos = CRD32(8);
+                build_sdk = CRD32(12);
+                have_minver = 1;
+            } else if (cmd == 0x2a && cmdsz >= 16) {
+                source_version = CRD64(8);
+                have_source_version = 1;
+            } else if ((cmd == 0x21 && cmdsz >= 20) || (cmd == 0x2c && cmdsz >= 24)) {
+                enc_off = CRD32(8);
+                enc_size = CRD32(12);
+                enc_id = CRD32(16);
+                have_enc = 1;
             } else if ((cmd == 0x0c || cmd == 0x0d || cmd == 0x18 || cmd == 0x1f
                         || (cmd & 0x7fffffffu) == 0x18 || (cmd & 0x7fffffffu) == 0x1f
                         || (cmd & 0x7fffffffu) == 0x0c || (cmd & 0x7fffffffu) == 0x0d)
@@ -1026,6 +1707,87 @@ static void mach_emit_thin(Buf *out, const uint8_t *map, size_t sz,
         buf_hex_field(out, "code_signature_offset", code_sig_off, f);
         buf_dec_field(out, "code_signature_size", code_sig_size, f);
     }
+    if (have_build || have_minver) {
+        char mv[32], sv[32];
+        mach_fmt_version(build_minos, mv, sizeof mv);
+        mach_fmt_version(build_sdk, sv, sizeof sv);
+        buf_key(out, "build_version", f);
+        buf_ch(out, '{');
+        int bf = 1;
+        buf_key(out, "platform", &bf);
+        const char *pn = mach_platform_name(build_platform);
+        buf_json_cstr(out, pn, strlen(pn));
+        buf_dec_field(out, "platform_id", build_platform, &bf);
+        buf_str_field(out, "min_os", (const uint8_t *)mv, strlen(mv), &bf);
+        buf_str_field(out, "sdk", (const uint8_t *)sv, strlen(sv), &bf);
+        if (have_build)
+            buf_dec_field(out, "tool_count", build_ntools, &bf);
+        buf_ch(out, '}');
+    }
+    if (have_source_version) {
+        char sv[64];
+        mach_fmt_source_version(source_version, sv, sizeof sv);
+        buf_hex_field(out, "source_version", source_version, f);
+        buf_str_field(out, "source_version_string", (const uint8_t *)sv, strlen(sv), f);
+    }
+    if (have_enc) {
+        buf_key(out, "encryption", f);
+        buf_ch(out, '{');
+        int ef = 1;
+        buf_hex_field(out, "crypt_offset", enc_off, &ef);
+        buf_hex_field(out, "crypt_size", enc_size, &ef);
+        buf_dec_field(out, "crypt_id", enc_id, &ef);
+        buf_ch(out, '}');
+    }
+    mach_emit_exports(out, map, sz, dyld_exports_trie_off ? dyld_exports_trie_off : off + dyld_export_off,
+                      dyld_exports_trie_off ? dyld_exports_trie_size : dyld_export_size,
+                      limit, text_vm, have_text, f);
+    mach_emit_chained(out, map, sz, chained_off ? off + chained_off : 0,
+                      chained_size, limit, f);
+    {
+        buf_key(out, "bind_items", f);
+        buf_ch(out, '[');
+        MachBindCtx bc;
+        memset(&bc, 0, sizeof bc);
+        bc.out = out;
+        bc.segs = segs;
+        bc.nsegs = nsegs;
+        bc.dylibs = dylibs;
+        bc.dylib_lens = dylib_lens;
+        bc.ndylibs = ndylibs;
+        bc.hdr = &h;
+        bc.cap = limit && limit < 512 ? limit : 512;
+        bc.first = 1;
+        bc.stream_name = "bind";
+        const uint8_t *sp = NULL;
+        if (dyld_bind_size && off + dyld_bind_off <= sz
+            && dyld_bind_size <= sz - (off + dyld_bind_off)) {
+            sp = map + off + dyld_bind_off;
+            mach_emit_bind_stream(&bc, sp, (size_t)dyld_bind_size, h.is64 ? 8 : 4, 0);
+        }
+        bc.stream_name = "weak_bind";
+        if (dyld_weak_bind_size && off + dyld_weak_bind_off <= sz
+            && dyld_weak_bind_size <= sz - (off + dyld_weak_bind_off)) {
+            sp = map + off + dyld_weak_bind_off;
+            mach_emit_bind_stream(&bc, sp, (size_t)dyld_weak_bind_size, h.is64 ? 8 : 4, 0);
+        }
+        bc.stream_name = "lazy_bind";
+        if (dyld_lazy_bind_size && off + dyld_lazy_bind_off <= sz
+            && dyld_lazy_bind_size <= sz - (off + dyld_lazy_bind_off)) {
+            sp = map + off + dyld_lazy_bind_off;
+            mach_emit_bind_stream(&bc, sp, (size_t)dyld_lazy_bind_size, h.is64 ? 8 : 4, 1);
+        }
+        buf_ch(out, ']');
+        buf_dec_field(out, "bindings_total", bc.total, f);
+        buf_dec_field(out, "bindings_emitted", bc.emitted, f);
+        buf_bool_field(out, "bindings_truncated", bc.trunc, f);
+    }
+    mach_emit_function_starts(out, map, sz, fnstarts_off ? off + fnstarts_off : 0,
+                              fnstarts_size, limit, text_vm, have_text, f);
+    mach_emit_relocs(out, map, sz, off, len, &h,
+                     dysym_extrel_off, dysym_extrel_count,
+                     dysym_locrel_off, dysym_locrel_count,
+                     limit, symoff, nsyms, stroff, strsize, f);
 
     /* Symbol table imports/exports (bounded, paginated over symbol index). */
     uint64_t total_syms = 0, emitted = 0, next_cursor = 0;
@@ -1112,6 +1874,160 @@ static void mach_emit_thin(Buf *out, const uint8_t *map, size_t sz,
     if (more) buf_dec_field(out, "next_symbol_cursor", next_cursor, f);
 }
 
+typedef struct {
+    char sect[17];
+    char seg[17];
+    uint64_t addr, size;
+    uint32_t offset, flags, reserved1, reserved2;
+    uint32_t initprot;
+} MachCatSec;
+
+typedef struct {
+    MachHdr h;
+    const uint8_t *base;
+    size_t len;
+    MachCatSec secs[256];
+    size_t nsecs;
+    uint64_t symoff, nsyms, stroff, strsize;
+    int have_symtab;
+    uint64_t text_vm;
+    int have_text;
+    uint64_t fnstarts_off, fnstarts_size;
+    uint64_t export_off, export_size;
+    uint64_t trie_off, trie_size;
+    uint64_t chained_off, chained_size;
+    uint64_t bind_off, bind_size, weak_off, weak_size, lazy_off, lazy_size;
+    uint64_t extrel_off, extrel_count, locrel_off, locrel_count;
+    const uint8_t *dylibs[64];
+    size_t dylib_lens[64];
+    size_t ndylibs;
+} MachCat;
+
+static int mach_cat_init(const uint8_t *base, size_t len, MachCat *c)
+{
+    memset(c, 0, sizeof *c);
+    if (!mach_parse_hdr(base, len, &c->h))
+        return 0;
+    c->base = base;
+    c->len = len;
+    uint64_t pos = c->h.is64 ? 32 : 28;
+    uint64_t end = pos + c->h.sizeofcmds;
+    if (end > len || c->h.ncmds > 65536)
+        return 0;
+    for (uint32_t ci = 0; ci < c->h.ncmds && pos + 8 <= end; ++ci) {
+        uint32_t cmd = c->h.be ? fmt_rd32be(base + pos) : rex_rd32(base + pos);
+        uint32_t sz = c->h.be ? fmt_rd32be(base + pos + 4) : rex_rd32(base + pos + 4);
+        if (sz < 8 || sz > end - pos) break;
+        const uint8_t *cp = base + pos;
+        #define KRD16(o) (c->h.be ? fmt_rd16be(cp + (o)) : rex_rd16(cp + (o)))
+        #define KRD32(o) (c->h.be ? fmt_rd32be(cp + (o)) : rex_rd32(cp + (o)))
+        #define KRD64(o) (c->h.be ? fmt_rd64be(cp + (o)) : rex_rd64(cp + (o)))
+        if ((cmd == 0x19 && c->h.is64 && sz >= 72)
+            || (cmd == 0x01 && !c->h.is64 && sz >= 56)) {
+            uint64_t vmaddr = c->h.is64 ? KRD64(24) : KRD32(24);
+            uint32_t nsects = c->h.is64 ? KRD32(64) : KRD32(48);
+            size_t so = c->h.is64 ? 72 : 56;
+            size_t ss = c->h.is64 ? 80 : 68;
+            uint32_t prot = (c->h.is64 ? KRD32(60) : KRD32(44)) & 7u;
+            if (!c->have_text && memcmp(cp + 8, "__TEXT\0", 7) == 0) {
+                c->text_vm = vmaddr;
+                c->have_text = 1;
+            }
+            for (uint32_t si = 0; si < nsects && c->nsecs < 256; ++si) {
+                if ((uint64_t)so + (uint64_t)(si + 1) * ss > sz) break;
+                const uint8_t *sp = cp + so + (size_t)si * ss;
+                MachCatSec *x = &c->secs[c->nsecs++];
+                memset(x, 0, sizeof *x);
+                size_t sl = 0, gl = 0;
+                while (sl < 16 && sp[sl]) sl++;
+                while (gl < 16 && sp[16 + gl]) gl++;
+                memcpy(x->sect, sp, sl); x->sect[sl] = 0;
+                memcpy(x->seg, sp + 16, gl); x->seg[gl] = 0;
+                if (c->h.is64) {
+                    x->addr = c->h.be ? fmt_rd64be(sp + 32) : rex_rd64(sp + 32);
+                    x->size = c->h.be ? fmt_rd64be(sp + 40) : rex_rd64(sp + 40);
+                    x->offset = c->h.be ? fmt_rd32be(sp + 48) : rex_rd32(sp + 48);
+                    x->flags = c->h.be ? fmt_rd32be(sp + 64) : rex_rd32(sp + 64);
+                    x->reserved1 = c->h.be ? fmt_rd32be(sp + 68) : rex_rd32(sp + 68);
+                    x->reserved2 = c->h.be ? fmt_rd32be(sp + 72) : rex_rd32(sp + 72);
+                } else {
+                    x->addr = c->h.be ? fmt_rd32be(sp + 32) : rex_rd32(sp + 32);
+                    x->size = c->h.be ? fmt_rd32be(sp + 36) : rex_rd32(sp + 36);
+                    x->offset = c->h.be ? fmt_rd32be(sp + 40) : rex_rd32(sp + 40);
+                    x->flags = c->h.be ? fmt_rd32be(sp + 56) : rex_rd32(sp + 56);
+                    x->reserved1 = c->h.be ? fmt_rd32be(sp + 60) : rex_rd32(sp + 60);
+                    x->reserved2 = c->h.be ? fmt_rd32be(sp + 64) : rex_rd32(sp + 64);
+                }
+                x->initprot = prot;
+            }
+        } else if (cmd == 0x02 && sz >= 24) {
+            c->symoff = KRD32(8); c->nsyms = KRD32(12);
+            c->stroff = KRD32(16); c->strsize = KRD32(20);
+            c->have_symtab = 1;
+        } else if (cmd == 0x0b && sz >= 80) {
+            c->extrel_off = KRD32(64); c->extrel_count = KRD32(68);
+            c->locrel_off = KRD32(72); c->locrel_count = KRD32(76);
+        } else if (cmd == 0x26 && sz >= 16) {
+            c->fnstarts_off = KRD32(8); c->fnstarts_size = KRD32(12);
+        } else if ((cmd == 0x22 || cmd == 0x80000022u) && sz >= 48) {
+            c->bind_off = KRD32(16); c->bind_size = KRD32(20);
+            c->weak_off = KRD32(24); c->weak_size = KRD32(28);
+            c->lazy_off = KRD32(32); c->lazy_size = KRD32(36);
+            c->export_off = KRD32(40); c->export_size = KRD32(44);
+        } else if (cmd == 0x80000033u && sz >= 16) {
+            c->trie_off = KRD32(8); c->trie_size = KRD32(12);
+        } else if (cmd == 0x80000034u && sz >= 16) {
+            c->chained_off = KRD32(8); c->chained_size = KRD32(12);
+        } else if ((cmd == 0x0c || cmd == 0x0d || cmd == 0x18 || cmd == 0x1f
+                    || (cmd & 0x7fffffffu) == 0x18 || (cmd & 0x7fffffffu) == 0x1f
+                    || (cmd & 0x7fffffffu) == 0x0c || (cmd & 0x7fffffffu) == 0x0d)
+                   && sz >= 24) {
+            uint32_t nameoff = KRD32(8);
+            if (nameoff >= 24 && nameoff < sz && c->ndylibs < 64) {
+                size_t nl = 0, maxl = sz - nameoff;
+                while (nl < maxl && cp[nameoff + nl]) nl++;
+                if (nl) {
+                    c->dylibs[c->ndylibs] = cp + nameoff;
+                    c->dylib_lens[c->ndylibs] = nl;
+                    c->ndylibs++;
+                }
+            }
+        }
+        #undef KRD16
+        #undef KRD32
+        #undef KRD64
+        pos += sz;
+    }
+    return 1;
+}
+
+static const uint8_t *mach_cat_sym(MachCat *c, uint64_t i, size_t *nl,
+                                   uint8_t *ntype, uint8_t *sect, uint64_t *val,
+                                   uint16_t *desc)
+{
+    if (!c->have_symtab || i >= c->nsyms || c->symoff > c->len
+        || c->stroff > c->len || c->strsize > c->len - c->stroff)
+        return NULL;
+    size_t esz = c->h.is64 ? 16 : 12;
+    if ((uint64_t)c->nsyms * esz > c->len - c->symoff)
+        return NULL;
+    const uint8_t *np = c->base + c->symoff + i * esz;
+    uint32_t strx = c->h.be ? fmt_rd32be(np) : rex_rd32(np);
+    if (strx >= c->strsize) return NULL;
+    if (ntype) *ntype = np[4];
+    if (sect) *sect = np[5];
+    if (desc) *desc = c->h.be ? fmt_rd16be(np + 6) : rex_rd16(np + 6);
+    if (val) *val = c->h.is64
+        ? (c->h.be ? fmt_rd64be(np + 8) : rex_rd64(np + 8))
+        : (c->h.be ? fmt_rd32be(np + 8) : rex_rd32(np + 8));
+    const uint8_t *nm = c->base + c->stroff + strx;
+    size_t maxl = (size_t)(c->strsize - strx), n = 0;
+    while (n < maxl && nm[n]) n++;
+    if (!n) return NULL;
+    if (nl) *nl = n;
+    return nm;
+}
+
 static int macho_is_fat(const uint8_t *map, size_t sz)
 {
     if (sz < 8)
@@ -1120,6 +2036,27 @@ static int macho_is_fat(const uint8_t *map, size_t sz)
             && (map[3] == 0xbe || map[3] == 0xbf))
         || (map[0] == 0xbe && map[1] == 0xba && map[2] == 0xfe && map[3] == 0xca)
         || (map[0] == 0xbf && map[1] == 0xba && map[2] == 0xfe && map[3] == 0xca);
+}
+
+static int mach_cat_open(const uint8_t *map, size_t sz, MachCat *c)
+{
+    if (macho_is_fat(map, sz)) {
+        int be = map[0] == 0xca && map[1] == 0xfe;
+        int is64 = map[3] == 0xbf || map[0] == 0xbf;
+        uint32_t n = be ? fmt_rd32be(map + 4) : rex_rd32(map + 4);
+        if (!n || n > 32 || 8ull + (uint64_t)n * (is64 ? 32 : 20) > sz)
+            return 0;
+        const uint8_t *ae = map + 8;
+        uint64_t off = is64
+            ? (be ? fmt_rd64be(ae + 8) : rex_rd64(ae + 8))
+            : (be ? fmt_rd32be(ae + 8) : rex_rd32(ae + 8));
+        uint64_t len = is64
+            ? (be ? fmt_rd64be(ae + 16) : rex_rd64(ae + 16))
+            : (be ? fmt_rd32be(ae + 12) : rex_rd32(ae + 12));
+        if (off > sz || len > sz - off) return 0;
+        return mach_cat_init(map + off, (size_t)len, c);
+    }
+    return mach_cat_init(map, sz, c);
 }
 
 static int emit_macho_query(Buf *out, const uint8_t *path, size_t path_len,
