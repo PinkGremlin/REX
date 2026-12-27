@@ -212,8 +212,7 @@ static int pe_try_open_image(const uint8_t *map, uint64_t size)
 static void pe_load_gots_unsorted(void)
 {
     uint32_t dir_rva = 0, dir_sz = 0;
-    if (!pe_dir(PE_DIR_IMPORT, &dir_rva, &dir_sz))
-        return;
+    if (pe_dir(PE_DIR_IMPORT, &dir_rva, &dir_sz)) {
     for (uint32_t di = 0; di < 1024; ++di) {
         uint64_t off = 0, avail = 0;
         if (!pe_rva_to_file(dir_rva + di * 20, &off, &avail) || avail < 20)
@@ -267,6 +266,68 @@ static void pe_load_gots_unsorted(void)
                 .name_len = nl,
                 .lib = dll_name,
                 .lib_len = dll_len,
+            };
+        }
+    }
+    }
+    /* Delay-load imports have their own descriptor table (data directory 13).
+       Their IAT slots are loaded indirectly just like the normal IAT. */
+    dir_rva = dir_sz = 0;
+    if (!pe_dir(PE_DIR_DELAY_IMPORT, &dir_rva, &dir_sz))
+        return;
+    size_t dstride = G.arch == REX_ARCH_X86_32 ? 4 : 8;
+    for (uint32_t di = 0; di < 256; ++di) {
+        if (dir_rva > UINT32_MAX - di * 32)
+            break;
+        uint64_t off = 0, avail = 0;
+        if (!pe_rva_to_file(dir_rva + di * 32, &off, &avail) || avail < 32)
+            break;
+        const uint8_t *d = G.map + off;
+        uint32_t attrs = rex_rd32(d);
+        uint32_t name_rva = rex_rd32(d + 4);
+        uint32_t iat_rva = rex_rd32(d + 12);
+        uint32_t int_rva = rex_rd32(d + 16);
+        if (!attrs && !name_rva && !iat_rva && !int_rva)
+            break;
+        uint32_t thunk_rva = int_rva ? int_rva : iat_rva;
+        if (!thunk_rva)
+            continue;
+        for (uint32_t ti = 0; ti < 65536; ++ti) {
+            if (thunk_rva > UINT32_MAX - ti * (uint32_t)dstride
+                || iat_rva > UINT32_MAX - ti * (uint32_t)dstride)
+                break;
+            uint64_t toff = 0, tavail = 0;
+            if (!pe_rva_to_file(thunk_rva + ti * (uint32_t)dstride, &toff, &tavail)
+                || tavail < dstride)
+                break;
+            uint64_t entry = dstride == 4 ? rex_rd32(G.map + toff)
+                                          : rex_rd64(G.map + toff);
+            if (!entry)
+                break;
+            if (dstride == 4 ? (entry & (1ull << 31)) : (entry & (1ull << 63)))
+                continue;
+            uint64_t noff = 0, navail = 0;
+            if (!pe_rva_to_file((uint32_t)entry + 2, &noff, &navail) || navail < 2)
+                continue;
+            const uint8_t *nm = NULL;
+            size_t nl = 0;
+            str_at(G.map, G.size, noff, &nm, &nl);
+            if (!nm || !nl || nl > 1024)
+                continue;
+            if (G.ngots >= 65536)
+                return;
+            if (G.ngots == G.capgots) {
+                size_t nc = G.capgots ? G.capgots * 2 : 64;
+                GotRel *next = realloc(G.gots, nc * sizeof *next);
+                if (!next)
+                    return;
+                G.gots = next;
+                G.capgots = nc;
+            }
+            G.gots[G.ngots++] = (GotRel){
+                .got = G.pe_image_base + iat_rva + (uint64_t)ti * dstride,
+                .name = nm,
+                .name_len = nl,
             };
         }
     }
