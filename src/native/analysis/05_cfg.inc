@@ -3,13 +3,67 @@
 typedef struct {
     uint64_t *items;
     size_t count, cap;
+    uint64_t *keys;
+    size_t hcap;
 } WorkList;
+
+static inline size_t va_hash_slot(uint64_t va, size_t cap)
+{
+    return (size_t)((va * 11400714819323198485ull) >> 32) & (cap - 1);
+}
+
+static int wl_rehash(WorkList *w, size_t nc)
+{
+    uint64_t *nk = calloc(nc, sizeof *nk);
+    if (!nk)
+        return 0;
+    for (size_t i = 0; i < w->count; ++i) {
+        uint64_t v = w->items[i];
+        size_t pos = va_hash_slot(v, nc);
+        while (nk[pos]) pos = (pos + 1) & (nc - 1);
+        nk[pos] = v;
+    }
+    free(w->keys);
+    w->keys = nk;
+    w->hcap = nc;
+    return 1;
+}
+
+static int wl_contains(const WorkList *w, uint64_t va)
+{
+    if (!w->keys) {
+        for (size_t i = 0; i < w->count; ++i)
+            if (w->items[i] == va)
+                return 1;
+        return 0;
+    }
+    size_t pos = va_hash_slot(va, w->hcap);
+    while (w->keys[pos]) {
+        if (w->keys[pos] == va)
+            return 1;
+        pos = (pos + 1) & (w->hcap - 1);
+    }
+    return 0;
+}
+
+static void wl_free(WorkList *w)
+{
+    free(w->items);
+    free(w->keys);
+    memset(w, 0, sizeof *w);
+}
 
 static int wl_push(WorkList *w, uint64_t va)
 {
-    for (size_t i = 0; i < w->count; ++i)
-        if (w->items[i] == va)
-            return 1;
+    if (wl_contains(w, va))
+        return 1;
+    if (!w->keys) {
+        if (!wl_rehash(w, 128))
+            return 0;
+    } else if ((w->count + 1) * 2 >= w->hcap) {
+        if (!wl_rehash(w, w->hcap * 2))
+            return 0;
+    }
     if (w->count == w->cap) {
         size_t nc = w->cap ? w->cap * 2 : 64;
         if (nc > AN_MAX_CFG_BLOCKS + 1)
@@ -20,74 +74,253 @@ static int wl_push(WorkList *w, uint64_t va)
         w->items = next;
         w->cap = nc;
     }
+    size_t pos = va_hash_slot(va, w->hcap);
+    while (w->keys[pos]) pos = (pos + 1) & (w->hcap - 1);
+    w->keys[pos] = va;
     w->items[w->count++] = va;
     return 1;
 }
 
+static int cfg_block_hash_rehash(CFG *cfg, size_t nc)
+{
+    uint64_t *nk = calloc(nc, sizeof *nk);
+    uint32_t *nv = malloc(nc * sizeof *nv);
+    if (!nk || !nv) {
+        free(nk);
+        free(nv);
+        return 0;
+    }
+    for (size_t i = 0; i < cfg->nblocks; ++i) {
+        uint64_t v = cfg->blocks[i].start;
+        if (!v)
+            continue;
+        size_t pos = va_hash_slot(v, nc);
+        while (nk[pos]) pos = (pos + 1) & (nc - 1);
+        nk[pos] = v;
+        nv[pos] = (uint32_t)i;
+    }
+    free(cfg->block_hash_keys);
+    free(cfg->block_hash_vals);
+    cfg->block_hash_keys = nk;
+    cfg->block_hash_vals = nv;
+    cfg->block_hash_cap = nc;
+    return 1;
+}
+
+static void cfg_block_hash_put(CFG *cfg, uint64_t start, uint32_t idx)
+{
+    if (!start)
+        return;
+    if (!cfg->block_hash_keys) {
+        if (!cfg_block_hash_rehash(cfg, 64))
+            return;
+    } else if ((cfg->nblocks + 1) * 2 >= cfg->block_hash_cap) {
+        if (!cfg_block_hash_rehash(cfg, cfg->block_hash_cap * 2))
+            return;
+    }
+    size_t pos = va_hash_slot(start, cfg->block_hash_cap);
+    while (cfg->block_hash_keys[pos]) {
+        if (cfg->block_hash_keys[pos] == start) {
+            cfg->block_hash_vals[pos] = idx;
+            return;
+        }
+        pos = (pos + 1) & (cfg->block_hash_cap - 1);
+    }
+    cfg->block_hash_keys[pos] = start;
+    cfg->block_hash_vals[pos] = idx;
+}
+
 static int cfg_block_index(const CFG *cfg, uint64_t start)
 {
-    for (size_t i = 0; i < cfg->nblocks; ++i)
-        if (cfg->blocks[i].start == start)
-            return (int)i;
+    if (!cfg->block_hash_keys) {
+        for (size_t i = 0; i < cfg->nblocks; ++i)
+            if (cfg->blocks[i].start == start)
+                return (int)i;
+        return -1;
+    }
+    size_t pos = va_hash_slot(start, cfg->block_hash_cap);
+    while (cfg->block_hash_keys[pos]) {
+        if (cfg->block_hash_keys[pos] == start) {
+            uint32_t idx = cfg->block_hash_vals[pos];
+            if (idx < cfg->nblocks && cfg->blocks[idx].start == start)
+                return (int)idx;
+            return -1;
+        }
+        pos = (pos + 1) & (cfg->block_hash_cap - 1);
+    }
     return -1;
 }
 
-static void cfg_add_edge(CFG *cfg, RBlock *b, uint64_t target, uint8_t kind);
-
-static int wl_contains(const WorkList *w, uint64_t va)
+static void cfg_bsorted_insert(CFG *cfg, uint32_t idx)
 {
-    for (size_t i = 0; i < w->count; ++i)
-        if (w->items[i] == va)
-            return 1;
-    return 0;
+    if (cfg->nbsorted == cfg->capbsorted) {
+        size_t nc = cfg->capbsorted ? cfg->capbsorted * 2 : 32;
+        uint32_t *next = realloc(cfg->bsorted, nc * sizeof *next);
+        if (!next)
+            return;
+        cfg->bsorted = next;
+        cfg->capbsorted = nc;
+    }
+    uint64_t start = cfg->blocks[idx].start;
+    size_t lo = 0, hi = cfg->nbsorted;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cfg->blocks[cfg->bsorted[mid]].start < start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    memmove(&cfg->bsorted[lo + 1], &cfg->bsorted[lo],
+            (cfg->nbsorted - lo) * sizeof *cfg->bsorted);
+    cfg->bsorted[lo] = idx;
+    cfg->nbsorted++;
 }
+
+static void cfg_bsorted_remove(CFG *cfg, uint32_t idx)
+{
+    for (size_t i = 0; i < cfg->nbsorted; ++i) {
+        if (cfg->bsorted[i] == idx) {
+            memmove(&cfg->bsorted[i], &cfg->bsorted[i + 1],
+                    (cfg->nbsorted - i - 1) * sizeof *cfg->bsorted);
+            cfg->nbsorted--;
+            return;
+        }
+    }
+}
+
+static int cfg_cmp_rehash(CFG *cfg, size_t nc)
+{
+    uint64_t *nk = calloc(nc, sizeof *nk);
+    uint32_t *nv = calloc(nc, sizeof *nv);
+    if (!nk || !nv) {
+        free(nk);
+        free(nv);
+        return 0;
+    }
+    if (cfg->cmp_keys) {
+        for (size_t i = 0; i < cfg->cmp_hash_cap; ++i) {
+            if (!cfg->cmp_keys[i])
+                continue;
+            size_t pos = va_hash_slot(cfg->cmp_keys[i], nc);
+            while (nk[pos]) pos = (pos + 1) & (nc - 1);
+            nk[pos] = cfg->cmp_keys[i];
+            nv[pos] = cfg->cmp_vals[i];
+        }
+    }
+    free(cfg->cmp_keys);
+    free(cfg->cmp_vals);
+    cfg->cmp_keys = nk;
+    cfg->cmp_vals = nv;
+    cfg->cmp_hash_cap = nc;
+    return 1;
+}
+
+static uint16_t *cfg_cmp_ensure(CFG *cfg, uint64_t target)
+{
+    if (!target)
+        return NULL;
+    if (!cfg->cmp_keys) {
+        if (!cfg_cmp_rehash(cfg, 64))
+            return NULL;
+    } else if ((cfg->ncmp_entries + 1) * 2 >= cfg->cmp_hash_cap) {
+        if (!cfg_cmp_rehash(cfg, cfg->cmp_hash_cap * 2))
+            return NULL;
+    }
+    size_t pos = va_hash_slot(target, cfg->cmp_hash_cap);
+    while (cfg->cmp_keys[pos]) {
+        if (cfg->cmp_keys[pos] == target)
+            return &cfg->cmp_entries[cfg->cmp_vals[pos] * 16];
+        pos = (pos + 1) & (cfg->cmp_hash_cap - 1);
+    }
+    if (cfg->ncmp_entries == cfg->capcmp_entries) {
+        size_t nc = cfg->capcmp_entries ? cfg->capcmp_entries * 2 : 32;
+        uint16_t *next = realloc(cfg->cmp_entries, nc * 16 * sizeof *next);
+        if (!next)
+            return NULL;
+        cfg->cmp_entries = next;
+        cfg->capcmp_entries = nc;
+    }
+    uint32_t idx = (uint32_t)cfg->ncmp_entries++;
+    uint16_t *e = &cfg->cmp_entries[idx * 16];
+    memset(e, 0, 16 * sizeof *e);
+    cfg->cmp_keys[pos] = target;
+    cfg->cmp_vals[pos] = idx;
+    return e;
+}
+
+static const uint16_t *cfg_cmp_find(const CFG *cfg, uint64_t target)
+{
+    if (!cfg->cmp_keys || !cfg->cmp_hash_cap)
+        return NULL;
+    size_t pos = va_hash_slot(target, cfg->cmp_hash_cap);
+    while (cfg->cmp_keys[pos]) {
+        if (cfg->cmp_keys[pos] == target)
+            return &cfg->cmp_entries[(size_t)cfg->cmp_vals[pos] * 16];
+        pos = (pos + 1) & (cfg->cmp_hash_cap - 1);
+    }
+    return NULL;
+}
+
+static void cfg_add_edge(CFG *cfg, RBlock *b, uint64_t target, uint8_t kind);
 
 /* Split a block when a discovered branch target lands on an instruction in
    its interior. The prefix falls through to the new suffix block. */
 static int cfg_split_at(CFG *cfg, uint64_t target)
 {
-    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
-        RBlock *b = &cfg->blocks[bi];
-        if (target <= b->start || target >= b->end)
-            continue;
-        uint32_t first = b->first_insn;
-        uint32_t count = b->insn_count;
-        uint32_t k = 0;
-        int found = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (cfg->insns[first + i].va == target) {
-                k = first + i;
-                found = 1;
-                break;
-            }
-        }
-        if (!found)
-            return 0;
-        RBlock suffix = *b;
-        suffix.start = target;
-        suffix.first_insn = k;
-        suffix.insn_count = (first + count) - k;
-        uint64_t old_end = b->end;
-        b->end = target;
-        b->insn_count = k - first;
-        b->succ_count = 0;
-        b->succ_va[0] = b->succ_va[1] = 0;
-        b->succ_kind[0] = b->succ_kind[1] = 0;
-        b->unresolved_indirect = 0;
-        cfg_add_edge(cfg, b, target, 1);
-        suffix.end = old_end;
-        if (cfg->nblocks == cfg->capblocks) {
-            size_t nc = cfg->capblocks ? cfg->capblocks * 2 : 16;
-            RBlock *next = realloc(cfg->blocks, nc * sizeof *next);
-            if (!next)
-                return 0;
-            cfg->blocks = next;
-            cfg->capblocks = nc;
-        }
-        cfg->blocks[cfg->nblocks++] = suffix;
-        return 1;
+    if (cfg->nbsorted == 0)
+        return 0;
+    size_t lo = 0, hi = cfg->nbsorted;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cfg->blocks[cfg->bsorted[mid]].start < target)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-    return 0;
+    if (lo == 0)
+        return 0;
+    RBlock *b = &cfg->blocks[cfg->bsorted[lo - 1]];
+    if (target <= b->start || target >= b->end)
+        return 0;
+    uint32_t first = b->first_insn;
+    uint32_t count = b->insn_count;
+    uint32_t k = 0;
+    int found = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (cfg->insns[first + i].va == target) {
+            k = first + i;
+            found = 1;
+            break;
+        }
+    }
+    if (!found)
+        return 0;
+    RBlock suffix = *b;
+    suffix.start = target;
+    suffix.first_insn = k;
+    suffix.insn_count = (first + count) - k;
+    uint64_t old_end = b->end;
+    b->end = target;
+    b->insn_count = k - first;
+    b->succ_count = 0;
+    b->succ_va[0] = b->succ_va[1] = 0;
+    b->succ_kind[0] = b->succ_kind[1] = 0;
+    b->unresolved_indirect = 0;
+    cfg_add_edge(cfg, b, target, 1);
+    suffix.end = old_end;
+    if (cfg->nblocks == cfg->capblocks) {
+        size_t nc = cfg->capblocks ? cfg->capblocks * 2 : 16;
+        RBlock *next = realloc(cfg->blocks, nc * sizeof *next);
+        if (!next)
+            return 0;
+        cfg->blocks = next;
+        cfg->capblocks = nc;
+    }
+    uint32_t sidx = (uint32_t)cfg->nblocks;
+    cfg->blocks[cfg->nblocks++] = suffix;
+    cfg_block_hash_put(cfg, target, sidx);
+    cfg_bsorted_insert(cfg, sidx);
+    return 1;
 }
 
 static RBlock *cfg_new_block(CFG *cfg, uint64_t start)
@@ -113,6 +346,9 @@ static RBlock *cfg_new_block(CFG *cfg, uint64_t start)
     b->start = start;
     b->end = start;
     b->first_insn = (uint32_t)cfg->ninsns;
+    uint32_t bidx = (uint32_t)(cfg->nblocks - 1);
+    cfg_block_hash_put(cfg, start, bidx);
+    cfg_bsorted_insert(cfg, bidx);
     return b;
 }
 
@@ -135,6 +371,27 @@ static RInsn *cfg_add_insn(CFG *cfg)
         cfg->capinsns = nc;
     }
     return &cfg->insns[cfg->ninsns++];
+}
+
+static RJtOp *cfg_add_jtop(CFG *cfg)
+{
+    if (cfg->njtops == AN_MAX_CFG_INSNS) {
+        cfg->stop = 1;
+        snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "instruction_limit");
+        return NULL;
+    }
+    if (cfg->njtops == cfg->capjtops) {
+        size_t nc = cfg->capjtops ? cfg->capjtops * 2 : 64;
+        RJtOp *next = realloc(cfg->jtops, nc * sizeof *next);
+        if (!next) {
+            cfg->stop = 1;
+            snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "allocation_failed");
+            return NULL;
+        }
+        cfg->jtops = next;
+        cfg->capjtops = nc;
+    }
+    return &cfg->jtops[cfg->njtops++];
 }
 
 static RCall *cfg_new_call(CFG *cfg, uint64_t site, uint64_t target, int direct)
@@ -187,186 +444,328 @@ static void cfg_add_edge(CFG *cfg, RBlock *b, uint64_t target, uint8_t kind)
     }
 }
 
-static int reg_canon_idx(unsigned reg)
+static inline int reg_canon_idx(unsigned reg)
 {
-    const char *n = cs_reg_name(G.cfg_handle, reg);
-    if (!n || !*n)
-        return -1;
-    static const char *const names[16][5] = {
-        {"rax","eax","ax","al","ah"}, {"rbx","ebx","bx","bl","bh"},
-        {"rcx","ecx","cx","cl","ch"}, {"rdx","edx","dx","dl","dh"},
-        {"rsi","esi","si","sil",NULL}, {"rdi","edi","di","dil",NULL},
-        {"rbp","ebp","bp","bpl",NULL}, {"rsp","esp","sp","spl",NULL},
-        {"r8","r8d","r8w","r8b",NULL}, {"r9","r9d","r9w","r9b",NULL},
-        {"r10","r10d","r10w","r10b",NULL}, {"r11","r11d","r11w","r11b",NULL},
-        {"r12","r12d","r12w","r12b",NULL}, {"r13","r13d","r13w","r13b",NULL},
-        {"r14","r14d","r14w","r14b",NULL}, {"r15","r15d","r15w","r15b",NULL},
-    };
-    for (int i = 0; i < 16; ++i) {
-        for (int k = 0; k < 5 && names[i][k]; ++k) {
-            if (!strcmp(n, names[i][k]))
-                return i;
-        }
+    switch (reg) {
+    case X86_REG_RAX: case X86_REG_EAX: case X86_REG_AX:
+    case X86_REG_AL: case X86_REG_AH: return 0;
+    case X86_REG_RBX: case X86_REG_EBX: case X86_REG_BX:
+    case X86_REG_BL: case X86_REG_BH: return 1;
+    case X86_REG_RCX: case X86_REG_ECX: case X86_REG_CX:
+    case X86_REG_CL: case X86_REG_CH: return 2;
+    case X86_REG_RDX: case X86_REG_EDX: case X86_REG_DX:
+    case X86_REG_DL: case X86_REG_DH: return 3;
+    case X86_REG_RSI: case X86_REG_ESI: case X86_REG_SI:
+    case X86_REG_SIL: return 4;
+    case X86_REG_RDI: case X86_REG_EDI: case X86_REG_DI:
+    case X86_REG_DIL: return 5;
+    case X86_REG_RBP: case X86_REG_EBP: case X86_REG_BP:
+    case X86_REG_BPL: return 6;
+    case X86_REG_RSP: case X86_REG_ESP: case X86_REG_SP:
+    case X86_REG_SPL: return 7;
+    case X86_REG_R8: case X86_REG_R8D: case X86_REG_R8W:
+    case X86_REG_R8B: return 8;
+    case X86_REG_R9: case X86_REG_R9D: case X86_REG_R9W:
+    case X86_REG_R9B: return 9;
+    case X86_REG_R10: case X86_REG_R10D: case X86_REG_R10W:
+    case X86_REG_R10B: return 10;
+    case X86_REG_R11: case X86_REG_R11D: case X86_REG_R11W:
+    case X86_REG_R11B: return 11;
+    case X86_REG_R12: case X86_REG_R12D: case X86_REG_R12W:
+    case X86_REG_R12B: return 12;
+    case X86_REG_R13: case X86_REG_R13D: case X86_REG_R13W:
+    case X86_REG_R13B: return 13;
+    case X86_REG_R14: case X86_REG_R14D: case X86_REG_R14W:
+    case X86_REG_R14B: return 14;
+    case X86_REG_R15: case X86_REG_R15D: case X86_REG_R15W:
+    case X86_REG_R15B: return 15;
+    default: return -1;
     }
-    return -1;
 }
 
-static int jt_mem_base(const cs_insn *ci, const cs_x86_op *op, const JTReg regs[16],
-                       uint64_t *base_out)
+static int jt_is_mov_id(unsigned id)
+{
+    return id == X86_INS_MOV || id == X86_INS_MOVABS
+        || id == X86_INS_MOVSXD || id == X86_INS_MOVSX || id == X86_INS_MOVZX;
+}
+
+static void jt_set_mem_desc(const cs_insn *ci, const cs_x86_op *op, RJtOp *o)
 {
     if (op->mem.base == X86_REG_RIP) {
-        *base_out = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
-        return 1;
+        o->mem_base = JTM_RIP;
+        o->val = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+    } else if (op->mem.base == X86_REG_INVALID) {
+        o->mem_base = JTM_ABS;
+        o->val = (uint64_t)op->mem.disp;
+    } else {
+        int bi = reg_canon_idx(op->mem.base);
+        if (bi >= 0) {
+            o->mem_base = (uint8_t)bi;
+            o->val = (uint64_t)op->mem.disp;
+        } else {
+            o->mem_base = JTM_UNKNOWN;
+        }
     }
-    if (op->mem.base == X86_REG_INVALID) {
-        *base_out = (uint64_t)op->mem.disp;
-        return 1;
-    }
-    int bi = reg_canon_idx(op->mem.base);
-    if (bi < 0 || regs[bi].kind != 1)
-        return 0;
-    *base_out = regs[bi].addr + (uint64_t)op->mem.disp;
-    return 1;
 }
 
-static void jt_step(const cs_insn *ci, JTReg regs[16], int reg_bound[16],
-                    int *lastcmp_reg, int64_t *lastcmp_val)
+static void jt_classify(const cs_insn *ci, RJtOp *o)
 {
+    memset(o, 0, sizeof *o);
+    o->kind = JTO_NOP;
+    o->dst = 0xff;
+    o->src_reg = 0xff;
+    o->mem_index = 0xff;
+    o->mem_base = JTM_UNKNOWN;
     if (!ci->detail)
         return;
     const cs_x86 *x = &ci->detail->x86;
-    const char *mn = ci->mnemonic;
-    if ((!strcmp(mn, "cmp") || !strcmp(mn, "sub")) && x->op_count >= 2
-        && x->operands[0].type == X86_OP_REG
-        && x->operands[1].type == X86_OP_IMM) {
-        int ri = reg_canon_idx(x->operands[0].reg);
-        if (ri >= 0) {
-            *lastcmp_reg = ri;
-            *lastcmp_val = x->operands[1].imm;
-            if (x->operands[1].imm >= 0 && x->operands[1].imm <= 255)
-                reg_bound[ri] = (int)x->operands[1].imm + 1;
-            else
-                reg_bound[ri] = 0;
+    const unsigned id = ci->id;
+    if (id == X86_INS_JMP && x->op_count >= 1
+        && x->operands[0].type != X86_OP_IMM)
+        o->indirect_jmp = 1;
+    if (id == X86_INS_CMP || id == X86_INS_SUB) {
+        if (x->op_count >= 2 && x->operands[0].type == X86_OP_REG
+            && x->operands[1].type == X86_OP_IMM) {
+            int ri = reg_canon_idx(x->operands[0].reg);
+            if (ri >= 0) {
+                o->kind = id == X86_INS_CMP ? JTO_CMP : JTO_SUB;
+                o->dst = (uint8_t)ri;
+                o->val = (uint64_t)x->operands[1].imm;
+                return;
+            }
         }
+        if (id == X86_INS_SUB && x->op_count >= 1
+            && x->operands[0].type == X86_OP_REG) {
+            int di = reg_canon_idx(x->operands[0].reg);
+            if (di >= 0) { o->kind = JTO_CLEAR; o->dst = (uint8_t)di; }
+        }
+        return;
     }
-    if (!strcmp(mn, "lea") && x->op_count >= 2
+    if (id == X86_INS_LEA && x->op_count >= 2
         && x->operands[0].type == X86_OP_REG
         && x->operands[1].type == X86_OP_MEM) {
         int di = reg_canon_idx(x->operands[0].reg);
         if (di < 0) return;
-        const cs_x86_op *op = &x->operands[1];
-        uint64_t addr = 0;
-        int ok = 0;
-        if (op->mem.base == X86_REG_RIP) {
-            addr = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
-            ok = 1;
-        } else if (op->mem.base == X86_REG_INVALID) {
-            addr = (uint64_t)op->mem.disp;
-            ok = 1;
-        } else {
-            int bi = reg_canon_idx(op->mem.base);
-            if (bi >= 0 && regs[bi].kind == 1) {
-                addr = regs[bi].addr + (uint64_t)op->mem.disp;
-                ok = 1;
-            }
-        }
-        memset(&regs[di], 0, sizeof regs[di]);
-        reg_bound[di] = 0;
-        if (ok) {
-            regs[di].kind = 1;
-            regs[di].addr = addr;
-        }
+        o->kind = JTO_LEA;
+        o->dst = (uint8_t)di;
+        jt_set_mem_desc(ci, &x->operands[1], o);
         return;
     }
-    if ((!strcmp(mn, "mov") || !strcmp(mn, "movabs")
-         || !strcmp(mn, "movsxd") || !strcmp(mn, "movsx") || !strcmp(mn, "movzx"))
-        && x->op_count >= 2 && x->operands[0].type == X86_OP_REG) {
-        int di = reg_canon_idx(x->operands[0].reg);
-        if (di < 0) return;
-        const cs_x86_op *src = &x->operands[1];
-        JTReg nr;
-        memset(&nr, 0, sizeof nr);
-        if (src->type == X86_OP_MEM && src->mem.index == X86_REG_INVALID) {
-            /* Switch on an unsigned byte/word often arrives via movzx without
-               an explicit cmp bound; the source load width itself bounds the
-               jump-table index. */
-            if (!strcmp(mn, "movzx") || !strcmp(mn, "movsx")) {
-                if (src->size == 1) reg_bound[di] = 256;
-                else if (src->size == 2) reg_bound[di] = 65536;
-                else reg_bound[di] = 0;
-            } else {
-                reg_bound[di] = 0;
-            }
-            regs[di] = nr;
-            return;
-        }
-        if (src->type == X86_OP_IMM) {
-            nr.kind = 1;
-            nr.addr = (uint64_t)src->imm;
-            reg_bound[di] = 0;
-        } else if (src->type == X86_OP_REG) {
-            int si = reg_canon_idx(src->reg);
-            if (si >= 0) {
-                nr = regs[si];
-                reg_bound[di] = reg_bound[si];
-            } else {
-                reg_bound[di] = 0;
-            }
-        } else if (src->type == X86_OP_MEM && src->mem.index != X86_REG_INVALID) {
-            int ix = reg_canon_idx(src->mem.index);
-            uint64_t base = 0;
-            if (ix >= 0 && jt_mem_base(ci, src, regs, &base)) {
-                nr.kind = 2;
-                nr.entry_size = (uint8_t)src->size;
-                nr.scale = (uint8_t)(src->mem.scale ? src->mem.scale : src->size);
-                nr.sign_extend = (uint8_t)(!strcmp(mn, "movsxd") || !strcmp(mn, "movsx"));
-                nr.index_reg = (uint8_t)ix;
-                nr.bound = (uint16_t)(reg_bound[ix] > 0 ? reg_bound[ix]
-                                      : (*lastcmp_reg == ix ? (int)*lastcmp_val + 1 : 0));
-                nr.addr = base;
-            }
-            reg_bound[di] = 0;
-        } else {
-            reg_bound[di] = 0;
-        }
-        regs[di] = nr;
-        return;
-    }
-    if (!strcmp(mn, "and") && x->op_count >= 2
-        && x->operands[0].type == X86_OP_REG
-        && x->operands[1].type == X86_OP_IMM) {
-        int di = reg_canon_idx(x->operands[0].reg);
-        if (di >= 0) {
-            memset(&regs[di], 0, sizeof regs[di]);
-            if (x->operands[1].imm >= 0 && x->operands[1].imm <= 255)
-                reg_bound[di] = (int)x->operands[1].imm + 1;
-            else
-                reg_bound[di] = 0;
-        }
-        return;
-    }
-    if (!strcmp(mn, "add") && x->op_count >= 2
+    if (jt_is_mov_id(id) && x->op_count >= 2
         && x->operands[0].type == X86_OP_REG) {
         int di = reg_canon_idx(x->operands[0].reg);
         if (di < 0) return;
-        if (x->operands[1].type == X86_OP_REG) {
-            int si = reg_canon_idx(x->operands[1].reg);
-            if (si >= 0 && regs[di].kind == 2 && regs[si].kind == 1) {
-                regs[di].kind = 3;
-                regs[di].add_base = regs[si].addr;
+        o->dst = (uint8_t)di;
+        const cs_x86_op *src = &x->operands[1];
+        if (src->type == X86_OP_MEM && src->mem.index == X86_REG_INVALID) {
+            uint64_t bound = 0;
+            if (id == X86_INS_MOVZX || id == X86_INS_MOVSX) {
+                if (src->size == 1) bound = 256;
+                else if (src->size == 2) bound = 65536;
+            }
+            o->kind = JTO_MOV_NOIDX;
+            o->val = bound;
+            return;
+        }
+        if (src->type == X86_OP_IMM) {
+            o->kind = JTO_MOV_IMM;
+            o->val = (uint64_t)src->imm;
+            return;
+        }
+        if (src->type == X86_OP_REG) {
+            o->kind = JTO_MOV_REG;
+            int si = reg_canon_idx(src->reg);
+            o->src_reg = si >= 0 ? (uint8_t)si : 0xff;
+            return;
+        }
+        if (src->type == X86_OP_MEM && src->mem.index != X86_REG_INVALID) {
+            int ix = reg_canon_idx(src->mem.index);
+            jt_set_mem_desc(ci, src, o);
+            if (ix >= 0 && o->mem_base != JTM_UNKNOWN) {
+                o->kind = JTO_MOV_MEM_IDX;
+                o->mem_index = (uint8_t)ix;
+                o->mem_size = (uint8_t)src->size;
+                o->mem_scale = (uint8_t)(src->mem.scale ? src->mem.scale : src->size);
+                o->sign_extend = (uint8_t)(id == X86_INS_MOVSXD || id == X86_INS_MOVSX);
                 return;
             }
-        } else if (x->operands[1].type == X86_OP_IMM && regs[di].kind == 1) {
-            regs[di].addr += (uint64_t)x->operands[1].imm;
+            o->kind = JTO_MOV_OTHER;
+            return;
+        }
+        o->kind = JTO_MOV_OTHER;
+        return;
+    }
+    if (id == X86_INS_AND) {
+        if (x->op_count >= 2 && x->operands[0].type == X86_OP_REG
+            && x->operands[1].type == X86_OP_IMM) {
+            int di = reg_canon_idx(x->operands[0].reg);
+            if (di >= 0) {
+                o->kind = JTO_AND;
+                o->dst = (uint8_t)di;
+                o->val = (uint64_t)x->operands[1].imm;
+            }
+            return;
+        }
+    } else if (id == X86_INS_ADD && x->op_count >= 2
+               && x->operands[0].type == X86_OP_REG) {
+        int di = reg_canon_idx(x->operands[0].reg);
+        if (di < 0) return;
+        o->kind = JTO_ADD;
+        o->dst = (uint8_t)di;
+        if (x->operands[1].type == X86_OP_REG) {
+            o->src_type = 1;
+            int si = reg_canon_idx(x->operands[1].reg);
+            o->src_reg = si >= 0 ? (uint8_t)si : 0xff;
+        } else if (x->operands[1].type == X86_OP_IMM) {
+            o->src_type = 2;
+            o->val = (uint64_t)x->operands[1].imm;
+        }
+        return;
+    } else if (id == X86_INS_CALL || id == X86_INS_SYSCALL) {
+        o->kind = JTO_CALL;
+        return;
+    }
+    if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG) {
+        int not_write;
+        switch (id) {
+        case X86_INS_CMP: case X86_INS_TEST: case X86_INS_PUSH:
+        case X86_INS_JMP: case X86_INS_CALL: case X86_INS_RET:
+        case X86_INS_NOP: case X86_INS_ENDBR64:
+            not_write = 1;
+            break;
+        default:
+            not_write = insn_has_group(ci, CS_GRP_JUMP);
+            break;
+        }
+        if (!not_write) {
+            int di = reg_canon_idx(x->operands[0].reg);
+            if (di >= 0) {
+                o->kind = JTO_CLEAR;
+                o->dst = (uint8_t)di;
+            }
+        }
+    }
+}
+
+static int jt_base_from_desc(const RJtOp *o, const JTReg regs[16], uint64_t *base)
+{
+    if (o->mem_base == JTM_RIP || o->mem_base == JTM_ABS) {
+        *base = o->val;
+        return 1;
+    }
+    if (o->mem_base < 16) {
+        if (regs[o->mem_base].kind != 1)
+            return 0;
+        *base = regs[o->mem_base].addr + o->val;
+        return 1;
+    }
+    return 0;
+}
+
+static void jt_step(const RJtOp *o, JTReg regs[16], int reg_bound[16],
+                    int *lastcmp_reg, int64_t *lastcmp_val)
+{
+    switch (o->kind) {
+    case JTO_CMP: {
+        *lastcmp_reg = o->dst;
+        *lastcmp_val = (int64_t)o->val;
+        reg_bound[o->dst] = (o->val <= 255) ? (int)o->val + 1 : 0;
+        return;
+    }
+    case JTO_SUB: {
+        *lastcmp_reg = o->dst;
+        *lastcmp_val = (int64_t)o->val;
+        reg_bound[o->dst] = 0;
+        regs[o->dst].kind = 0;
+        return;
+    }
+    case JTO_LEA: {
+        uint64_t addr = 0;
+        int ok = jt_base_from_desc(o, regs, &addr);
+        memset(&regs[o->dst], 0, sizeof regs[o->dst]);
+        reg_bound[o->dst] = 0;
+        if (ok) {
+            regs[o->dst].kind = 1;
+            regs[o->dst].addr = addr;
+        }
+        return;
+    }
+    case JTO_MOV_IMM: {
+        JTReg nr;
+        memset(&nr, 0, sizeof nr);
+        nr.kind = 1;
+        nr.addr = o->val;
+        regs[o->dst] = nr;
+        reg_bound[o->dst] = 0;
+        return;
+    }
+    case JTO_MOV_REG: {
+        JTReg nr;
+        memset(&nr, 0, sizeof nr);
+        if (o->src_reg < 16) {
+            nr = regs[o->src_reg];
+            reg_bound[o->dst] = reg_bound[o->src_reg];
+        } else {
+            reg_bound[o->dst] = 0;
+        }
+        regs[o->dst] = nr;
+        return;
+    }
+    case JTO_MOV_NOIDX: {
+        JTReg nr;
+        memset(&nr, 0, sizeof nr);
+        regs[o->dst] = nr;
+        reg_bound[o->dst] = (int)o->val;
+        return;
+    }
+    case JTO_MOV_MEM_IDX: {
+        JTReg nr;
+        memset(&nr, 0, sizeof nr);
+        uint64_t base = 0;
+        int ix = o->mem_index;
+        if (ix < 16 && jt_base_from_desc(o, regs, &base)) {
+            nr.kind = 2;
+            nr.entry_size = o->mem_size;
+            nr.scale = o->mem_scale;
+            nr.sign_extend = o->sign_extend;
+            nr.index_reg = (uint8_t)ix;
+            nr.bound = (uint16_t)(reg_bound[ix] > 0 ? reg_bound[ix]
+                                  : (*lastcmp_reg == ix ? (int)*lastcmp_val + 1 : 0));
+            nr.addr = base;
+        }
+        regs[o->dst] = nr;
+        reg_bound[o->dst] = 0;
+        return;
+    }
+    case JTO_MOV_OTHER: {
+        JTReg nr;
+        memset(&nr, 0, sizeof nr);
+        regs[o->dst] = nr;
+        reg_bound[o->dst] = 0;
+        return;
+    }
+    case JTO_AND: {
+        memset(&regs[o->dst], 0, sizeof regs[o->dst]);
+        reg_bound[o->dst] = (o->val <= 255) ? (int)o->val + 1 : 0;
+        return;
+    }
+    case JTO_ADD: {
+        int di = o->dst;
+        if (o->src_type == 1 && o->src_reg < 16
+            && regs[di].kind == 2 && regs[o->src_reg].kind == 1) {
+            regs[di].kind = 3;
+            regs[di].add_base = regs[o->src_reg].addr;
+            return;
+        }
+        if (o->src_type == 2 && regs[di].kind == 1) {
+            regs[di].addr += o->val;
             return;
         }
         regs[di].kind = 0;
         reg_bound[di] = 0;
         return;
     }
-    if (!strcmp(mn, "call") || !strcmp(mn, "syscall")) {
-        /* Calls clobber caller-saved registers but preserve rbx, rbp, rsp and
-           r12-r15, which commonly hold jump-table bases across cold blocks. */
+    case JTO_CALL: {
         for (int ri = 0; ri < 16; ++ri) {
             if (ri == 1 || ri == 6 || ri == 7 || ri >= 12)
                 continue;
@@ -377,18 +776,13 @@ static void jt_step(const cs_insn *ci, JTReg regs[16], int reg_bound[16],
         *lastcmp_val = 0;
         return;
     }
-    if (x->op_count >= 1 && x->operands[0].type == X86_OP_REG) {
-        if (!strcmp(mn, "cmp") || !strcmp(mn, "test") || !strcmp(mn, "push")
-            || !strcmp(mn, "jmp") || !strncmp(mn, "j", 1) || !strcmp(mn, "call")
-            || !strcmp(mn, "ret") || !strcmp(mn, "nop") || !strcmp(mn, "endbr64")) {
-            /* not a general register write */
-        } else {
-            int di = reg_canon_idx(x->operands[0].reg);
-            if (di >= 0) {
-                regs[di].kind = 0;
-                reg_bound[di] = 0;
-            }
-        }
+    case JTO_CLEAR: {
+        regs[o->dst].kind = 0;
+        reg_bound[o->dst] = 0;
+        return;
+    }
+    default:
+        return;
     }
 }
 
@@ -560,14 +954,14 @@ static int insn_rip_mem_target(const cs_insn *insn, uint64_t *target)
 
 static int insn_is_call(const cs_insn *insn)
 {
-    return insn->id == X86_INS_CALL || cs_insn_group(G.cfg_handle, insn, CS_GRP_CALL);
+    return insn->id == X86_INS_CALL || insn_has_group(insn, CS_GRP_CALL);
 }
 
 static int insn_is_ret(const cs_insn *insn)
 {
     return insn->id == X86_INS_RET || insn->id == X86_INS_RETF
         || insn->id == X86_INS_IRET || insn->id == X86_INS_IRETD
-        || insn->id == X86_INS_IRETQ || cs_insn_group(G.cfg_handle, insn, CS_GRP_RET);
+        || insn->id == X86_INS_IRETQ || insn_has_group(insn, CS_GRP_RET);
 }
 
 static int insn_is_unconditional_jmp(const cs_insn *insn)
@@ -577,7 +971,7 @@ static int insn_is_unconditional_jmp(const cs_insn *insn)
 
 static int insn_is_jump(const cs_insn *insn)
 {
-    return cs_insn_group(G.cfg_handle, insn, CS_GRP_JUMP);
+    return insn_has_group(insn, CS_GRP_JUMP);
 }
 
 static int insn_is_terminal(const cs_insn *insn)
@@ -653,16 +1047,25 @@ static void cfg_jt_simulate_block(const CFG *cfg, const RBlock *block,
 {
     *out = *in;
     for (uint32_t ii = 0; ii < block->insn_count; ++ii) {
-        const RInsn *ri = &cfg->insns[block->first_insn + ii];
+        size_t idx = block->first_insn + ii;
+        const RJtOp *jo = &cfg->jtops[idx];
+        jt_step(jo, out->regs, out->bound, &out->lastcmp_reg, &out->lastcmp_val);
+        if (!resolve || wl == NULL || !jo->indirect_jmp)
+            continue;
+        const RInsn *ri = &cfg->insns[idx];
         const uint8_t *cp = ri->bytes;
         size_t clen = ri->size;
-        uint64_t a = ri->va;
+        uint64_t iva = ri->va;
+        if (cfg->light) {
+            uint64_t moff = 0, mavail = 0;
+            if (!va_to_file(iva, &moff, &mavail) || mavail < clen)
+                continue;
+            cp = G.map + moff;
+        }
+        uint64_t a = iva;
         if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
             continue;
         const cs_insn *ci = G.cfg_insn;
-        jt_step(ci, out->regs, out->bound, &out->lastcmp_reg, &out->lastcmp_val);
-        if (!resolve || wl == NULL || !ci->detail)
-            continue;
         if (!insn_is_unconditional_jmp(ci) || ci->detail->x86.op_count < 1)
             continue;
         const cs_x86_op *op = &ci->detail->x86.operands[0];
@@ -670,7 +1073,7 @@ static void cfg_jt_simulate_block(const CFG *cfg, const RBlock *block,
             continue;
         int exists = 0;
         for (size_t j = 0; j < cfg->njtables; ++j) {
-            if (cfg->jtables[j].site == ri->va) { exists = 1; break; }
+            if (cfg->jtables[j].site == iva) { exists = 1; break; }
         }
         if (exists)
             continue;
@@ -679,7 +1082,7 @@ static void cfg_jt_simulate_block(const CFG *cfg, const RBlock *block,
                               wl, start, hard_end)) {
             if (resolved_out) (*resolved_out)++;
             for (size_t j = 0; j < cfg->njtables; ++j) {
-                if (cfg->jtables[j].site == ri->va) {
+                if (cfg->jtables[j].site == iva) {
                     ((RBlock *)block)->unresolved_indirect = 0;
                     break;
                 }
@@ -819,9 +1222,19 @@ static int cfg_resolve_jumptables(CFG *cfg, WorkList *wl, uint64_t start, uint64
     return resolved;
 }
 
+static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light);
 static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
 {
+    return cfg_parse_mode(start, end, cfg, 0);
+}
+static int cfg_parse_light(uint64_t start, uint64_t end, CFG *cfg)
+{
+    return cfg_parse_mode(start, end, cfg, 1);
+}
+static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
+{
     memset(cfg, 0, sizeof *cfg);
+    cfg->light = light;
     cfg->func_start = start;
     cfg->func_end = end;
     snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "complete");
@@ -841,8 +1254,10 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
             hard_end = cnext;
     }
     WorkList wl = {0};
-    if (!wl_push(&wl, start))
+    if (!wl_push(&wl, start)) {
+        wl_free(&wl);
         return 0;
+    }
     size_t wi = 0;
     int jt_rounds = 0;
     for (;;) {
@@ -862,17 +1277,10 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
         memset(jtregs, 0, sizeof jtregs);
         int reg_bound[16];
         memset(reg_bound, 0, sizeof reg_bound);
-        for (size_t pi = 0; pi < cfg->nblocks; ++pi) {
-            const RBlock *pb = &cfg->blocks[pi];
-            if (!pb->cmp_valid || pb->start == bstart)
-                continue;
-            for (uint8_t e = 0; e < pb->succ_count; ++e) {
-                if (pb->succ_va[e] == bstart && pb->succ_kind[e] != 4) {
-                    int pi_reg = pb->cmp_reg;
-                    if (reg_bound[pi_reg] == 0 || pb->cmp_bound < reg_bound[pi_reg])
-                        reg_bound[pi_reg] = pb->cmp_bound;
-                }
-            }
+        const uint16_t *inc_bound = cfg_cmp_find(cfg, bstart);
+        if (inc_bound) {
+            for (int ri = 0; ri < 16; ++ri)
+                reg_bound[ri] = inc_bound[ri];
         }
         int lastcmp_reg = -1;
         int64_t lastcmp_val = 0;
@@ -921,56 +1329,103 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
                 snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "undecodable");
                 break;
             }
+            unsigned gflags = 0;
+            if (ci->detail) {
+                const cs_detail *cd = ci->detail;
+                for (uint8_t gi = 0; gi < cd->groups_count; ++gi) {
+                    uint8_t g = cd->groups[gi];
+                    if (g == CS_GRP_CALL) gflags |= 1;
+                    else if (g == CS_GRP_JUMP) gflags |= 2;
+                    else if (g == CS_GRP_RET) gflags |= 4;
+                }
+            }
+            int ci_call = ci->id == X86_INS_CALL || (gflags & 1);
+            int ci_jump = (gflags & 2) != 0;
+            int ci_ret = ci->id == X86_INS_RET || ci->id == X86_INS_RETF
+                || ci->id == X86_INS_IRET || ci->id == X86_INS_IRETD
+                || ci->id == X86_INS_IRETQ || (gflags & 4);
+            int ci_term = ci_ret || ci->id == X86_INS_UD2 || ci->id == X86_INS_HLT
+                || ci->id == X86_INS_INT3;
             RInsn *ri = cfg_add_insn(cfg);
             if (!ri)
                 break;
-            memset(ri, 0, sizeof *ri);
+            RJtOp *jo = cfg_add_jtop(cfg);
+            if (!jo)
+                break;
             ri->va = va;
-            ri->file_off = foff;
             ri->size = ci->size;
-            memcpy(ri->bytes, G.map + foff, ci->size);
-            const char *mn_end = memchr(ci->mnemonic, 0, sizeof ci->mnemonic);
-            const char *op_end = memchr(ci->op_str, 0, sizeof ci->op_str);
-            size_t mn_len = mn_end ? (size_t)(mn_end - ci->mnemonic) : 0;
-            size_t op_len = op_end ? (size_t)(op_end - ci->op_str) : 0;
-            if (mn_len >= sizeof ri->mnemonic) mn_len = sizeof ri->mnemonic - 1;
-            if (op_len >= sizeof ri->operands) op_len = sizeof ri->operands - 1;
-            memcpy(ri->mnemonic, ci->mnemonic, mn_len);
-            ri->mnemonic[mn_len] = 0;
-            memcpy(ri->operands, ci->op_str, op_len);
-            ri->operands[op_len] = 0;
+            ri->code_target_count = 0;
+            if (!light) {
+                ri->file_off = foff;
+                memcpy(ri->bytes, G.map + foff, ci->size);
+            }
+            uint64_t insn_va = va;
+            if (light && ci->detail && !ci_call && !ci_jump) {
+                const cs_x86 *ix = &ci->detail->x86;
+                for (uint8_t oi = 0; oi < ix->op_count && ri->code_target_count < 2; ++oi) {
+                    const cs_x86_op *op = &ix->operands[oi];
+                    uint64_t tgt = 0;
+                    if (op->type == X86_OP_IMM) {
+                        tgt = (uint64_t)op->imm;
+                    } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
+                        tgt = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+                    }
+                    if (!tgt || tgt == insn_va || !analyze_is_code_va(tgt))
+                        continue;
+                    int dup = 0;
+                    for (uint8_t k = 0; k < ri->code_target_count; ++k)
+                        if (ri->code_target[k] == tgt) { dup = 1; break; }
+                    if (!dup)
+                        ri->code_target[ri->code_target_count++] = tgt;
+                }
+            }
+            if (!light) {
+                const char *mn_end = memchr(ci->mnemonic, 0, sizeof ci->mnemonic);
+                const char *op_end = memchr(ci->op_str, 0, sizeof ci->op_str);
+                size_t mn_len = mn_end ? (size_t)(mn_end - ci->mnemonic) : 0;
+                size_t op_len = op_end ? (size_t)(op_end - ci->op_str) : 0;
+                if (mn_len >= sizeof ri->mnemonic) mn_len = sizeof ri->mnemonic - 1;
+                if (op_len >= sizeof ri->operands) op_len = sizeof ri->operands - 1;
+                memcpy(ri->mnemonic, ci->mnemonic, mn_len);
+                ri->mnemonic[mn_len] = 0;
+                memcpy(ri->operands, ci->op_str, op_len);
+                ri->operands[op_len] = 0;
+            }
             cfg->bytes_decoded += ci->size;
             va += ci->size;
             b->end = va;
             if (va > cfg->computed_end)
                 cfg->computed_end = va;
 
-            uint64_t target = 0;
-            int has_target = insn_imm_target(ci, &target);
-            jt_step(ci, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
-            if (insn_is_call(ci)) {
+            jt_classify(ci, jo);
+            jt_step(jo, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
+            if (ci_call) {
+                uint64_t target = 0;
+                int has_target = insn_imm_target(ci, &target);
                 if (has_target) {
-                    cfg_add_call(cfg, ri->va, target, 1);
+                    cfg_add_call(cfg, insn_va, target, 1);
                 } else {
                     uint64_t got = 0;
                     const GotRel *gr = NULL;
                     if (insn_rip_mem_target(ci, &got))
                         gr = got_lookup(got);
                     if (gr) {
-                        cfg_add_import_call(cfg, ri->va, got, gr->name, gr->name_len, 0);
+                        cfg_add_import_call(cfg, insn_va, got, gr->name, gr->name_len, 0);
                     } else {
-                        cfg_add_call(cfg, ri->va, 0, 0);
+                        cfg_add_call(cfg, insn_va, 0, 0);
                         cfg->has_indirect_call = 1;
                     }
                 }
                 continue;
             }
-            if (insn_is_ret(ci) || insn_is_terminal(ci)) {
+            if (ci_term) {
                 stop_block = 1;
                 break;
             }
-            if (insn_is_jump(ci)) {
-                if (insn_is_unconditional_jmp(ci)) {
+            if (ci_jump) {
+                uint64_t target = 0;
+                int has_target = insn_imm_target(ci, &target);
+                if (ci->id == X86_INS_JMP) {
                     if (has_target) {
                         uint8_t kind = cfg_target_in_function(start, hard_end, target) ? 3 : 4;
                         cfg_add_edge(cfg, b, target, kind);
@@ -981,7 +1436,7 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
                             }
                         } else {
                             /* Tail jump to another function: record as a call-like edge. */
-                            cfg_add_call(cfg, ri->va, target, 1);
+                            cfg_add_call(cfg, insn_va, target, 1);
                             if (cfg->ncalls) cfg->calls[cfg->ncalls - 1].tail = 1;
                         }
                     } else if (!cfg_try_jumptable(cfg, ci, b, jtregs, reg_bound,
@@ -992,7 +1447,7 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
                         if (insn_rip_mem_target(ci, &got))
                             gr = got_lookup(got);
                         if (gr) {
-                            cfg_add_import_call(cfg, ri->va, got, gr->name, gr->name_len, 1);
+                            cfg_add_import_call(cfg, insn_va, got, gr->name, gr->name_len, 1);
                         } else {
                             cfg->has_unresolved_jump = 1;
                             b->unresolved_indirect = 1;
@@ -1034,7 +1489,22 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
             b->cmp_bound = (uint16_t)reg_bound[lastcmp_reg];
         }
         if (b->insn_count == 0) {
+            uint32_t last = (uint32_t)(cfg->nblocks - 1);
             cfg->nblocks--;
+            cfg_bsorted_remove(cfg, last);
+        } else if (b->cmp_valid) {
+            for (uint8_t e = 0; e < b->succ_count; ++e) {
+                if (b->succ_kind[e] == 4 || !b->succ_va[e]
+                    || b->succ_va[e] == b->start)
+                    continue;
+                uint16_t *dst = cfg_cmp_ensure(cfg, b->succ_va[e]);
+                if (!dst)
+                    continue;
+                int reg = b->cmp_reg;
+                if (reg >= 0 && reg < 16
+                    && (dst[reg] == 0 || b->cmp_bound < dst[reg]))
+                    dst[reg] = b->cmp_bound;
+            }
         }
     }
     if (cfg->stop || !cfg->has_unresolved_jump || jt_rounds >= 8)
@@ -1046,7 +1516,7 @@ static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg)
     if (cfg->njtables == before_tables && wl.count == before_wl)
         break;
     }
-    free(wl.items);
+    wl_free(&wl);
     if (cfg->stop == 0) {
         if (cfg->computed_end == 0)
             snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "empty");

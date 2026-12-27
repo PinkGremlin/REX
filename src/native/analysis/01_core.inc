@@ -2,6 +2,17 @@
 #include "../rex_common.h"
 #include <capstone/capstone.h>
 #include <errno.h>
+
+static inline int insn_has_group(const cs_insn *ci, unsigned group)
+{
+    if (!ci->detail)
+        return 0;
+    const cs_detail *d = ci->detail;
+    for (uint8_t i = 0; i < d->groups_count; ++i)
+        if (d->groups[i] == group)
+            return 1;
+    return 0;
+}
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -513,8 +524,13 @@ typedef struct {
     uint32_t shstrndx;
     int ph_loaded;
     int ph_valid;
+    int ph_disjoint;
+    int vtf_cache_valid;
+    uint32_t vtf_cache_idx;
     int sec_loaded;
     int sec_valid;
+    struct { uint64_t addr; uint64_t size; } exec_ranges[32];
+    int exec_range_count;
 
     RexPhdr *phdrs;
     RexSec *secs;
@@ -554,6 +570,9 @@ typedef struct {
     csh cfg_handle;
     cs_insn *cfg_insn;
     int cfg_ready;
+    csh scan_handle;
+    cs_insn *scan_insn;
+    int scan_ready;
     uint8_t *dbg_map;
     size_t dbg_size;
     RexSec *dbg_secs;
@@ -564,10 +583,13 @@ typedef struct {
 
 static Analysis G;
 
+static void funcs_reset_seen(void);
+
 static void debug_file_cleanup(void);
 
 static void analysis_reset_indexes(void)
 {
+    funcs_reset_seen();
     debug_file_cleanup();
     free(G.phdrs);
     G.phdrs = NULL;
@@ -638,8 +660,12 @@ static void analysis_reset_indexes(void)
     G.call_starts_loaded = 0;
     G.ph_loaded = 0;
     G.ph_valid = 0;
+    G.ph_disjoint = 0;
+    G.vtf_cache_valid = 0;
+    G.vtf_cache_idx = 0;
     G.sec_loaded = 0;
     G.sec_valid = 0;
+    G.exec_range_count = 0;
 }
 
 static void analysis_close(void)
@@ -829,6 +855,17 @@ static void load_sections(void)
     G.shnum = shnum;
     G.shstrndx = G.e_shstrndx;
     G.sec_valid = 1;
+    int er = 0;
+    for (uint32_t i = 0; i < shnum; ++i) {
+        const RexSec *sc = &secs[i];
+        if (!(sc->flags & 4) || sc->type == 8 || sc->size == 0)
+            continue;
+        if (er >= 32) { er = -1; break; }
+        G.exec_ranges[er].addr = sc->addr;
+        G.exec_ranges[er].size = sc->size;
+        er++;
+    }
+    G.exec_range_count = er;
 }
 
 static int sec_name_eq(const RexSec *s, const char *name)
@@ -1089,14 +1126,55 @@ static void load_phdrs(void)
     G.phdrs = ph;
     G.phnum = (uint32_t)phnum;
     G.ph_valid = 1;
+    G.ph_disjoint = 1;
+    G.vtf_cache_valid = 0;
+    for (uint64_t i = 0; i < phnum && G.ph_disjoint; ++i) {
+        if (ph[i].type != 1 || ph[i].filesz == 0)
+            continue;
+        if (ph[i].filesz > UINT64_MAX - ph[i].vaddr) {
+            G.ph_disjoint = 0;
+            break;
+        }
+        uint64_t a0 = ph[i].vaddr, a1 = ph[i].vaddr + ph[i].filesz;
+        for (uint64_t j = i + 1; j < phnum; ++j) {
+            if (ph[j].type != 1 || ph[j].filesz == 0)
+                continue;
+            if (ph[j].filesz > UINT64_MAX - ph[j].vaddr) {
+                G.ph_disjoint = 0;
+                break;
+            }
+            uint64_t b0 = ph[j].vaddr, b1 = ph[j].vaddr + ph[j].filesz;
+            if (a0 < b1 && b0 < a1) {
+                G.ph_disjoint = 0;
+                break;
+            }
+        }
+    }
 }
 
 /* Map a virtual address to an unambiguous file-backed range. */
-static int va_to_file(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
+static int va_to_file_slow(uint64_t va, uint64_t *off_out, uint64_t *avail_out);
+
+static inline int va_to_file(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
+{
+    if (G.ph_loaded && G.ph_valid && G.ph_disjoint && G.vtf_cache_valid) {
+        const RexPhdr *p = &G.phdrs[G.vtf_cache_idx];
+        if (va >= p->vaddr && va - p->vaddr < p->filesz) {
+            uint64_t rel = va - p->vaddr;
+            if (off_out) *off_out = p->off + rel;
+            if (avail_out) *avail_out = p->filesz - rel;
+            return 1;
+        }
+    }
+    return va_to_file_slow(va, off_out, avail_out);
+}
+
+static int va_to_file_slow(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
 {
     load_phdrs();
     if (G.ph_valid) {
         int found = 0;
+        int found_idx = -1;
         uint64_t off = 0, span = 0;
         for (uint32_t i = 0; i < G.phnum; ++i) {
             const RexPhdr *p = &G.phdrs[i];
@@ -1113,6 +1191,7 @@ static int va_to_file(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
             uint64_t avail = p->filesz - rel;
             if (!found) {
                 found = 1;
+                found_idx = (int)i;
                 off = o;
                 span = avail;
             } else if (off != o) {
@@ -1123,6 +1202,10 @@ static int va_to_file(uint64_t va, uint64_t *off_out, uint64_t *avail_out)
             }
         }
         if (found) {
+            if (G.ph_disjoint && found_idx >= 0) {
+                G.vtf_cache_idx = (uint32_t)found_idx;
+                G.vtf_cache_valid = 1;
+            }
             if (off_out)
                 *off_out = off;
             if (avail_out)

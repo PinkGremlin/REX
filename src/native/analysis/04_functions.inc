@@ -2,7 +2,8 @@
 
 static int is_exec_va(uint64_t va)
 {
-    load_phdrs();
+    if (!G.ph_loaded)
+        load_phdrs();
     if (G.ph_valid) {
         for (uint32_t i = 0; i < G.phnum; ++i) {
             const RexPhdr *p = &G.phdrs[i];
@@ -520,6 +521,8 @@ static int fast_resolve_func(uint64_t va, RexFunc *out, int allow_address_fallba
 typedef struct {
     uint64_t va;
     uint64_t file_off;
+    uint64_t code_target[2];
+    uint8_t code_target_count;
     uint8_t size;
     uint8_t bytes[15];
     char mnemonic[32];
@@ -572,11 +575,57 @@ typedef struct {
     uint64_t add_base;
 } JTReg;
 
+enum {
+    JTO_NOP = 0,
+    JTO_CMP,
+    JTO_SUB,
+    JTO_LEA,
+    JTO_MOV_IMM,
+    JTO_MOV_REG,
+    JTO_MOV_NOIDX,
+    JTO_MOV_MEM_IDX,
+    JTO_MOV_OTHER,
+    JTO_AND,
+    JTO_ADD,
+    JTO_CALL,
+    JTO_CLEAR,
+};
+
+#define JTM_UNKNOWN 0xff
+#define JTM_RIP 0xfe
+#define JTM_ABS 0xfd
+
+typedef struct {
+    uint64_t val;
+    uint8_t kind;
+    uint8_t dst;
+    uint8_t src_type;
+    uint8_t src_reg;
+    uint8_t mem_index;
+    uint8_t mem_base;
+    uint8_t mem_size;
+    uint8_t mem_scale;
+    uint8_t sign_extend;
+    uint8_t indirect_jmp;
+} RJtOp;
+
 typedef struct {
     RBlock *blocks;
     size_t nblocks, capblocks;
     RInsn *insns;
     size_t ninsns, capinsns;
+    RJtOp *jtops;
+    size_t njtops, capjtops;
+    uint64_t *block_hash_keys;
+    uint32_t *block_hash_vals;
+    size_t block_hash_cap;
+    uint32_t *bsorted;
+    size_t nbsorted, capbsorted;
+    uint64_t *cmp_keys;
+    uint32_t *cmp_vals;
+    uint16_t *cmp_entries;
+    size_t ncmp_entries, capcmp_entries;
+    size_t cmp_hash_cap;
     RCall *calls;
     size_t ncalls, capcalls;
     RJumpTable *jtables;
@@ -585,6 +634,7 @@ typedef struct {
     uint64_t func_end;
     uint64_t computed_end;
     uint64_t bytes_decoded;
+    int light;
     int stop;
     int has_indirect_call;
     int has_unresolved_jump;
@@ -599,12 +649,20 @@ static void cfg_free(CFG *cfg)
     }
     free(cfg->jtables);
     free(cfg->blocks);
+    free(cfg->block_hash_keys);
+    free(cfg->block_hash_vals);
+    free(cfg->bsorted);
+    free(cfg->cmp_keys);
+    free(cfg->cmp_vals);
+    free(cfg->cmp_entries);
     free(cfg->insns);
+    free(cfg->jtops);
     free(cfg->calls);
     memset(cfg, 0, sizeof *cfg);
 }
 
 static int cfg_parse(uint64_t start, uint64_t end, CFG *cfg);
+static int cfg_parse_light(uint64_t start, uint64_t end, CFG *cfg);
 
 static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t *cap)
 {
@@ -634,7 +692,7 @@ static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t 
     while (qi < qn) {
         uint64_t fn = queue[qi++];
         CFG cfg;
-        if (cfg_parse(fn, 0, &cfg) == 0) {
+        if (cfg_parse_light(fn, 0, &cfg) == 0) {
             cfg_free(&cfg);
             continue;
         }
@@ -665,21 +723,39 @@ static void discover_call_functions_from_entry(RexFunc **arr, size_t *n, size_t 
     }
 }
 
-static int analyze_is_code_va(uint64_t va)
+static int analyze_is_code_va_slow(uint64_t va)
 {
     if (!va)
         return 0;
-    load_sections();
+    if (!G.sec_loaded)
+        load_sections();
     if (G.sec_valid && G.secs) {
-        for (uint32_t i = 0; i < G.shnum; ++i) {
-            const RexSec *sc = &G.secs[i];
-            if ((sc->flags & 4) && sc->type != 8 && va >= sc->addr
-                && va - sc->addr < sc->size)
-                return 1;
+        if (G.exec_range_count < 0) {
+            for (uint32_t i = 0; i < G.shnum; ++i) {
+                const RexSec *sc = &G.secs[i];
+                if ((sc->flags & 4) && sc->type != 8 && va >= sc->addr
+                    && va - sc->addr < sc->size)
+                    return 1;
+            }
         }
         return 0;
     }
     return is_exec_va(va);
+}
+
+static inline int analyze_is_code_va(uint64_t va)
+{
+    if (!va)
+        return 0;
+    if (G.sec_loaded && G.sec_valid && G.secs && G.exec_range_count >= 0) {
+        for (int i = 0; i < G.exec_range_count; ++i) {
+            const uint64_t start = G.exec_ranges[i].addr;
+            if (va >= start && va - start < G.exec_ranges[i].size)
+                return 1;
+        }
+        return 0;
+    }
+    return analyze_is_code_va_slow(va);
 }
 
 static int plausible_func_start(uint64_t va)
@@ -799,9 +875,34 @@ static void ensure_call_starts(void)
     }
 }
 
+static int x86_direct_call_target(const cs_insn *ci, uint64_t *target)
+{
+    if (ci->id != X86_INS_CALL || ci->size < 5)
+        return 0;
+    const uint8_t *b = ci->bytes;
+    size_t k = 0;
+    while (k < ci->size) {
+        uint8_t c = b[k];
+        if (c == 0x66 || c == 0x67 || c == 0xf0 || c == 0xf2 || c == 0xf3
+            || c == 0x2e || c == 0x36 || c == 0x3e || c == 0x26
+            || c == 0x64 || c == 0x65) {
+            k++;
+            continue;
+        }
+        break;
+    }
+    if (k + 5 != ci->size || b[k] != 0xe8)
+        return 0;
+    int32_t rel = (int32_t)((uint32_t)b[k + 1] | ((uint32_t)b[k + 2] << 8)
+                            | ((uint32_t)b[k + 3] << 16) | ((uint32_t)b[k + 4] << 24));
+    *target = ci->address + ci->size + (int64_t)rel;
+    return 1;
+}
+
 static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap,
                                            int add_funcs, AnalyzeStats *stats)
 {
+    (void)arr; (void)n; (void)cap; (void)add_funcs;
     AnalyzeStats local;
     memset(&local, 0, sizeof local);
     if (!stats)
@@ -812,7 +913,7 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         stats->scan_limited = 1;
         return;
     }
-    if (!cfg_ensure_handle()) {
+    if (!scan_ensure_handle()) {
         stats->decoder_error = 1;
         return;
     }
@@ -820,8 +921,6 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
     if (collect_starts)
         G.call_starts_loaded = 1;
     const uint64_t budget = 16ull * 1024 * 1024;
-    uint64_t *starts = NULL;
-    size_t nstarts = 0, capstarts = 0;
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *sec = &G.secs[si];
         if (!(sec->flags & 4) || !(sec->flags & 2))
@@ -842,12 +941,11 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         size_t left = (size_t)avail;
         uint64_t addr = sec->addr;
         while (left > 0) {
-            uint64_t insn_va = addr;
             uint64_t before_left = left;
-            if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
-                if (cs_errno(G.cfg_handle) != CS_ERR_OK) {
+            if (!cs_disasm_iter(G.scan_handle, &ptr, &left, &addr, G.scan_insn)) {
+                if (cs_errno(G.scan_handle) != CS_ERR_OK) {
                     stats->decoder_error = 1;
-                    cfg_reset_handle();
+                    scan_reset_handle();
                     break;
                 }
                 stats->decoder_error = 1;
@@ -857,45 +955,19 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
             stats->scanned_bytes += used;
             stats->decoded_bytes += used;
             stats->instructions++;
-            const cs_insn *ci = G.cfg_insn;
-            if (!ci->detail)
-                continue;
-            const cs_x86 *x = &ci->detail->x86;
-            int is_call = ci->id == X86_INS_CALL || cs_insn_group(G.cfg_handle, ci, CS_GRP_CALL);
-            if (is_call) {
-                if (x->op_count >= 1 && x->operands[0].type == X86_OP_IMM) {
-                    uint64_t target = (uint64_t)x->operands[0].imm;
+            const cs_insn *ci = G.scan_insn;
+            uint64_t target = 0;
+            if (ci->id == X86_INS_CALL) {
+                if (x86_direct_call_target(ci, &target)) {
                     stats->direct_calls++;
                     if (analyze_is_code_va(target)) {
                         stats->call_targets++;
-                        analyze_add_start(&starts, &nstarts, &capstarts, target);
                         if (collect_starts)
                             call_starts_add(target);
                     }
                 } else {
                     stats->indirect_calls++;
                 }
-            } else {
-                /* Executable addresses loaded as immediates (for example main
-                   passed to __libc_start_main) are function starts too. */
-                for (uint8_t oi = 0; oi < x->op_count; ++oi) {
-                    const cs_x86_op *op = &x->operands[oi];
-                    if (op->type == X86_OP_IMM) {
-                        uint64_t target = (uint64_t)op->imm;
-                        if (target && analyze_is_code_va(target)) {
-                            stats->immediate_targets++;
-                            analyze_add_start(&starts, &nstarts, &capstarts, target);
-                        }
-                    }
-                }
-            }
-            /* Recognize endbr64 as a function-entry seed. */
-            if (ci->size >= 4 && ci->bytes[0] == 0xf3 && ci->bytes[1] == 0x0f
-                && ci->bytes[2] == 0x1e && ci->bytes[3] == 0xfa) {
-                analyze_add_start(&starts, &nstarts, &capstarts, insn_va);
-                /* Internal IBT landing pads also use endbr64; they are not
-                   reliable function-start boundaries. Only direct call targets
-                   go into the boundary set. */
             }
             if (stats->scanned_bytes >= budget) {
                 stats->scan_limited = 1;
@@ -905,15 +977,6 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         if (stats->scan_limited || stats->decoder_error)
             break;
     }
-    if (add_funcs && starts && nstarts) {
-        qsort(starts, nstarts, sizeof *starts, analyze_u64_compare);
-        for (size_t i = 0; i < nstarts; ++i) {
-            if (i > 0 && starts[i] == starts[i - 1])
-                continue;
-            func_add(arr, n, cap, starts[i], 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
-        }
-    }
-    free(starts);
     if (collect_starts)
         call_starts_finish();
 }
@@ -956,6 +1019,14 @@ static int func_addr_set_add(FuncAddrSet *set, uint64_t va)
     return 1;
 }
 
+static FuncAddrSet g_func_seen;
+
+static void funcs_reset_seen(void)
+{
+    free(g_func_seen.keys);
+    memset(&g_func_seen, 0, sizeof g_func_seen);
+}
+
 static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
                                          AnalyzeStats *stats, const uint64_t *extra,
                                          size_t nextra)
@@ -972,10 +1043,9 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
     uint64_t *queue = malloc(FUNC_QMAX * sizeof *queue);
     if (!queue) return;
     size_t qn = 0, qi = 0;
-    FuncAddrSet seen = {0};
     #define RECUR_PUSH(VA) do { \
         uint64_t _v = (VA); \
-        if (analyze_is_code_va(_v) && func_addr_set_add(&seen, _v) && qn < FUNC_QMAX) \
+        if (analyze_is_code_va(_v) && func_addr_set_add(&g_func_seen, _v) && qn < FUNC_QMAX) \
             queue[qn++] = _v; \
     } while (0)
     if (extra) {
@@ -1020,7 +1090,7 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
     while (qi < qn && decoded < byte_budget) {
         uint64_t fn = queue[qi++];
         CFG cfg;
-        if (!cfg_parse(fn, 0, &cfg)) {
+        if (!cfg_parse_light(fn, 0, &cfg)) {
             cfg_free(&cfg);
             continue;
         }
@@ -1039,7 +1109,7 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
             if (c->direct && c->target && analyze_is_code_va(c->target)) {
                 if (c->tail && !plausible_func_start(c->target))
                     continue; /* tail jump into a cold block, not a new function */
-                if (func_addr_set_add(&seen, c->target) && qn < FUNC_QMAX) {
+                if (func_addr_set_add(&g_func_seen, c->target) && qn < FUNC_QMAX) {
                     queue[qn++] = c->target;
                     func_add(arr, n, cap, c->target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
                 }
@@ -1047,41 +1117,17 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
         }
         for (size_t ii = 0; ii < cfg.ninsns; ++ii) {
             const RInsn *ri = &cfg.insns[ii];
-            const uint8_t *cp = ri->bytes;
-            size_t clen = ri->size;
-            uint64_t a = ri->va;
-            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
-                continue;
-            const cs_insn *ci = G.cfg_insn;
-            if (!ci->detail)
-                continue;
-            if (ci->id == X86_INS_CALL || ci->id == X86_INS_JMP
-                || (ci->id >= X86_INS_JA && ci->id <= X86_INS_JLE)
-                || cs_insn_group(G.cfg_handle, ci, CS_GRP_CALL)
-                || cs_insn_group(G.cfg_handle, ci, CS_GRP_JUMP))
-                continue; /* branch targets are not function starts */
-            const cs_x86 *x = &ci->detail->x86;
-            for (uint8_t oi = 0; oi < x->op_count; ++oi) {
-                const cs_x86_op *op = &x->operands[oi];
-                uint64_t target = 0;
-                if (op->type == X86_OP_IMM) {
-                    target = (uint64_t)op->imm;
-                } else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
-                    uint64_t at = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
-                    if (analyze_is_code_va(at))
-                        target = at;
-                }
-                if (target && analyze_is_code_va(target) && target != ri->va) {
-                    uint64_t es = 0, ee = 0;
-                    if (eh_lookup(target, &es, &ee) && es != target)
-                        continue; /* internal label/code pointer inside a known FDE */
-                    if (!plausible_func_start(target))
-                        continue; /* constants and local code labels are not starts */
-                    stats->immediate_targets++;
-                    if (func_addr_set_add(&seen, target) && qn < FUNC_QMAX) {
-                        queue[qn++] = target;
-                        func_add(arr, n, cap, target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
-                    }
+            for (uint8_t ti = 0; ti < ri->code_target_count; ++ti) {
+                uint64_t target = ri->code_target[ti];
+                uint64_t es = 0, ee = 0;
+                if (eh_lookup(target, &es, &ee) && es != target)
+                    continue; /* internal label/code pointer inside a known FDE */
+                if (!plausible_func_start(target))
+                    continue;
+                stats->immediate_targets++;
+                if (func_addr_set_add(&g_func_seen, target) && qn < FUNC_QMAX) {
+                    queue[qn++] = target;
+                    func_add(arr, n, cap, target, 0, NULL, 0, FUNC_SRC_CALL, 0, 0);
                 }
             }
         }
@@ -1090,7 +1136,6 @@ static void discover_functions_recursive(RexFunc **arr, size_t *n, size_t *cap,
     if (decoded >= byte_budget && qi < qn)
         stats->discovery_limited = 1;
     #undef RECUR_PUSH
-    free(seen.keys);
     free(queue);
 }
 
@@ -1199,6 +1244,29 @@ static int bytes_are_padding(uint64_t va, uint64_t len)
     return 1;
 }
 
+static int bytes_are_nop_padding(uint64_t va, uint64_t len)
+{
+    if (!len || len > 4096)
+        return 0;
+    uint64_t off = 0, avail = 0;
+    if (!va_to_file(va, &off, &avail) || avail < len)
+        return 0;
+    const uint8_t *p = G.map + off;
+    int saw_nop = 0;
+    for (uint64_t i = 0; i < len; ++i) {
+        uint8_t b = p[i];
+        /* GNU multi-byte NOP opcodes/prefixes and zero padding; a trailing
+           FDE can start one byte inside a long NOP (seen in libc). */
+        if (b == 0x0f || b == 0x1f || b == 0x66 || b == 0x2e || b == 0x90
+            || b == 0x84 || b == 0x00 || b == 0xcc || (b >= 0x40 && b <= 0x4f)) {
+            if (b != 0x00 && b != 0xcc) saw_nop = 1;
+            continue;
+        }
+        return 0;
+    }
+    return saw_nop;
+}
+
 static void absorb_padding_gaps(void)
 {
     if (!G.funcs || G.nfuncs < 2)
@@ -1208,7 +1276,8 @@ static void absorb_padding_gaps(void)
         uint64_t next = G.funcs[i + 1].addr;
         if (f->end > 0 && next > f->end && next - f->end <= 4096
             && is_exec_va(f->end) && is_exec_va(next - 1)
-            && bytes_are_padding(f->end, next - f->end))
+            && (bytes_are_padding(f->end, next - f->end)
+                || bytes_are_nop_padding(f->end, next - f->end)))
             f->end = next;
     }
 }

@@ -1409,6 +1409,8 @@ test "stripped recursive discovery finds entry-referenced code" {
         let fs = run_rex(["funcs", "./build/rex", "--discover", "--limit", "4096"])?
         assert fs.status == .Code(0) && fs.stderr.is_empty()
         assert fs.stdout.contains("\"sources\":[\"call\"]")
+        assert fs.stdout.contains("\"sources\":[\"gap\"]")
+        assert fs.stdout.contains("\"sources\":[\"init_array\"]")
         let fj = std.json.Cursor.new(fs.stdout)
         assert fj.field("stop_reason")?.as_str()? == "end"
         let items = fj.field("items")?

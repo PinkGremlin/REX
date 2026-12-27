@@ -677,6 +677,35 @@ static void cfg_reset_handle(void)
     G.cfg_ready = 0;
 }
 
+/* Detail-free decoder used by the linear executable sweep, which only needs
+   instruction id/bytes to classify calls. */
+static int scan_ensure_handle(void)
+{
+    if (G.scan_ready)
+        return 1;
+    if (cs_open(CS_ARCH_X86, CS_MODE_64, &G.scan_handle) != CS_ERR_OK)
+        return 0;
+    cs_option(G.scan_handle, CS_OPT_DETAIL, CS_OPT_OFF);
+    G.scan_insn = cs_malloc(G.scan_handle);
+    if (!G.scan_insn) {
+        cs_close(&G.scan_handle);
+        return 0;
+    }
+    G.scan_ready = 1;
+    return 1;
+}
+
+static void scan_reset_handle(void)
+{
+    if (!G.scan_ready)
+        return;
+    if (G.scan_insn)
+        cs_free(G.scan_insn, 1);
+    cs_close(&G.scan_handle);
+    G.scan_insn = NULL;
+    G.scan_ready = 0;
+}
+
 /* PLT stubs resolved through relocation sections                            */
 
 typedef struct {
