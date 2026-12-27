@@ -493,6 +493,8 @@ typedef struct {
     uint64_t got;
     const uint8_t *name;
     size_t name_len;
+    const uint8_t *lib;
+    size_t lib_len;
 } GotRel;
 
 typedef struct {

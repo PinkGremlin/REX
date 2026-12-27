@@ -14,6 +14,7 @@ enum {
     PE_DIR_DEBUG = 6,
     PE_DIR_TLS = 9,
     PE_DIR_IAT = 12,
+    PE_DIR_DELAY_IMPORT = 13,
 };
 
 static int pe_rva_to_file(uint32_t rva, uint64_t *off_out, uint64_t *avail_out)
@@ -264,6 +265,8 @@ static void pe_load_gots_unsorted(void)
                 .got = G.pe_image_base + ft + (uint64_t)ti * stride,
                 .name = nm,
                 .name_len = nl,
+                .lib = dll_name,
+                .lib_len = dll_len,
             };
         }
     }

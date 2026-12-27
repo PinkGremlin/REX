@@ -5175,3 +5175,185 @@ print('generated in', out)
         assert got_list && replies == 6
     }
 }
+
+@tag("integration")
+test "PE emulation covers Win64 ABI, synthetic runtime, imports and limits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-pe-emu")?
+        defer dir.close_quiet()
+        let script = r#"import sys, struct, pathlib
+d = pathlib.Path(sys.argv[1])
+buf = bytearray(0x800)
+buf[0:2] = b'MZ'
+struct.pack_into('<I', buf, 0x3c, 0x80)
+buf[0x80:0x84] = b'PE\0\0'
+struct.pack_into('<HHIIIHH', buf, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+opt = 0x98
+struct.pack_into('<H', buf, opt, 0x20b)
+struct.pack_into('<I', buf, opt + 16, 0x1000)
+struct.pack_into('<Q', buf, opt + 24, 0x140000000)
+struct.pack_into('<I', buf, opt + 32, 0x1000)
+struct.pack_into('<I', buf, opt + 36, 0x200)
+struct.pack_into('<I', buf, opt + 56, 0x3000)
+struct.pack_into('<I', buf, opt + 60, 0x400)
+struct.pack_into('<H', buf, opt + 68, 3)
+struct.pack_into('<H', buf, opt + 70, 0x140)
+struct.pack_into('<Q', buf, opt + 72, 0x100000)
+struct.pack_into('<Q', buf, opt + 80, 0x1000)
+struct.pack_into('<Q', buf, opt + 88, 0x100000)
+struct.pack_into('<Q', buf, opt + 96, 0x1000)
+struct.pack_into('<I', buf, opt + 108, 16)
+struct.pack_into('<II', buf, opt + 112 + 8, 0x2000, 0x100)
+sec = opt + 0xF0
+buf[sec:sec + 5] = b'.text'
+struct.pack_into('<IIII', buf, sec + 8, 0x200, 0x1000, 0x200, 0x400)
+struct.pack_into('<I', buf, sec + 36, 0x60000020)
+sec2 = sec + 40
+buf[sec2:sec2 + 6] = b'.idata'
+struct.pack_into('<IIII', buf, sec2 + 8, 0x200, 0x2000, 0x200, 0x600)
+struct.pack_into('<I', buf, sec2 + 36, 0xC0000040)
+def add_code(va, b):
+    off = 0x400 + (va - 0x140001000)
+    buf[off:off + len(b)] = b
+add_code(0x140001000, bytes.fromhex('8d0411c3'))
+add_code(0x140001010, bytes.fromhex('8d04114401c04401c80344242803442430c3'))
+add_code(0x140001030, bytes.fromhex('65488b042560000000488b4010c3'))
+add_code(0x140001050, bytes.fromhex('4883ec40ff15261000004889c1488d542420ff15201000008b4c242c01c84883c440c3'))
+add_code(0x140001080, bytes.fromhex('ff150a100000c3'))
+add_code(0x140001090, bytes.fromhex('48b80010004001000000c70001000000c3'))
+add_code(0x1400010b0, bytes.fromhex('4883ec20894c24088b4424084883c420c3'))
+add_code(0x1400010d0, bytes.fromhex('ebfe'))
+idata = 0x600
+def put_rva(rva, b):
+    off = idata + (rva - 0x2000)
+    buf[off:off + len(b)] = b
+put_rva(0x2000, struct.pack('<IIIII', 0x2040, 0, 0, 0x2060, 0x2080))
+put_rva(0x2014, b'\0' * 20)
+put_rva(0x2040, struct.pack('<QQQQ', 0x2100, 0x2120, 0x2140, 0))
+put_rva(0x2060, b'USER32.dll\0')
+put_rva(0x2080, struct.pack('<QQQQ', 0x2100, 0x2120, 0x2140, 0))
+put_rva(0x2100, struct.pack('<H', 0) + b'CreateWindowExW\0')
+put_rva(0x2120, struct.pack('<H', 0) + b'GetClientRect\0')
+put_rva(0x2140, struct.pack('<H', 0) + b'UnknownApiX\0')
+put_rva(0x2180, b'H\0i\0\0\0')
+(d / 'peemu.exe').write_bytes(buf)
+cmdsz = 72 + 80
+mhdr = struct.pack('<IIIIIIII', 0xfeedfacf, 0x01000007, 3, 2, 1, cmdsz, 0, 0)
+mseg = struct.pack('<II16sQQQQIIII', 0x19, 152, b'__TEXT', 0x100000000, 0x1000, 0, 0x1000, 7, 5, 1, 0)
+msect = struct.pack('<16s16sQQIIIIIIII', b'__text', b'__TEXT', 0x100000000, 1, 32 + cmdsz, 0, 0, 0, 0x80000400, 0, 0, 0)
+(d / 'tiny.macho').write_bytes(mhdr + mseg + msect + b'\xc3')"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+        let pe = dir.join("peemu.exe")?
+
+        let add = run_rex(["emu", pe.clone(), "--va", "0x140001000", "--arg", "2", "--arg", "0x3"])?
+        assert add.status == .Code(0) && add.stderr.is_empty()
+        let aj = std.json.Cursor.new(add.stdout)
+        assert aj.field("status")?.as_str()? == "complete"
+        assert aj.field("stop_reason")?.as_str()? == "complete"
+        assert aj.field("completed")?.as_bool()? == true
+        assert aj.field("abi")?.as_str()? == "win64"
+        assert aj.field("return_value")?.as_str()? == "0x5"
+        assert aj.field("modified_registers")?.field("rax")?.field("before")?.as_str()? == "0x0"
+        assert aj.field("modified_registers")?.field("rax")?.field("after")?.as_str()? == "0x5"
+
+        let six = run_rex(["emu", pe.clone(), "--va", "0x140001010",
+            "--arg", "1", "--arg", "0x2", "--arg", "3", "--arg", "4",
+            "--arg", "5", "--arg", "6"])?
+        assert six.status == .Code(0) && six.stderr.is_empty()
+        assert std.json.Cursor.new(six.stdout).field("return_value")?.as_str()? == "0x15"
+        let badarg = run_rex(["emu", pe.clone(), "--va", "0x140001000", "--arg", "nope"])?
+        assert badarg.status == .Code(1)
+        assert std.json.Cursor.new(badarg.stderr).field("code")?.as_str()? == "invalid_query"
+
+        let peb = run_rex(["emu", pe.clone(), "--va", "0x140001030"])?
+        assert peb.status == .Code(0) && peb.stderr.is_empty()
+        let pj = std.json.Cursor.new(peb.stdout)
+        assert pj.field("return_value")?.as_str()? == "0x140000000"
+        assert pj.field("gs_base")?.as_str()?.starts_with("0x")
+        assert pj.field("peb")?.as_str()?.starts_with("0x7ff2")
+        assert pj.field("teb")?.as_str()?.starts_with("0x7ff2")
+
+        let write = run_rex(["emu", pe.clone(), "--va", "0x1400010b0", "--arg", "42"])?
+        assert write.status == .Code(0) && write.stderr.is_empty()
+        let wj = std.json.Cursor.new(write.stdout)
+        assert wj.field("return_value")?.as_str()? == "0x2a"
+        let mw = wj.field("memory_writes")?.index(0)?
+        assert mw.field("reason")?.as_str()? == "stack"
+        assert mw.field("size")?.as_u64()? == 4
+        assert mw.field("value")?.as_str()? == "0x2a"
+        assert mw.field("address")?.as_str()?.starts_with("0x7ff")
+
+        let imp = run_rex(["emu", pe.clone(), "--va", "0x140001050",
+            "--arg", "0x10", "--arg", "0x140002180", "--arg", "0x140002180", "--arg", "0x5"])?
+        assert imp.status == .Code(0) && imp.stderr.is_empty()
+        let ij = std.json.Cursor.new(imp.stdout)
+        assert ij.field("return_value")?.as_str()? == "0x259"
+        assert ij.field("confidence")?.as_str()? == "assumed"
+        assert ij.field("calls_total")?.as_u64()? == 2
+        let ci0 = ij.field("calls")?.index(0)?
+        assert ci0.field("import")?.as_str()? == "CreateWindowExW"
+        assert ci0.field("library")?.as_str()? == "USER32.dll"
+        assert ci0.field("known")?.as_bool()? == true
+        assert ci0.field("args")?.index(1)?.field("wide_string")?.as_str()? == "Hi"
+        let ci1 = ij.field("calls")?.index(1)?
+        assert ci1.field("import")?.as_str()? == "GetClientRect"
+        assert ci1.field("return_value")?.as_str()? == "0x1"
+        assert ij.field("assumptions")?.index(0)?.field("kind")?.as_str()? == "api_return"
+        assert imp.stdout.contains("\"reason\":\"api:GetClientRect\"")
+
+        let unk = run_rex(["emu", pe.clone(), "--va", "0x140001080"])?
+        assert unk.status == .Code(0) && unk.stderr.is_empty()
+        let uj = std.json.Cursor.new(unk.stdout)
+        assert uj.field("completed")?.as_bool()? == true
+        assert uj.field("partial")?.as_bool()? == true
+        assert uj.field("partial_reasons")?.index(0)?.as_str()? == "unknown_import"
+        assert uj.field("return_value")?.as_str()? == "0x0"
+        assert uj.field("calls")?.index(0)?.field("import")?.as_str()? == "UnknownApiX"
+        assert uj.field("calls")?.index(0)?.field("known")?.as_bool()? == false
+        assert uj.field("assumptions")?.index(0)?.field("kind")?.as_str()? == "unknown_import"
+
+        let lim = run_rex(["emu", pe.clone(), "--va", "0x1400010d0", "--max-steps", "3"])?
+        assert lim.status == .Code(0) && lim.stderr.is_empty()
+        let lj = std.json.Cursor.new(lim.stdout)
+        assert lj.field("completed")?.as_bool()? == false
+        assert lj.field("stop_reason")?.as_str()? == "step_limit"
+        assert lj.field("partial")?.as_bool()? == true
+        assert lj.field("partial_reasons")?.index(0)?.as_str()? == "step_limit"
+        assert lj.field("steps")?.as_u64()? == 3
+
+        let fault = run_rex(["emu", pe.clone(), "--va", "0x140001090"])?
+        assert fault.status == .Code(0) && fault.stderr.is_empty()
+        let fj = std.json.Cursor.new(fault.stdout)
+        assert fj.field("completed")?.as_bool()? == false
+        assert fj.field("stop_reason")?.as_str()? == "write_to_readonly"
+        assert fj.field("partial")?.as_bool()? == true
+        assert fj.field("partial_reasons")?.index(0)?.as_str()? == "write_to_readonly"
+
+        let macho = run_rex(["emu", dir.join("tiny.macho")?, "--va", "0x100000000"])?
+        assert macho.status == .Code(0) && macho.stderr.is_empty()
+        let mj = std.json.Cursor.new(macho.stdout)
+        assert mj.field("status")?.as_str()? == "unsupported"
+        assert mj.field("stop_reason")?.as_str()? == "unsupported_format"
+        assert mj.field("supported")?.as_bool()? == false
+
+        let encoded = std.json.encode(pe)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"emulate_function\",\"arguments\":{\"path\":$encoded,\"va\":\"0x140001050\",\"max_steps\":64,\"args\":\"0x10,0x140002180,0x140002180,0x5\"}", true))
+        let mcp = mcp_exchange(wire)?
+        assert mcp.status == .Code(0) && mcp.stderr.is_empty()
+        let matched = false
+        for line in mcp.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            if reply.field("id")?.as_u64()? != 2 { continue }
+            let result = reply.field("result")?
+            assert std.text.from_utf8_slice(result.field("structuredContent")?.raw())? == imp.stdout.trim()
+            assert result.field("content")?.index(0)?.field("text")?.as_str()? == imp.stdout.trim()
+            matched = true
+        }
+        assert matched
+    }
+}
