@@ -59,6 +59,23 @@ def make_fixtures(tmp):
             paths["perf_va"] = "0x10070"
         except Exception:
             paths["perf_va"] = "0x10070"
+    # External benchmark corpus target (never REX's own binary).  The generated
+    # fixture has enough functions/code to exercise whole-binary discovery.
+    big_src = Path(tmp) / "large_fixture.c"
+    lines = []
+    nfuncs = 1200
+    for i in range(nfuncs):
+        lines.append(
+            f"__attribute__((noinline)) int f{i}(int x) {{ return x * {i + 3} + {i}; }}"
+        )
+    lines.append("int main(int argc, char **argv) { int s = 0;")
+    for i in range(nfuncs):
+        lines.append(f"  s += f{i}(argc);")
+    lines.append("  return s; }")
+    big_src.write_text("\n".join(lines))
+    big_bin = Path(tmp) / "large_fixture"
+    subprocess.run([clang, "-O0", "-o", str(big_bin), str(big_src)], check=True)
+    paths["large_external"] = big_bin
     return paths
 
 
@@ -101,8 +118,10 @@ def main():
             add("cfg fixture page", ["cfg", f, "--va", fx["fixture_work"], "--limit", "16"])
             add("callers fixture", ["callers", f, "--va", fx["fixture_work"], "--limit", "16"])
             add("inline fixture", ["inline", f, "--va", "0x1120"])
-        add("analyze build/rex", ["analyze", str(REX)], args.slow_runs)
-        add("funcs --discover build/rex", ["funcs", str(REX), "--discover", "--limit", "16"], args.slow_runs)
+        if "large_external" in fx:
+            target = str(fx["large_external"])
+            add("analyze external fixture", ["analyze", target], args.slow_runs)
+            add("funcs --discover external fixture", ["funcs", target, "--discover", "--limit", "16"], args.slow_runs)
         print("| Benchmark | Median ms | Min ms | n |")
         print("|---|---:|---:|---:|")
         for name, med, mn, n in rows:

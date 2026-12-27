@@ -170,7 +170,7 @@ def rex_traversal(target, view, runs, warmup=1, limit=4096):
 
 def first_answer_bench(report):
     report["first_answer_ms"] = {}
-    for target in (REX, Path("/usr/bin/perf")):
+    for target in (Path("/usr/bin/perf"), Path("/usr/bin/bash")):
         if not target.exists():
             continue
         key = target.name
@@ -182,15 +182,16 @@ def first_answer_bench(report):
         }
         report["first_answer_ms"][key] = section
     # Disassemble the entry block; objdump receives the exact byte range REX consumed.
-    info = json.loads(subprocess.check_output([str(REX), "inspect", str(REX)], text=True))
+    bench_target = Path("/usr/bin/perf")
+    info = json.loads(subprocess.check_output([str(REX), "inspect", str(bench_target)], text=True))
     listing = json.loads(subprocess.check_output(
-        [str(REX), "disasm", str(REX), "--va", info["entry_va"], "--count", "128"], text=True))
+        [str(REX), "disasm", str(bench_target), "--va", info["entry_va"], "--count", "128"], text=True))
     begin, end = info["entry_va"], listing["next_va"]
     report["disasm_range"] = {"begin": begin, "end": end, "instructions": len(listing["instructions"])}
     report["first_answer_ms"]["entry_disasm"] = {
-        "rex_128": command_many([str(REX), "disasm", str(REX), "--va", begin, "--count", "128"], 12),
-        "objdump": command_many(["objdump", "-d", f"--start-address={begin}", f"--stop-address={end}", str(REX)], 6, 1),
-        "llvm-objdump": command_many(["llvm-objdump", "-d", f"--start-address={begin}", f"--stop-address={end}", str(REX)], 6, 1),
+        "rex_128": command_many([str(REX), "disasm", str(bench_target), "--va", begin, "--count", "128"], 12),
+        "objdump": command_many(["objdump", "-d", f"--start-address={begin}", f"--stop-address={end}", str(bench_target)], 6, 1),
+        "llvm-objdump": command_many(["llvm-objdump", "-d", f"--start-address={begin}", f"--stop-address={end}", str(bench_target)], 6, 1),
     }
     # A page is useful before a whole table has been formatted, so show that comparison explicitly.
     report["first_page_vs_full_table_ms"] = {}
