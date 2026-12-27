@@ -1,91 +1,5 @@
 /* Persistent whole-program reference graph and cache                      */
 
-#define GRAPH_MAX_NODES 262144u
-#define GRAPH_MAX_EDGES 1048576u
-#define GRAPH_MAX_NAME_BYTES (8u * 1024 * 1024)
-#define GRAPH_MAX_SYMS 131072u
-#define GRAPH_CFG_CFG_BUDGET (64ull * 1024 * 1024)
-#define GRAPH_CACHE_MAX (256ull * 1024 * 1024)
-
-enum {
-    GR_NONE = 0,
-    GR_CALL,
-    GR_TAIL_CALL,
-    GR_JUMP,
-    GR_COND_JUMP,
-    GR_SWITCH_TABLE,
-    GR_CODE_REF,
-    GR_DATA_REF,
-    GR_DATA_POINTER,
-    GR_RELOC,
-    GR_VTABLE_METHOD,
-    GR_INDIRECT_CALL,
-    GR_EH_CALL_SITE,
-    GR_EH_LANDING_PAD,
-    GR_EH_CLEANUP,
-    GR_VIRTUAL_CALL,
-    GR_VTABLE_REF,
-};
-
-typedef struct {
-    uint64_t va;
-    uint32_t name_off;
-    uint32_t name_len;
-    uint32_t in_count;
-    uint32_t out_count;
-    uint8_t kind;
-    uint8_t pad[3];
-} RefGraphNode;
-
-typedef struct {
-    uint64_t target;
-    uint64_t source;
-    uint64_t func;
-    uint32_t info; /* role | validated<<8 | case_index<<12 */
-    uint32_t reserved;
-} RefGraphEdge;
-
-typedef struct {
-    uint64_t owner;
-    uint32_t edge_idx;
-    uint32_t pad;
-} RefGraphOutEnt;
-
-typedef struct {
-    char magic[8];
-    uint32_t version;
-    uint32_t header_size;
-    uint64_t path_hash;
-    uint64_t dev;
-    uint64_t ino;
-    uint64_t src_size;
-    int64_t mtime_sec;
-    int64_t mtime_nsec;
-    int64_t ctime_sec;
-    int64_t ctime_nsec;
-    uint64_t nnodes;
-    uint64_t nedges;
-    uint64_t name_bytes;
-    uint64_t nodes_off;
-    uint64_t edges_off;
-    uint64_t outidx_off;
-    uint64_t names_off;
-    uint64_t file_size;
-    uint64_t flags;
-} RefGraphCacheHdr;
-
-typedef struct {
-    int fd;
-    int mapped;
-    const uint8_t *map;
-    size_t size;
-    const RefGraphCacheHdr *hdr;
-    const RefGraphNode *nodes;
-    const RefGraphEdge *edges;
-    const RefGraphOutEnt *out;
-    const uint8_t *names;
-} RefGraphView;
-
 typedef struct {
     uint64_t va;
     const uint8_t *name;
@@ -105,6 +19,8 @@ typedef struct {
     size_t map_cap;
     RefGraphSym *syms;
     size_t nsyms;
+    SimFpRec *fps;
+    size_t nfps, capfps;
     int truncated;
     uint64_t cfg_decoded;
 } RefGraphBuilder;
@@ -128,6 +44,7 @@ static const char *graph_role_str(uint32_t role)
     case GR_EH_CLEANUP: return "eh_cleanup";
     case GR_VIRTUAL_CALL: return "virtual_call";
     case GR_VTABLE_REF: return "vtable_reference";
+    case GR_DEPENDENCY_IMPORT: return "dependency_import";
     default: return "reference";
     }
 }
@@ -439,6 +356,7 @@ static void graph_builder_free(RefGraphBuilder *b)
     free(b->map_keys);
     free(b->map_vals);
     free(b->syms);
+    free(b->fps);
     memset(b, 0, sizeof *b);
 }
 
@@ -679,10 +597,11 @@ static int graph_node_add_va(RefGraphBuilder *b, uint64_t va)
     return graph_node_add_known(b, va, kind, name, nl);
 }
 
-static void graph_edge_add_conf(RefGraphBuilder *b, uint64_t source,
+static void graph_edge_add_meta(RefGraphBuilder *b, uint64_t source,
                                 uint64_t target, uint64_t func, uint32_t role,
                                 int validated, uint32_t case_index,
-                                uint8_t confidence)
+                                uint8_t confidence, uint64_t aux,
+                                uint32_t meta)
 {
     if (!source || !target)
         return;
@@ -715,15 +634,48 @@ static void graph_edge_add_conf(RefGraphBuilder *b, uint64_t source,
     info |= (case_index & 0xffffu) << 12;
     info |= ((uint32_t)(confidence & 3u)) << 28;
     e->info = info;
+    e->reserved = meta;
+    e->aux = aux;
     (void)owner;
+}
+
+static void graph_edge_add_conf(RefGraphBuilder *b, uint64_t source,
+                                uint64_t target, uint64_t func, uint32_t role,
+                                int validated, uint32_t case_index,
+                                uint8_t confidence)
+{
+    graph_edge_add_meta(b, source, target, func, role, validated, case_index,
+                        confidence, 0, 0);
 }
 
 static void graph_edge_add(RefGraphBuilder *b, uint64_t source, uint64_t target,
                            uint64_t func, uint32_t role, int validated,
                            uint32_t case_index)
 {
-    graph_edge_add_conf(b, source, target, func, role, validated, case_index,
-                        ICONF_UNKNOWN);
+    graph_edge_add_meta(b, source, target, func, role, validated, case_index,
+                        ICONF_UNKNOWN, 0, 0);
+}
+
+static void graph_builder_add_fp(RefGraphBuilder *b, uint64_t va, const SimFp *fp)
+{
+    if (!b || !fp || !va)
+        return;
+    if (b->nfps >= GRAPH_MAX_FPS) {
+        b->truncated = 1;
+        return;
+    }
+    if (b->nfps == b->capfps) {
+        size_t nc = b->capfps ? b->capfps * 2 : 256;
+        if (nc > GRAPH_MAX_FPS) nc = GRAPH_MAX_FPS;
+        SimFpRec *nf = realloc(b->fps, nc * sizeof *nf);
+        if (!nf) { b->truncated = 1; return; }
+        b->fps = nf;
+        b->capfps = nc;
+    }
+    SimFpRec *r = &b->fps[b->nfps++];
+    memset(r, 0, sizeof *r);
+    r->source_va = va;
+    r->fp = *fp;
 }
 
 static int graph_role_for_target(uint8_t kind)
@@ -809,6 +761,77 @@ static void graph_scan_data_pointers(RefGraphBuilder *b)
         }
         budget -= len;
     }
+}
+
+static void graph_scan_dependencies(RefGraphBuilder *b)
+{
+    load_dynamic();
+    if (!G.dyn.loaded || !G.dyn.strtab)
+        return;
+    load_plts();
+    load_gots();
+    if (!G.ngots)
+        return;
+    DepSet ds;
+    if (!depset_build(&ds)) {
+        depset_free(&ds);
+        return;
+    }
+    for (size_t gi = 0; gi < G.ngots && !b->truncated; ++gi) {
+        const GotRel *gr = &G.gots[gi];
+        if (!gr->got || !gr->name || !gr->name_len)
+            continue;
+        const LibInfo *hit_lib = NULL;
+        const LibExport *hit_ex = NULL;
+        for (size_t li = 0; li < ds.nlibs; ++li) {
+            const LibInfo *needle = &ds.libs[li];
+            int vm = 0;
+            const LibExport *ex = lib_lookup_export(needle, gr->name,
+                                                    gr->name_len, NULL, 0, &vm);
+            if (!ex)
+                continue;
+            hit_lib = needle;
+            hit_ex = ex;
+            if (ex->version_len)
+                break;
+        }
+        char display[512];
+        int dl = 0;
+        if (hit_ex && hit_lib) {
+            const char *libname = hit_lib->soname_len
+                ? (const char *)hit_lib->soname : hit_lib->path;
+            const char *slash = strrchr(libname, '/');
+            if (slash) libname = slash + 1;
+            if (hit_ex->version_len) {
+                dl = snprintf(display, sizeof display, "%.*s@%.*s [%s]",
+                              (int)gr->name_len, (const char *)gr->name,
+                              (int)hit_ex->version_len,
+                              (const char *)hit_ex->version, libname);
+            } else {
+                dl = snprintf(display, sizeof display, "%.*s [%s]",
+                              (int)gr->name_len, (const char *)gr->name,
+                              libname);
+            }
+        } else {
+            dl = snprintf(display, sizeof display, "%.*s [unresolved]",
+                          (int)gr->name_len, (const char *)gr->name);
+        }
+        if (dl < 0) dl = 0;
+        if ((size_t)dl >= sizeof display) dl = (int)sizeof display - 1;
+        graph_node_add_known(b, gr->got, TGT_IMPORT,
+                             (const uint8_t *)display, (size_t)dl);
+        for (size_t pi = 0; pi < G.nplts; ++pi) {
+            if (G.plts[pi].got != gr->got)
+                continue;
+            uint64_t stub = G.plts[pi].stub;
+            if (stub && graph_node_add_va(b, stub) >= 0)
+                graph_edge_add_conf(b, stub, gr->got, stub,
+                                    GR_DEPENDENCY_IMPORT, 1, 0,
+                                    hit_ex ? ICONF_EXACT : ICONF_UNKNOWN);
+            break;
+        }
+    }
+    depset_free(&ds);
 }
 
 static void graph_scan_vtables(RefGraphBuilder *b)
@@ -980,14 +1003,20 @@ static void graph_build(RefGraphBuilder *b)
             continue;
         }
         b->cfg_decoded += cfg.bytes_decoded;
+        {
+            SimFp fp;
+            sim_fp_from_cfg(&cfg, &fp, NULL);
+            graph_builder_add_fp(b, f->addr, &fp);
+        }
         for (size_t j = 0; j < cfg.njtables && !b->truncated; ++j) {
             const RJumpTable *jt = &cfg.jtables[j];
             for (uint32_t k = 0; k < jt->case_count; ++k) {
                 uint64_t target = jt->case_targets[k];
                 if (!target)
                     continue;
-                graph_edge_add(b, jt->site, target, f->addr,
-                               GR_SWITCH_TABLE, 1, k);
+                graph_edge_add_meta(b, jt->site, target, f->addr,
+                                    GR_SWITCH_TABLE, 1, k, ICONF_UNKNOWN,
+                                    jt->table_base, jt->entry_size);
                 if (b->truncated) break;
             }
         }
@@ -1029,13 +1058,15 @@ static void graph_build(RefGraphBuilder *b)
                         continue;
                     uint32_t role = ve->confidence == ICONF_VTABLE
                         ? GR_VIRTUAL_CALL : GR_INDIRECT_CALL;
-                    graph_edge_add_conf(b, ve->site, ve->target, f->addr,
-                                        role, 1, ve->slot, ve->confidence);
+                    graph_edge_add_meta(b, ve->site, ve->target, f->addr,
+                                        role, 1, ve->slot, ve->confidence,
+                                        ve->vtable, ve->slot);
                     if (ve->vtable && graph_va_mapped(ve->vtable)
                         && graph_node_add_va(b, ve->vtable) >= 0)
-                        graph_edge_add_conf(b, ve->site, ve->vtable, f->addr,
+                        graph_edge_add_meta(b, ve->site, ve->vtable, f->addr,
                                             GR_VTABLE_REF, 1, ve->slot,
-                                            ve->confidence);
+                                            ve->confidence, ve->vtable,
+                                            ve->slot);
                 }
                 analysis_vcall_result_free(&vc);
             }
@@ -1046,6 +1077,7 @@ static void graph_build(RefGraphBuilder *b)
         graph_scan_relocs(b);
         graph_scan_data_pointers(b);
         graph_scan_vtables(b);
+        graph_scan_dependencies(b);
     }
 }
 
@@ -1113,6 +1145,30 @@ static int graph_write_all(int fd, const void *data, size_t n)
 
 static uint64_t graph_align8(uint64_t v) { return (v + 7ull) & ~7ull; }
 
+static int graph_fp_cmp(const void *a, const void *b)
+{
+    const SimFpRec *fa = a, *fb = b;
+    return fa->source_va < fb->source_va ? -1 : fa->source_va > fb->source_va ? 1 : 0;
+}
+
+static uint64_t graph_page_count(uint64_t n, uint64_t page_size)
+{
+    return n ? (n + page_size - 1) / page_size : 0;
+}
+
+static int graph_write_pad(int fd, uint64_t *cur, uint64_t target)
+{
+    static const uint8_t zeros[4096];
+    while (*cur < target) {
+        uint64_t n = target - *cur;
+        if (n > sizeof zeros) n = sizeof zeros;
+        if (!graph_write_all(fd, zeros, (size_t)n))
+            return 0;
+        *cur += n;
+    }
+    return *cur == target;
+}
+
 static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
 {
     if (b->nnodes == 0)
@@ -1129,9 +1185,22 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
         b->edges[out++] = b->edges[i];
     }
     b->nedges = out;
+    if (b->nfps > 1)
+        qsort(b->fps, b->nfps, sizeof *b->fps, graph_fp_cmp);
     for (size_t i = 0; i < b->nnodes; ++i) {
         b->nodes[i].in_count = 0;
         b->nodes[i].out_count = 0;
+    }
+    for (size_t i = 0; i < b->nfps; ++i) {
+        int ni = graph_node_find_sorted(b->nodes, (size_t)b->nnodes,
+                                        b->fps[i].source_va);
+        if (ni >= 0) {
+            b->fps[i].name_off = b->nodes[ni].name_off;
+            b->fps[i].name_len = b->nodes[ni].name_len;
+        } else {
+            b->fps[i].name_off = 0;
+            b->fps[i].name_len = 0;
+        }
     }
     RefGraphOutEnt *outidx = b->nedges ? malloc(b->nedges * sizeof *outidx) : NULL;
     if (b->nedges && !outidx)
@@ -1139,9 +1208,9 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
     for (size_t i = 0; i < b->nedges; ++i) {
         RefGraphEdge *e = &b->edges[i];
         uint64_t owner = e->func ? e->func : e->source;
-        int ti = graph_node_find_sorted(b->nodes, b->nnodes, e->target);
+        int ti = graph_node_find_sorted(b->nodes, (size_t)b->nnodes, e->target);
         if (ti >= 0) b->nodes[ti].in_count++;
-        int oi = graph_node_find_sorted(b->nodes, b->nnodes, owner);
+        int oi = graph_node_find_sorted(b->nodes, (size_t)b->nnodes, owner);
         if (oi >= 0) b->nodes[oi].out_count++;
         outidx[i] = (RefGraphOutEnt){ owner, (uint32_t)i, 0 };
     }
@@ -1151,7 +1220,7 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
     RefGraphCacheHdr hdr;
     memset(&hdr, 0, sizeof hdr);
     memcpy(hdr.magic, "REXIDX1", 8);
-    hdr.version = 3;
+    hdr.version = GRAPH_CACHE_VERSION;
     hdr.header_size = (uint32_t)sizeof hdr;
     hdr.path_hash = graph_path_hash((const uint8_t *)G.path, G.path_len);
     hdr.dev = G.identity_dev;
@@ -1164,49 +1233,140 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
     hdr.nnodes = b->nnodes;
     hdr.nedges = b->nedges;
     hdr.name_bytes = b->names.len;
-    hdr.nodes_off = graph_align8(sizeof hdr);
-    hdr.edges_off = graph_align8(hdr.nodes_off + hdr.nnodes * sizeof(RefGraphNode));
-    hdr.outidx_off = graph_align8(hdr.edges_off + hdr.nedges * sizeof(RefGraphEdge));
-    hdr.names_off = graph_align8(hdr.outidx_off + hdr.nedges * sizeof(RefGraphOutEnt));
-    hdr.file_size = hdr.names_off + hdr.name_bytes;
+    hdr.nfp = b->nfps;
     hdr.flags = b->truncated ? 1 : 0;
+    hdr.page_size_nodes = GRAPH_NODE_PAGE;
+    hdr.page_size_edges = GRAPH_EDGE_PAGE;
+    hdr.page_size_out = GRAPH_OUT_PAGE;
+    hdr.page_size_names = GRAPH_NAME_PAGE;
+    hdr.page_size_fps = GRAPH_FP_PAGE;
+    hdr.node_pages = graph_page_count(hdr.nnodes, GRAPH_NODE_PAGE);
+    hdr.edge_pages = graph_page_count(hdr.nedges, GRAPH_EDGE_PAGE);
+    hdr.out_pages = graph_page_count(hdr.nedges, GRAPH_OUT_PAGE);
+    hdr.name_pages = graph_page_count(hdr.name_bytes, GRAPH_NAME_PAGE);
+    hdr.fp_pages = graph_page_count(hdr.nfp, GRAPH_FP_PAGE);
+    uint64_t total_pages = hdr.node_pages + hdr.edge_pages + hdr.out_pages
+                         + hdr.name_pages + hdr.fp_pages;
+    if (total_pages >= GRAPH_MAX_PAGES) {
+        free(outidx);
+        return 0;
+    }
+    RefGraphPage *pages = calloc((size_t)total_pages, sizeof *pages);
+    if (!pages) {
+        free(outidx);
+        return 0;
+    }
+    hdr.page_table_off = graph_align8(sizeof hdr);
+    uint64_t cur = graph_align8(hdr.page_table_off
+                                + total_pages * sizeof(RefGraphPage));
+    size_t pi = 0;
+    for (uint64_t p = 0; p < hdr.node_pages; ++p, ++pi) {
+        uint64_t at = p * GRAPH_NODE_PAGE;
+        uint64_t cnt = hdr.nnodes - at;
+        if (cnt > GRAPH_NODE_PAGE) cnt = GRAPH_NODE_PAGE;
+        pages[pi].off = cur;
+        pages[pi].count = (uint32_t)cnt;
+        pages[pi].bytes = (uint32_t)(cnt * sizeof(RefGraphNode));
+        cur = graph_align8(cur + pages[pi].bytes);
+    }
+    for (uint64_t p = 0; p < hdr.edge_pages; ++p, ++pi) {
+        uint64_t at = p * GRAPH_EDGE_PAGE;
+        uint64_t cnt = hdr.nedges - at;
+        if (cnt > GRAPH_EDGE_PAGE) cnt = GRAPH_EDGE_PAGE;
+        pages[pi].off = cur;
+        pages[pi].count = (uint32_t)cnt;
+        pages[pi].bytes = (uint32_t)(cnt * sizeof(RefGraphEdge));
+        cur = graph_align8(cur + pages[pi].bytes);
+    }
+    for (uint64_t p = 0; p < hdr.out_pages; ++p, ++pi) {
+        uint64_t at = p * GRAPH_OUT_PAGE;
+        uint64_t cnt = hdr.nedges - at;
+        if (cnt > GRAPH_OUT_PAGE) cnt = GRAPH_OUT_PAGE;
+        pages[pi].off = cur;
+        pages[pi].count = (uint32_t)cnt;
+        pages[pi].bytes = (uint32_t)(cnt * sizeof(RefGraphOutEnt));
+        cur = graph_align8(cur + pages[pi].bytes);
+    }
+    for (uint64_t p = 0; p < hdr.name_pages; ++p, ++pi) {
+        uint64_t at = p * GRAPH_NAME_PAGE;
+        uint64_t cnt = hdr.name_bytes - at;
+        if (cnt > GRAPH_NAME_PAGE) cnt = GRAPH_NAME_PAGE;
+        pages[pi].off = cur;
+        pages[pi].count = (uint32_t)cnt;
+        pages[pi].bytes = (uint32_t)cnt;
+        cur = graph_align8(cur + pages[pi].bytes);
+    }
+    for (uint64_t p = 0; p < hdr.fp_pages; ++p, ++pi) {
+        uint64_t at = p * GRAPH_FP_PAGE;
+        uint64_t cnt = hdr.nfp - at;
+        if (cnt > GRAPH_FP_PAGE) cnt = GRAPH_FP_PAGE;
+        pages[pi].off = cur;
+        pages[pi].count = (uint32_t)cnt;
+        pages[pi].bytes = (uint32_t)(cnt * sizeof(SimFpRec));
+        cur = graph_align8(cur + pages[pi].bytes);
+    }
+    hdr.file_size = cur;
+    hdr.nodes_off = hdr.node_pages ? pages[0].off : 0;
+    hdr.edges_off = hdr.edge_pages ? pages[hdr.node_pages].off : 0;
+    hdr.outidx_off = hdr.out_pages ? pages[hdr.node_pages + hdr.edge_pages].off : 0;
+    hdr.names_off = hdr.name_pages
+        ? pages[hdr.node_pages + hdr.edge_pages + hdr.out_pages].off : 0;
     char tmp[4096];
     snprintf(tmp, sizeof tmp, "%s.tmp.%d", cache_path, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) { free(outidx); return 0; }
+    if (fd < 0) { free(outidx); free(pages); return 0; }
     int ok = graph_write_all(fd, &hdr, sizeof hdr);
-    if (ok && hdr.nodes_off > sizeof hdr) {
-        static uint8_t zeros[8];
-        uint64_t pad = hdr.nodes_off - sizeof hdr;
-        while (pad >= sizeof zeros) { ok = graph_write_all(fd, zeros, sizeof zeros); pad -= sizeof zeros; if (!ok) break; }
+    uint64_t wcur = sizeof hdr;
+    if (ok) ok = graph_write_pad(fd, &wcur, hdr.page_table_off);
+    if (ok) { ok = graph_write_all(fd, pages, total_pages * sizeof *pages); wcur += total_pages * sizeof *pages; }
+    if (ok && hdr.node_pages) {
+        for (uint64_t p = 0; p < hdr.node_pages && ok; ++p) {
+            const RefGraphPage *pg = &pages[p];
+            ok = graph_write_pad(fd, &wcur, pg->off)
+                && graph_write_all(fd, &b->nodes[p * GRAPH_NODE_PAGE], pg->bytes);
+            wcur += pg->bytes;
+        }
     }
-    if (ok) ok = graph_write_all(fd, b->nodes, b->nnodes * sizeof(RefGraphNode));
-    if (ok && hdr.edges_off > hdr.nodes_off + hdr.nnodes * sizeof(RefGraphNode)) {
-        uint64_t pad = hdr.edges_off - (hdr.nodes_off + hdr.nnodes * sizeof(RefGraphNode));
-        if (pad > 8) pad = 8;
-        static uint8_t zeros2[8];
-        ok = graph_write_all(fd, zeros2, (size_t)pad);
+    if (ok && hdr.edge_pages) {
+        for (uint64_t p = 0; p < hdr.edge_pages && ok; ++p) {
+            const RefGraphPage *pg = &pages[hdr.node_pages + p];
+            ok = graph_write_pad(fd, &wcur, pg->off)
+                && graph_write_all(fd, &b->edges[p * GRAPH_EDGE_PAGE], pg->bytes);
+            wcur += pg->bytes;
+        }
     }
-    if (ok && b->nedges)
-        ok = graph_write_all(fd, b->edges, b->nedges * sizeof(RefGraphEdge));
-    if (ok && hdr.outidx_off > hdr.edges_off + hdr.nedges * sizeof(RefGraphEdge)) {
-        uint64_t pad = hdr.outidx_off - (hdr.edges_off + b->nedges * sizeof(RefGraphEdge));
-        if (pad > 8) pad = 8;
-        static uint8_t zeros3[8];
-        ok = graph_write_all(fd, zeros3, (size_t)pad);
+    if (ok && hdr.out_pages) {
+        for (uint64_t p = 0; p < hdr.out_pages && ok; ++p) {
+            const RefGraphPage *pg = &pages[hdr.node_pages + hdr.edge_pages + p];
+            ok = graph_write_pad(fd, &wcur, pg->off)
+                && graph_write_all(fd, &outidx[p * GRAPH_OUT_PAGE], pg->bytes);
+            wcur += pg->bytes;
+        }
     }
-    if (ok && b->nedges)
-        ok = graph_write_all(fd, outidx, b->nedges * sizeof(RefGraphOutEnt));
-    if (ok && hdr.names_off > hdr.outidx_off + hdr.nedges * sizeof(RefGraphOutEnt)) {
-        uint64_t pad = hdr.names_off - (hdr.outidx_off + b->nedges * sizeof(RefGraphOutEnt));
-        if (pad > 8) pad = 8;
-        static uint8_t zeros4[8];
-        ok = graph_write_all(fd, zeros4, (size_t)pad);
+    if (ok && hdr.name_pages) {
+        for (uint64_t p = 0; p < hdr.name_pages && ok; ++p) {
+            const RefGraphPage *pg = &pages[hdr.node_pages + hdr.edge_pages
+                                             + hdr.out_pages + p];
+            ok = graph_write_pad(fd, &wcur, pg->off)
+                && graph_write_all(fd, b->names.data + p * GRAPH_NAME_PAGE,
+                                   pg->bytes);
+            wcur += pg->bytes;
+        }
     }
-    if (ok && b->names.len)
-        ok = graph_write_all(fd, b->names.data, b->names.len);
+    if (ok && hdr.fp_pages) {
+        for (uint64_t p = 0; p < hdr.fp_pages && ok; ++p) {
+            const RefGraphPage *pg = &pages[hdr.node_pages + hdr.edge_pages
+                                             + hdr.out_pages + hdr.name_pages + p];
+            ok = graph_write_pad(fd, &wcur, pg->off)
+                && graph_write_all(fd, &b->fps[p * GRAPH_FP_PAGE], pg->bytes);
+            wcur += pg->bytes;
+        }
+    }
+    if (ok)
+        ok = graph_write_pad(fd, &wcur, hdr.file_size);
     if (close(fd) != 0)
         ok = 0;
+    free(pages);
     if (!ok) {
         unlink(tmp);
         free(outidx);
@@ -1221,12 +1381,11 @@ static int graph_builder_write(RefGraphBuilder *b, const char *cache_path)
     return 1;
 }
 
-static int graph_view_open(RefGraphView *v)
+static int graph_view_open_internal(const char *path, RefGraphView *v,
+                                    int require_identity)
 {
     memset(v, 0, sizeof *v);
     v->fd = -1;
-    char path[4096];
-    graph_cache_path(path, sizeof path);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
@@ -1239,38 +1398,136 @@ static int graph_view_open(RefGraphView *v)
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (m == MAP_FAILED) { close(fd); return 0; }
     const RefGraphCacheHdr *h = (const RefGraphCacheHdr *)m;
-    if (st.st_size < (off_t)sizeof *h || memcmp(h->magic, "REXIDX1", 7) != 0
-        || h->version != 3 || h->header_size != sizeof *h
-        || h->path_hash != graph_path_hash((const uint8_t *)G.path, G.path_len)
-        || h->dev != G.identity_dev || h->ino != G.identity_ino
-        || h->src_size != G.size || h->mtime_sec != G.identity_mtime_sec
-        || h->mtime_nsec != G.identity_mtime_nsec
-        || h->ctime_sec != G.identity_ctime_sec
-        || h->ctime_nsec != G.identity_ctime_nsec
-        || h->nnodes > GRAPH_MAX_NODES || h->nedges > GRAPH_MAX_EDGES
-        || h->name_bytes > GRAPH_MAX_NAME_BYTES
-        || h->nodes_off < sizeof *h || h->nodes_off > h->file_size
-        || h->edges_off > h->file_size || h->outidx_off > h->file_size
-        || h->names_off > h->file_size
-        || h->nodes_off + h->nnodes * sizeof(RefGraphNode) > h->file_size
-        || h->edges_off + h->nedges * sizeof(RefGraphEdge) > h->file_size
-        || h->outidx_off + h->nedges * sizeof(RefGraphOutEnt) > h->file_size
-        || h->names_off + h->name_bytes > h->file_size
-        || (uint64_t)st.st_size < h->file_size) {
-        munmap(m, (size_t)st.st_size);
-        close(fd);
-        return 0;
+    uint64_t fsz = (uint64_t)st.st_size;
+    int ok = 0;
+    if (require_identity) {
+        ok = fsz >= sizeof *h && memcmp(h->magic, "REXIDX1", 7) == 0
+            && h->version == GRAPH_CACHE_VERSION && h->header_size == sizeof *h
+            && h->path_hash == graph_path_hash((const uint8_t *)G.path, G.path_len)
+            && h->dev == G.identity_dev && h->ino == G.identity_ino
+            && h->src_size == G.size && h->mtime_sec == G.identity_mtime_sec
+            && h->mtime_nsec == G.identity_mtime_nsec
+            && h->ctime_sec == G.identity_ctime_sec
+            && h->ctime_nsec == G.identity_ctime_nsec;
+    } else if (fsz >= sizeof *h) {
+        ok = memcmp(h->magic, "REXIDX1", 7) == 0
+            && h->version == GRAPH_CACHE_VERSION && h->header_size == sizeof *h;
     }
-    v->fd = fd;
-    v->mapped = 1;
-    v->map = (const uint8_t *)m;
-    v->size = (size_t)st.st_size;
-    v->hdr = h;
-    v->nodes = (const RefGraphNode *)(v->map + h->nodes_off);
-    v->edges = (const RefGraphEdge *)(v->map + h->edges_off);
-    v->out = (const RefGraphOutEnt *)(v->map + h->outidx_off);
-    v->names = v->map + h->names_off;
-    return 1;
+    if (ok) {
+        ok = h->nnodes <= GRAPH_MAX_NODES && h->nedges <= GRAPH_MAX_EDGES
+            && h->name_bytes <= GRAPH_MAX_NAME_BYTES && h->nfp <= GRAPH_MAX_FPS
+            && h->page_size_nodes == GRAPH_NODE_PAGE
+            && h->page_size_edges == GRAPH_EDGE_PAGE
+            && h->page_size_out == GRAPH_OUT_PAGE
+            && h->page_size_names == GRAPH_NAME_PAGE
+            && h->page_size_fps == GRAPH_FP_PAGE;
+    }
+    uint64_t np = ok ? h->node_pages : 0;
+    uint64_t ep = ok ? h->edge_pages : 0;
+    uint64_t op = ok ? h->out_pages : 0;
+    uint64_t nap = ok ? h->name_pages : 0;
+    uint64_t fpp = ok ? h->fp_pages : 0;
+    if (ok) {
+        uint64_t total = np + ep + op + nap + fpp;
+        ok = np == graph_page_count(h->nnodes, GRAPH_NODE_PAGE)
+            && ep == graph_page_count(h->nedges, GRAPH_EDGE_PAGE)
+            && op == graph_page_count(h->nedges, GRAPH_OUT_PAGE)
+            && nap == graph_page_count(h->name_bytes, GRAPH_NAME_PAGE)
+            && fpp == graph_page_count(h->nfp, GRAPH_FP_PAGE)
+            && total < GRAPH_MAX_PAGES
+            && h->page_table_off >= sizeof *h
+            && h->page_table_off <= fsz
+            && total <= (fsz - h->page_table_off) / sizeof(RefGraphPage)
+            && h->file_size <= fsz;
+    }
+    if (ok) {
+        const RefGraphPage *pages =
+            (const RefGraphPage *)((const uint8_t *)m + h->page_table_off);
+        uint64_t rem_nodes = h->nnodes, rem_edges = h->nedges;
+        uint64_t rem_names = h->name_bytes, rem_fps = h->nfp;
+        uint64_t idx = 0;
+        for (uint64_t p = 0; p < np && ok; ++p, ++idx) {
+            const RefGraphPage *pg = &pages[idx];
+            uint64_t cnt = rem_nodes > GRAPH_NODE_PAGE ? GRAPH_NODE_PAGE : rem_nodes;
+            ok = pg->off >= sizeof *h && pg->off <= h->file_size
+                && pg->count == cnt
+                && (uint64_t)pg->bytes == cnt * sizeof(RefGraphNode)
+                && pg->bytes <= h->file_size - pg->off;
+            rem_nodes -= cnt;
+        }
+        for (uint64_t p = 0; p < ep && ok; ++p, ++idx) {
+            const RefGraphPage *pg = &pages[idx];
+            uint64_t cnt = rem_edges > GRAPH_EDGE_PAGE ? GRAPH_EDGE_PAGE : rem_edges;
+            ok = pg->off >= sizeof *h && pg->off <= h->file_size
+                && pg->count == cnt
+                && (uint64_t)pg->bytes == cnt * sizeof(RefGraphEdge)
+                && pg->bytes <= h->file_size - pg->off;
+            rem_edges -= cnt;
+        }
+        uint64_t rem_out = h->nedges;
+        for (uint64_t p = 0; p < op && ok; ++p, ++idx) {
+            const RefGraphPage *pg = &pages[idx];
+            uint64_t cnt = rem_out > GRAPH_OUT_PAGE ? GRAPH_OUT_PAGE : rem_out;
+            ok = pg->off >= sizeof *h && pg->off <= h->file_size
+                && pg->count == cnt
+                && (uint64_t)pg->bytes == cnt * sizeof(RefGraphOutEnt)
+                && pg->bytes <= h->file_size - pg->off;
+            rem_out -= cnt;
+        }
+        for (uint64_t p = 0; p < nap && ok; ++p, ++idx) {
+            const RefGraphPage *pg = &pages[idx];
+            uint64_t cnt = rem_names > GRAPH_NAME_PAGE ? GRAPH_NAME_PAGE : rem_names;
+            ok = pg->off >= sizeof *h && pg->off <= h->file_size
+                && pg->count == cnt && pg->bytes == cnt
+                && pg->bytes <= h->file_size - pg->off;
+            rem_names -= cnt;
+        }
+        for (uint64_t p = 0; p < fpp && ok; ++p, ++idx) {
+            const RefGraphPage *pg = &pages[idx];
+            uint64_t cnt = rem_fps > GRAPH_FP_PAGE ? GRAPH_FP_PAGE : rem_fps;
+            ok = pg->off >= sizeof *h && pg->off <= h->file_size
+                && pg->count == cnt
+                && (uint64_t)pg->bytes == cnt * sizeof(SimFpRec)
+                && pg->bytes <= h->file_size - pg->off;
+            rem_fps -= cnt;
+        }
+        ok = ok && rem_nodes == 0 && rem_edges == 0 && rem_out == 0
+            && rem_names == 0 && rem_fps == 0;
+        if (ok) {
+            v->fd = fd;
+            v->mapped = 1;
+            v->map = (const uint8_t *)m;
+            v->size = (size_t)st.st_size;
+            v->hdr = h;
+            v->pages = pages;
+            v->node_pages = np;
+            v->edge_pages = ep;
+            v->out_pages = op;
+            v->name_pages = nap;
+            v->fp_pages = fpp;
+            return 1;
+        }
+    }
+    munmap(m, (size_t)st.st_size);
+    close(fd);
+    return 0;
+}
+
+static int graph_view_open(RefGraphView *v)
+{
+    char path[4096];
+    graph_cache_path(path, sizeof path);
+    return graph_view_open_internal(path, v, 1);
+}
+
+static int graph_view_open_path(const char *path, RefGraphView *v)
+{
+    return graph_view_open_internal(path, v, 0);
+}
+
+static void graph_cache_current_path(char *out, size_t cap)
+{
+    graph_cache_path(out, cap);
 }
 
 static void graph_view_close(RefGraphView *v)
@@ -1281,6 +1538,82 @@ static void graph_view_close(RefGraphView *v)
         close(v->fd);
     memset(v, 0, sizeof *v);
     v->fd = -1;
+}
+
+static const RefGraphNode *graph_view_node_at(const RefGraphView *v, uint64_t i)
+{
+    if (!v || !v->hdr || i >= v->hdr->nnodes)
+        return NULL;
+    uint64_t pg = i / v->hdr->page_size_nodes;
+    uint64_t off = i % v->hdr->page_size_nodes;
+    if (pg >= v->node_pages)
+        return NULL;
+    const RefGraphPage *p = &v->pages[pg];
+    return (const RefGraphNode *)(v->map + p->off) + off;
+}
+
+static const RefGraphEdge *graph_view_edge_at(const RefGraphView *v, uint64_t i)
+{
+    if (!v || !v->hdr || i >= v->hdr->nedges)
+        return NULL;
+    uint64_t pg = i / v->hdr->page_size_edges;
+    uint64_t off = i % v->hdr->page_size_edges;
+    if (pg >= v->edge_pages)
+        return NULL;
+    const RefGraphPage *p = &v->pages[v->node_pages + pg];
+    return (const RefGraphEdge *)(v->map + p->off) + off;
+}
+
+static const RefGraphOutEnt *graph_view_out_at(const RefGraphView *v, uint64_t i)
+{
+    if (!v || !v->hdr || i >= v->hdr->nedges)
+        return NULL;
+    uint64_t pg = i / v->hdr->page_size_out;
+    uint64_t off = i % v->hdr->page_size_out;
+    if (pg >= v->out_pages)
+        return NULL;
+    const RefGraphPage *p = &v->pages[v->node_pages + v->edge_pages + pg];
+    return (const RefGraphOutEnt *)(v->map + p->off) + off;
+}
+
+static const SimFpRec *graph_view_fp_at(const RefGraphView *v, uint64_t i)
+{
+    if (!v || !v->hdr || i >= v->hdr->nfp)
+        return NULL;
+    uint64_t pg = i / v->hdr->page_size_fps;
+    uint64_t off = i % v->hdr->page_size_fps;
+    if (pg >= v->fp_pages)
+        return NULL;
+    uint64_t start = v->node_pages + v->edge_pages + v->out_pages + v->name_pages + pg;
+    const RefGraphPage *p = &v->pages[start];
+    return (const SimFpRec *)(v->map + p->off) + off;
+}
+
+static int graph_view_name_copy(const RefGraphView *v, uint64_t off, uint64_t len,
+                                char *out, size_t cap)
+{
+    if (!v || !v->hdr || !out || off > v->hdr->name_bytes
+        || len > v->hdr->name_bytes - off)
+        return 0;
+    if (len > cap)
+        len = cap;
+    uint64_t done = 0;
+    while (done < len) {
+        uint64_t pos = off + done;
+        uint64_t pg = pos / v->hdr->page_size_names;
+        uint64_t local = pos % v->hdr->page_size_names;
+        if (pg >= v->name_pages)
+            return 0;
+        uint64_t base = v->node_pages + v->edge_pages + v->out_pages + pg;
+        const RefGraphPage *p = &v->pages[base];
+        if (local >= p->bytes)
+            return 0;
+        uint64_t take = p->bytes - local;
+        if (take > len - done) take = len - done;
+        memcpy(out + done, v->map + p->off + local, (size_t)take);
+        done += take;
+    }
+    return 1;
 }
 
 static int graph_cache_ensure(RefGraphView *v, int *built)
@@ -1305,8 +1638,18 @@ static int graph_cache_ensure(RefGraphView *v, int *built)
 
 static const RefGraphNode *graph_view_node(const RefGraphView *v, uint64_t va)
 {
-    int idx = graph_node_find_sorted(v->nodes, (size_t)v->hdr->nnodes, va);
-    return idx >= 0 ? &v->nodes[idx] : NULL;
+    size_t lo = 0, hi = (size_t)v->hdr->nnodes;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const RefGraphNode *n = graph_view_node_at(v, mid);
+        if (!n) return NULL;
+        if (n->va < va) lo = mid + 1; else hi = mid;
+    }
+    if (lo < v->hdr->nnodes) {
+        const RefGraphNode *n = graph_view_node_at(v, lo);
+        if (n && n->va == va) return n;
+    }
+    return NULL;
 }
 
 static void graph_emit_node_name_view(Buf *out, const RefGraphView *v, const RefGraphNode *n)
@@ -1316,7 +1659,12 @@ static void graph_emit_node_name_view(Buf *out, const RefGraphView *v, const Ref
         int k = snprintf(tmp, sizeof tmp, "sub_%llx", (unsigned long long)n->va);
         buf_json_str(out, (const uint8_t *)tmp, (size_t)k);
     } else if (n->name_len && n->name_off + n->name_len <= v->hdr->name_bytes) {
-        buf_json_str(out, v->names + n->name_off, n->name_len);
+        char namebuf[512];
+        size_t len = n->name_len < sizeof namebuf ? n->name_len : sizeof namebuf;
+        if (graph_view_name_copy(v, n->name_off, len, namebuf, sizeof namebuf))
+            buf_json_str(out, (const uint8_t *)namebuf, len);
+        else
+            buf_json_str(out, (const uint8_t *)"", 0);
     } else {
         buf_json_str(out, (const uint8_t *)"", 0);
     }
@@ -1364,13 +1712,17 @@ static void graph_emit_edge(Buf *out, const RefGraphView *v, const RefGraphEdge 
     if (role_id == GR_SWITCH_TABLE)
         buf_dec_field(out, "case_index", graph_edge_case_index(e), &f);
     if (role_id == GR_CALL || role_id == GR_TAIL_CALL
-        || role_id == GR_INDIRECT_CALL || role_id == GR_VIRTUAL_CALL) {
+        || role_id == GR_INDIRECT_CALL || role_id == GR_VIRTUAL_CALL
+        || role_id == GR_DEPENDENCY_IMPORT) {
         const char *cs = call_confidence_str((uint8_t)((e->info >> 28) & 3u));
         buf_key(out, "confidence", &f);
         buf_json_cstr(out, cs, strlen(cs));
     }
-    if (role_id == GR_VIRTUAL_CALL)
-        buf_dec_field(out, "vtable_slot", graph_edge_case_index(e), &f);
+    if (role_id == GR_VIRTUAL_CALL) {
+        buf_dec_field(out, "vtable_slot", e->reserved, &f);
+        if (e->aux)
+            buf_hex_field(out, "vtable", e->aux, &f);
+    }
     if (!graph_edge_validated(e))
         buf_bool_field(out, "validated", 0, &f);
     buf_ch(out, '}');
@@ -1389,6 +1741,8 @@ static const char *graph_kind_filter_str(uint8_t kind)
     case TGT_RODATA: return "rodata";
     case TGT_DATA: return "data";
     case TGT_BSS: return "bss";
+    case TGT_IMPORT: return "import";
+    case TGT_LIBRARY: return "library";
     default: return "unknown";
     }
 }
@@ -1418,8 +1772,8 @@ static int emit_index_query(Buf *out, int force)
     uint64_t counts[16];
     memset(counts, 0, sizeof counts);
     for (uint64_t i = 0; i < v.hdr->nnodes; ++i) {
-        uint8_t k = v.nodes[i].kind;
-        if (k < 16) counts[k]++;
+        const RefGraphNode *n = graph_view_node_at(&v, i);
+        if (n && n->kind < 16) counts[n->kind]++;
     }
     uint64_t edges = v.hdr->nedges;
     char cache_path[4096];
@@ -1442,6 +1796,20 @@ static int emit_index_query(Buf *out, int force)
     buf_dec(out, counts[TGT_TYPEINFO] + counts[TGT_TYPE_NAME] + counts[TGT_VTABLE]);
     buf_lit(out, ",\"vtables\":");
     buf_dec(out, counts[TGT_VTABLE]);
+    buf_lit(out, ",\"imports\":");
+    buf_dec(out, counts[TGT_IMPORT]);
+    buf_lit(out, ",\"fingerprints\":");
+    buf_dec(out, v.hdr->nfp);
+    buf_lit(out, ",\"pages\":");
+    buf_dec(out, v.hdr->node_pages + v.hdr->edge_pages + v.hdr->out_pages
+                + v.hdr->name_pages + v.hdr->fp_pages);
+    buf_lit(out, ",\"node_pages\":");
+    buf_dec(out, v.hdr->node_pages);
+    buf_lit(out, ",\"edge_pages\":");
+    buf_dec(out, v.hdr->edge_pages);
+    buf_lit(out, ",\"fp_pages\":");
+    buf_dec(out, v.hdr->fp_pages);
+    buf_lit(out, ",\"paged\":true");
     buf_lit(out, ",\"truncated\":");
     buf_lit(out, (v.hdr->flags & 1) ? "true" : "false");
     buf_ch(out, '}');
@@ -1515,18 +1883,21 @@ static int emit_graph_query(Buf *out, uint64_t mode, uint64_t arg,
         }
         buf_lit(out, ",\"incoming\":[");
         uint64_t rows = 0;
-        const RefGraphEdge *in_begin = v.edges;
         size_t nn = (size_t)v.hdr->nedges;
         size_t lo = 0, hi = nn;
         while (lo < hi) {
             size_t mid = lo + (hi - lo) / 2;
-            if (in_begin[mid].target < va) lo = mid + 1; else hi = mid;
+            const RefGraphEdge *e = graph_view_edge_at(&v, mid);
+            if (!e) break;
+            if (e->target < va) lo = mid + 1; else hi = mid;
         }
         int in_trunc = 0;
-        for (size_t i = lo; i < nn && in_begin[i].target == va; ++i) {
+        for (size_t i = lo; i < nn; ++i) {
+            const RefGraphEdge *e = graph_view_edge_at(&v, i);
+            if (!e || e->target != va) break;
             if (rows >= limit) { in_trunc = 1; break; }
             if (rows) buf_ch(out, ',');
-            graph_emit_edge(out, &v, &in_begin[i]);
+            graph_emit_edge(out, &v, e);
             rows++;
         }
         buf_lit(out, "],\"outgoing\":[");
@@ -1535,13 +1906,17 @@ static int emit_graph_query(Buf *out, uint64_t mode, uint64_t arg,
         lo = 0; hi = no;
         while (lo < hi) {
             size_t mid = lo + (hi - lo) / 2;
-            if (v.out[mid].owner < va) lo = mid + 1; else hi = mid;
+            const RefGraphOutEnt *oe = graph_view_out_at(&v, mid);
+            if (!oe) break;
+            if (oe->owner < va) lo = mid + 1; else hi = mid;
         }
         int out_trunc = 0;
-        for (size_t i = lo; i < no && v.out[i].owner == va; ++i) {
+        for (size_t i = lo; i < no; ++i) {
+            const RefGraphOutEnt *oe = graph_view_out_at(&v, i);
+            if (!oe || oe->owner != va) break;
             if (rows >= limit) { out_trunc = 1; break; }
             if (rows) buf_ch(out, ',');
-            graph_emit_edge(out, &v, &v.edges[v.out[i].edge_idx]);
+            graph_emit_edge(out, &v, graph_view_edge_at(&v, oe->edge_idx));
             rows++;
         }
         buf_lit(out, "],\"incoming_truncated\":");
@@ -1566,7 +1941,8 @@ static int emit_graph_query(Buf *out, uint64_t mode, uint64_t arg,
     uint64_t next = 0;
     int has_next = 0;
     for (uint64_t i = cursor; i < v.hdr->nnodes; ++i) {
-        const RefGraphNode *n = &v.nodes[i];
+        const RefGraphNode *n = graph_view_node_at(&v, i);
+        if (!n) continue;
         if (!graph_kind_matches(n->kind, filter, filter_len))
             continue;
         if (rows >= limit) {

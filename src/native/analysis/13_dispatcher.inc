@@ -237,7 +237,14 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 7 && memcmp(op, "similar", 7) == 0) {
-        rc = emit_similar_query(&g_out, a, b ? b : 16, c);
+        rc = emit_similar_query(&g_out, a, b ? b : 16, c, name, name_len);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 4 && memcmp(op, "bsim", 4) == 0) {
+        rc = emit_bsim_build_query(&g_out, a ? a : 4096, name, name_len);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

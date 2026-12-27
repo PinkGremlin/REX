@@ -704,6 +704,28 @@ static int lib_expand_origin(const char *dir, const uint8_t *entry, size_t entry
             memcpy(out + o, dir, dl);
             o += dl;
             i += 9;
+        } else if ((entry[i] == '$' && i + 4 <= entry_len
+                    && memcmp(entry + i, "$LIB", 4) == 0)
+                   || (entry[i] == '$' && i + 6 <= entry_len
+                       && memcmp(entry + i, "${LIB}", 6) == 0)) {
+            const char *lib = "lib64";
+            size_t ll = strlen(lib);
+            size_t adv = entry[i + 1] == '{' ? 6 : 4;
+            if (o + ll >= out_cap) return 0;
+            memcpy(out + o, lib, ll);
+            o += ll;
+            i += adv;
+        } else if ((entry[i] == '$' && i + 9 <= entry_len
+                    && memcmp(entry + i, "$PLATFORM", 9) == 0)
+                   || (entry[i] == '$' && i + 11 <= entry_len
+                       && memcmp(entry + i, "${PLATFORM}", 11) == 0)) {
+            const char *plat = "x86_64";
+            size_t pl = strlen(plat);
+            size_t adv = entry[i + 1] == '{' ? 11 : 9;
+            if (o + pl >= out_cap) return 0;
+            memcpy(out + o, plat, pl);
+            o += pl;
+            i += adv;
         } else {
             out[o++] = (char)entry[i++];
         }
@@ -807,6 +829,91 @@ static void lib_conf_load(void)
     }
 }
 
+typedef struct {
+    char *key;
+    char *value;
+} LibCacheEnt;
+
+static LibCacheEnt *lib_cache_ents;
+static size_t lib_cache_n, lib_cache_cap;
+static int lib_cache_loaded;
+
+static void lib_ld_cache_load(void)
+{
+    if (lib_cache_loaded)
+        return;
+    lib_cache_loaded = 1;
+    LibFile lf;
+    if (!lib_file_open(&lf, "/etc/ld.so.cache"))
+        return;
+    const uint8_t *m = lf.map;
+    size_t sz = lf.size;
+    if (sz < 48 || memcmp(m, "glibc-ld.so.cache1.1", 20) != 0) {
+        lib_file_close(&lf);
+        return;
+    }
+    uint32_t nlibs = rex_rd32(m + 20);
+    uint32_t len_strings = rex_rd32(m + 24);
+    uint64_t tab_off = 48;
+    uint64_t str_off = tab_off + (uint64_t)nlibs * 24;
+    if (nlibs > 1000000u) nlibs = 1000000u;
+    if (str_off > sz || str_off + len_strings > sz) {
+        lib_file_close(&lf);
+        return;
+    }
+    for (uint32_t i = 0; i < nlibs; ++i) {
+        const uint8_t *e = m + tab_off + (uint64_t)i * 24;
+        int32_t flags = (int32_t)rex_rd32(e);
+        uint32_t key = rex_rd32(e + 4);
+        uint32_t val = rex_rd32(e + 8);
+        (void)flags;
+        if (key < str_off || key >= str_off + len_strings
+            || val < str_off || val >= str_off + len_strings)
+            continue;
+        const char *ks = (const char *)(m + key);
+        const char *vs = (const char *)(m + val);
+        size_t krem = (size_t)(str_off + len_strings - key);
+        size_t vrem = (size_t)(str_off + len_strings - val);
+        if (!memchr(ks, 0, krem) || !memchr(vs, 0, vrem))
+            continue;
+        if (!*ks || !*vs)
+            continue;
+        if (lib_cache_n >= 65536)
+            break;
+        if (lib_cache_n == lib_cache_cap) {
+            size_t nc = lib_cache_cap ? lib_cache_cap * 2 : 256;
+            if (nc > 65536) nc = 65536;
+            LibCacheEnt *next = realloc(lib_cache_ents, nc * sizeof *next);
+            if (!next) break;
+            lib_cache_ents = next;
+            lib_cache_cap = nc;
+        }
+        char *kd = strdup(ks);
+        char *vd = strdup(vs);
+        if (!kd || !vd) { free(kd); free(vd); break; }
+        lib_cache_ents[lib_cache_n++] = (LibCacheEnt){ kd, vd };
+    }
+    lib_file_close(&lf);
+}
+
+static int lib_ld_cache_lookup(const char *name, char *out, size_t out_cap)
+{
+    if (!name || !*name)
+        return 0;
+    lib_ld_cache_load();
+    for (size_t i = 0; i < lib_cache_n; ++i) {
+        if (strcmp(lib_cache_ents[i].key, name) != 0)
+            continue;
+        size_t vl = strlen(lib_cache_ents[i].value);
+        if (vl + 1 > out_cap)
+            continue;
+        memcpy(out, lib_cache_ents[i].value, vl + 1);
+        if (access(out, R_OK) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static int lib_resolve_needed(const char *req_path, const uint8_t *rpath,
                               size_t rpath_len, const uint8_t *runpath,
                               size_t runpath_len, const char *needed,
@@ -841,6 +948,8 @@ static int lib_resolve_needed(const char *req_path, const uint8_t *rpath,
     if (runpath && runpath_len
         && lib_search_in_colon_path(runpath, runpath_len, origin_dir, needed, out, out_cap))
         return 1;
+    if (lib_ld_cache_lookup(needed, out, out_cap))
+        return 1;
     lib_conf_load();
     for (int i = 0; i < lib_conf_count; ++i) {
         if (lib_try_path(lib_conf_dirs[i], needed, out, out_cap))
@@ -848,7 +957,8 @@ static int lib_resolve_needed(const char *req_path, const uint8_t *rpath,
     }
     static const char *const defaults[] = {
         "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
-        "/lib64", "/usr/lib64", "/lib", "/usr/lib",
+        "/lib64", "/usr/lib64", "/usr/local/lib64", "/usr/local/lib",
+        "/lib", "/usr/lib",
     };
     for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; ++i) {
         if (lib_try_path(defaults[i], needed, out, out_cap))
@@ -1257,6 +1367,20 @@ static int emit_resolve_query(Buf *out, uint64_t cursor, uint64_t limit,
                               hit_exp->version_len, &f);
             if (req_ver_len)
                 buf_bool_field(out, "version_matched", version_matched, &f);
+            if (req_ver_len && !version_matched) {
+                buf_bool_field(out, "version_mismatch", 1, &f);
+                buf_key(out, "diagnostic", &f);
+                buf_json_cstr(out, "version_mismatch", 16);
+                for (size_t oi = 0; oi < hit_lib->nexports; ++oi) {
+                    const LibExport *oe = &hit_lib->exports[oi];
+                    if (oe->name_len == nl && memcmp(oe->name, nm, nl) == 0
+                        && oe->version_len && oe->version_len != req_ver_len) {
+                        buf_str_field(out, "version_available", oe->version,
+                                      oe->version_len, &f);
+                        break;
+                    }
+                }
+            }
             buf_hex_field(out, "symbol_value", hit_exp->value, &f);
             buf_hex_field(out, "symbol_size", hit_exp->size, &f);
             const char *tystr = hit_exp->type == 2 ? "func"
@@ -1264,6 +1388,10 @@ static int emit_resolve_query(Buf *out, uint64_t cursor, uint64_t limit,
                 : hit_exp->type == 10 ? "ifunc" : "other";
             buf_key(out, "resolved_type", &f);
             buf_json_cstr(out, tystr, strlen(tystr));
+        }
+        if (!hit_exp && req_ver_len) {
+            buf_key(out, "diagnostic", &f);
+            buf_json_cstr(out, "unresolved_versioned_symbol", 26);
         }
         buf_ch(out, '}');
         rows++;

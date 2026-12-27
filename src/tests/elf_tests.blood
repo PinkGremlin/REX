@@ -1855,6 +1855,8 @@ test "CFG-aware references, task graph, similarity and wildcard signatures work"
         assert refs.status == .Code(0) && refs.stderr.is_empty()
         let rj = std.json.Cursor.new(refs.stdout)
         assert rj.field("target_kind")?.as_str()? == "function"
+        assert rj.field("cache_hit")?.as_bool()? == false
+        assert rj.field("cache_source")?.as_str()? == "cfg_scan"
         let ritems = rj.field("items")?
         let saw_call = false
         while ritems.next_elem()? is .Some(item) {
@@ -1894,6 +1896,10 @@ test "CFG-aware references, task graph, similarity and wildcard signatures work"
         assert ij1.field("edges")?.as_u64()? > 0
         assert ij1.field("functions")?.as_u64()? >= 6
         assert ij1.field("strings")?.as_u64()? >= 1
+        assert ij1.field("paged")?.as_bool()? == true
+        assert ij1.field("pages")?.as_u64()? >= 1
+        assert ij1.field("fingerprints")?.as_u64()? > 0
+        assert ij1.field("imports")?.as_u64()? >= 1
         let ix2 = run_rex(["index", bin.clone()])?
         assert ix2.status == .Code(0) && ix2.stderr.is_empty()
         assert std.json.Cursor.new(ix2.stdout).field("cache_hit")?.as_bool()? == true
@@ -1922,6 +1928,16 @@ test "CFG-aware references, task graph, similarity and wildcard signatures work"
             }
         }
         assert saw_str
+
+        let crefs = run_rex(["refs", bin.clone(), "--va", alpha_addr.clone(), "--limit", "16"])?
+        assert crefs.status == .Code(0) && crefs.stderr.is_empty()
+        let crj = std.json.Cursor.new(crefs.stdout)
+        assert crj.field("cache_hit")?.as_bool()? == true
+        assert crj.field("cache_source")?.as_str()? == "graph_cache"
+        assert crj.field("cache_path")?.as_str()?.contains("index-")
+        assert crj.field("cache_pages")?.as_u64()? >= 1
+        assert crefs.stdout.contains("\"role\":\"call\"")
+        assert crefs.stdout.contains("\"function_name\":\"main\"")
 
         let sim = run_rex(["similar", bin.clone(), "--va", alpha_addr, "--limit", "8"])?
         assert sim.status == .Code(0) && sim.stderr.is_empty()
@@ -2149,6 +2165,156 @@ test "IR SSA def-use liveness types and field aliases work" {
 }
 
 @tag("integration")
+test "cross-binary BSim fingerprint DB and bsim build query work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-bsim")?
+        defer dir.close_quiet()
+        let asrc = dir.join("a.c")?
+        let bsrc = dir.join("b.c")?
+        let abin = dir.join("a")?
+        let bbin = dir.join("b")?
+        let db = dir.join("a.bsim")?
+        let a = std.bytes.Bytes.new()
+        a.push_str("__attribute__((noinline)) int alpha(int x){int s=0;for(int i=0;i<x;i++)s+=i*3+1;return s;}\n")
+        a.push_str("__attribute__((noinline)) int beta(int x){int s=0;for(int i=0;i<x;i++)s+=i*3+1;return s;}\n")
+        a.push_str("__attribute__((noinline)) int gamma(int x){return x?alpha(x-1)+7:0;}\n")
+        a.push_str("int main(int argc,char**argv){return alpha(argc)+beta(argc)+gamma(argc);}\n")
+        std.sys.Fs.write(asrc, std.bytes.Bytes.into_vec(move a))?
+        let b = std.bytes.Bytes.new()
+        b.push_str("__attribute__((noinline)) int pad(int x){int q=0;for(int j=0;j<10;j++)q+=x*j;return q;}\n")
+        b.push_str("__attribute__((noinline)) int alpha(int x){int s=0;for(int i=0;i<x;i++)s+=i*3+1;return s;}\n")
+        b.push_str("__attribute__((noinline)) int beta(int x){int s=0;for(int i=0;i<x;i++)s+=i*3+1;return s;}\n")
+        b.push_str("int main(int argc,char**argv){return alpha(argc)+beta(argc)+pad(argc);}\n")
+        std.sys.Fs.write(bsrc, std.bytes.Bytes.into_vec(move b))?
+        let ca = std.sys.command("clang")
+        ca.args = ["-O0", "-no-pie", "-o", abin.clone(), asrc.clone()]
+        ca.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(ca)?).status == .Code(0)
+        let cb = std.sys.command("clang")
+        cb.args = ["-O0", "-fPIE", "-pie", "-o", bbin.clone(), bsrc.clone()]
+        cb.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cb)?).status == .Code(0)
+
+        let bld = run_rex(["bsim", "build", abin.clone(), "--out", db.clone(), "--limit", "64"])?
+        assert bld.status == .Code(0) && bld.stderr.is_empty()
+        let bj = std.json.Cursor.new(bld.stdout)
+        assert bj.field("mode")?.as_str()? == "build"
+        assert bj.field("format")?.as_str()? == "REXBSIM1"
+        assert bj.field("functions")?.as_u64()? >= 4
+
+        let fq = run_rex(["funcs", bbin.clone(), "--name", "alpha"])?
+        let balpha = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        let q1 = run_rex(["similar", bbin.clone(), "--va", balpha.clone(), "--db", db.clone(), "--limit", "4"])?
+        assert q1.status == .Code(0) && q1.stderr.is_empty()
+        let q2 = run_rex(["similar", bbin.clone(), "--va", balpha.clone(), "--db", db.clone(), "--limit", "4"])?
+        assert q2.status == .Code(0) && q2.stderr.is_empty()
+        assert q1.stdout == q2.stdout
+        let qj = std.json.Cursor.new(q1.stdout)
+        assert qj.field("mode")?.as_str()? == "db"
+        assert qj.field("image")?.as_str()? == "a"
+        let qitem = qj.field("items")?.index(0)?
+        assert qitem.field("name")?.as_str()? == "alpha"
+        assert qitem.field("score")?.as_u64()? >= 900
+        let srcaddr = qitem.field("source_addr")?.as_str()?
+        assert srcaddr.starts_with("0x")
+        assert srcaddr != balpha
+
+        let alias = run_rex(["bsim", bbin.clone(), "--va", balpha, "--db", db.clone(), "--limit", "2"])?
+        assert alias.status == .Code(0) && alias.stderr.is_empty()
+        assert std.json.Cursor.new(alias.stdout).field("mode")?.as_str()? == "db"
+    }
+}
+
+@tag("integration")
+test "native FLIRT binary and full-length patterns with ranges CRC and tails work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-flirt")?
+        defer dir.close_quiet()
+        let src = dir.join("long.c")?
+        let bin = dir.join("long")?
+        let sig = dir.join("long.sig")?
+        let sigbin = dir.join("long.bsig")?
+        let wild = dir.join("wild.sig")?
+        let code = std.bytes.Bytes.new()
+        code.push_str("__attribute__((noinline)) int longfn(int x) {\n")
+        for _ in 0..80 {
+            code.push_str("  x = x * 3 + 7;\n")
+        }
+        code.push_str("  return x;\n}\n")
+        code.push_str("int main(int argc, char **argv) { return longfn(argc); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move code))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-no-pie", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let mkjson = run_rex(["sig", "make", bin.clone(), "--limit", "64"])?
+        assert mkjson.status == .Code(0) && mkjson.stderr.is_empty()
+        let mj = std.json.Cursor.new(mkjson.stdout).field("items")?
+        let saw_long_json = false
+        while mj.next_elem()? is .Some(item) {
+            if item.field("name")?.as_str()? == "longfn" {
+                assert item.field("length")?.as_u64()? > 256
+                assert item.field("tail_length")?.as_u64()? > 0
+                saw_long_json = true
+            }
+        }
+        assert saw_long_json
+
+        let mk = run_rex(["sig", "make", bin.clone(), "--out", sig.clone(), "--limit", "64"])?
+        assert mk.status == .Code(0) && mk.stderr.is_empty()
+        assert mk.stdout.contains("\"container\":\"REXSIG3\"")
+        let mt = run_rex(["sig", "match", bin.clone(), "--db", sig.clone(), "--limit", "64"])?
+        assert mt.status == .Code(0) && mt.stderr.is_empty()
+        assert mt.stdout.contains("\"container\":\"REXSIG3\"")
+        let mi = std.json.Cursor.new(mt.stdout).field("items")?
+        let saw_long_text = false
+        while mi.next_elem()? is .Some(item) {
+            if item.field("matched_name")?.as_str()? == "longfn" {
+                assert item.field("matched_length")?.as_u64()? > 256
+                assert item.field("crc32")?.as_str()?.starts_with("0x")
+                assert item.field("tail_length")?.as_u64()? > 0
+                saw_long_text = true
+            }
+        }
+        assert saw_long_text
+
+        let mkb = run_rex(["sig", "make", bin.clone(), "--out", sigbin.clone(), "--binary", "--limit", "64"])?
+        assert mkb.status == .Code(0) && mkb.stderr.is_empty()
+        assert mkb.stdout.contains("\"container\":\"REXSIGB1\"")
+        let mtb = run_rex(["sig", "match", bin.clone(), "--db", sigbin.clone(), "--limit", "64"])?
+        assert mtb.status == .Code(0) && mtb.stderr.is_empty()
+        assert mtb.stdout.contains("\"container\":\"REXSIGB1\"")
+        let mbi = std.json.Cursor.new(mtb.stdout).field("items")?
+        let saw_long_bin = false
+        while mbi.next_elem()? is .Some(item) {
+            if item.field("matched_name")?.as_str()? == "longfn" {
+                assert item.field("matched_length")?.as_u64()? > 256
+                assert item.field("tail_length")?.as_u64()? > 0
+                saw_long_bin = true
+            }
+        }
+        assert saw_long_bin
+
+        let w = std.bytes.Bytes.new()
+        w.push_str("1-100000 4 ?? ?? ?? ?? wildcard_range\n")
+        w.push_str("1-2 4 ?? ?? ?? ?? too_small\n")
+        std.sys.Fs.write(wild, std.bytes.Bytes.into_vec(move w))?
+        let wm = run_rex(["sig", "match", bin.clone(), "--db", wild, "--limit", "64"])?
+        assert wm.status == .Code(0) && wm.stderr.is_empty()
+        let wi = std.json.Cursor.new(wm.stdout).field("items")?
+        let saw_range = false
+        let saw_small = false
+        while wi.next_elem()? is .Some(item) {
+            let nm = item.field("matched_name")?.as_str()?
+            if nm == "wildcard_range" { saw_range = true }
+            if nm == "too_small" { saw_small = true }
+        }
+        assert saw_range && !saw_small
+    }
+}
+
+@tag("integration")
 test "shared library dependencies and versioned imports resolve" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("rex-deps")?
@@ -2192,6 +2358,33 @@ test "shared library dependencies and versioned imports resolve" {
         }
         assert found_dep
 
+        let saw_libc = false
+        let ditem2 = std.json.Cursor.new(deps.stdout).field("items")?
+        while ditem2.next_elem()? is .Some(item) {
+            if item.field("name")?.as_str()? == "libc.so.6" {
+                assert item.field("found")?.as_bool()? == true
+                assert item.field("path")?.as_str()?.contains("libc.so.6")
+                saw_libc = true
+            }
+        }
+        assert saw_libc
+
+        let ix = run_rex(["index", app.clone(), "--rebuild"])?
+        assert ix.status == .Code(0) && ix.stderr.is_empty()
+        assert std.json.Cursor.new(ix.stdout).field("imports")?.as_u64()? >= 1
+        let gq = run_rex(["graph", app.clone(), "--kind", "import", "--limit", "16"])?
+        assert gq.status == .Code(0) && gq.stderr.is_empty()
+        let gi = std.json.Cursor.new(gq.stdout).field("items")?
+        let saw_import = false
+        while gi.next_elem()? is .Some(item) {
+            let nm = item.field("name")?.as_str()?
+            if nm.contains("dep_func") && nm.contains("libdep.so") {
+                assert nm.contains("VERS_1.0")
+                saw_import = true
+            }
+        }
+        assert saw_import
+
         let res = run_rex(["resolve", app.clone(), "--name", "dep_func", "--limit", "4"])?
         assert res.status == .Code(0) && res.stderr.is_empty()
         let ritems = std.json.Cursor.new(res.stdout).field("items")?
@@ -2206,6 +2399,12 @@ test "shared library dependencies and versioned imports resolve" {
             saw = true
         }
         assert saw
+
+        let lres = run_rex(["resolve", app.clone(), "--name", "__libc_start_main", "--limit", "2"])?
+        assert lres.status == .Code(0) && lres.stderr.is_empty()
+        let litem = std.json.Cursor.new(lres.stdout).field("items")?.index(0)?
+        assert litem.field("resolved")?.as_bool()? == true
+        assert litem.field("library")?.as_str()? == "libc.so.6"
     }
 }
 
@@ -2297,6 +2496,8 @@ test "MCP static analysis tools return structured results" {
         let path = dir.join("catalog.elf")?
         std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
         let encoded = std.json.encode(path)
+        let bsim_out = dir.join("catalog.bsim")?
+        let bsim_encoded = std.json.encode(bsim_out)
         let wire = frame(1, "server/discover", "", true)
         wire.push(frame(2, "tools/list", "", true))
         let calls = [
@@ -2329,6 +2530,8 @@ test "MCP static analysis tools return structured results" {
             "\"name\":\"dependencies\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"resolve_imports\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"similar_functions\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
+            "\"name\":\"bsim_build\",\"arguments\":{\"path\":$encoded,\"out\":$bsim_encoded,\"limit\":16}",
+            "\"name\":\"similar_functions\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\",\"db\":$bsim_encoded,\"limit\":4}",
             "\"name\":\"build_index\",\"arguments\":{\"path\":$encoded}",
             "\"name\":\"reference_graph\",\"arguments\":{\"path\":$encoded,\"va\":\"0x400000\"}",
         ]
@@ -2364,6 +2567,7 @@ test "MCP static analysis tools return structured results" {
                 assert list.contains("dependencies")
                 assert list.contains("resolve_imports")
                 assert list.contains("similar_functions")
+                assert list.contains("bsim_build")
                 assert list.contains("build_index")
                 assert list.contains("reference_graph")
                 assert list.contains("ir_function")

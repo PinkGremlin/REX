@@ -1,7 +1,7 @@
 namespace rex
 
 priv const VERSION: str = "0.1.0"
-pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex mcp | rex --version"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex mcp | rex --version"
 pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
 
 pub fn parse_view(word: str) -> Option<View> {
@@ -72,14 +72,22 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         return print_analysis("demangle", "", 0, 0, 0, arg_at(1))?
     }
     if end >= 4 && first == "sig" {
-        let mode: u64 = if arg_at(1) == "make" { 0 } else if arg_at(1) == "match" { 1 } else {
+        let make = arg_at(1) == "make"
+        let is_match = arg_at(1) == "match"
+        if !make && !is_match {
             std.sys.Stdio.eprintln(USAGE); return 2
         }
         let path = arg_at(2)
         let db = ""
         let limit: u64 = 4096
+        let binary = false
         let i: u64 = 3
         while i < end {
+            if arg_at(i) == "--binary" {
+                binary = true
+                i += 1
+                continue
+            }
             if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
             let flag = arg_at(i)
             let value = arg_at(i + 1)
@@ -91,7 +99,8 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             }
             i += 2
         }
-        if mode == 1 && db.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if is_match && db.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let mode: u64 = if is_match { 1 } else if binary { 2 } else { 0 }
         return print_analysis("sig", path, mode, limit, 0, db)?
     }
     if end >= 2 && first == "dwarf" {
@@ -371,13 +380,33 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         let arg: u64 = if have_va { va } else { cursor }
         return print_analysis("graph", arg_at(1), mode, arg, limit, kind)?
     }
-    if end >= 4 && first == "similar" && arg_at(2) == "--va" {
+    if end >= 4 && first == "bsim" && arg_at(1) == "build" {
+        let path = arg_at(2)
+        let out = ""
+        let limit: u64 = 4096
+        let i: u64 = 3
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--out" => { out = value },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if out.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return print_analysis("bsim", path, limit, 0, 0, out)?
+    }
+    if end >= 4 && (first == "similar" || first == "bsim") && arg_at(2) == "--va" {
         let .Some(va) = parse_va(arg_at(3)) else {
             std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
             return 2
         }
         let limit: u64 = 16
         let min_score: u64 = 0
+        let db = ""
         let i: u64 = 4
         while i < end {
             if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
@@ -386,11 +415,12 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             match flag {
                 "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
                 "--min-score" => { min_score = std.num.parse_u64(value) ?? 0 },
+                "--db" => { db = value },
                 _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
             }
             i += 2
         }
-        return print_analysis("similar", arg_at(1), va, limit, min_score, "")?
+        return print_analysis("similar", arg_at(1), va, limit, min_score, db)?
     }
     if end >= 2 && first == "deps" {
         let limit: u64 = 64
