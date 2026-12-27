@@ -54,7 +54,8 @@ never executes the input.
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, and external `.gnu_debuglink` files |
 | Symbols and C++ data | Itanium C++, legacy Rust and Rust v0 demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`) and normalized 256-byte FLIRT-style signatures with arbitrary `??` wildcard database patterns and optional any-length matching (`sig`) |
-| IR and dataflow | Compact per-function IR query with register defs/uses, constant and origin propagation, stack-slot tracking, pointer-argument inference (used by the decompiler), and resolved constant indirect call targets |
+| IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), and resolved constant indirect call targets |
+| Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with per-line VA provenance, paged/resumable output, bulk `decompile_all`, DWARF names/types, pointer-arg inference, stack-local recovery, string/immediate annotations and return casts |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
@@ -171,8 +172,9 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex xrefs ./program --va 0x310030 --limit 64
 ./build/rex refs ./program --va 0x310030 --limit 64
 
-# Compact IR/dataflow view of a function
+# Compact IR/dataflow view of a function (`dataflow` is an alias)
 ./build/rex ir ./program --va 0x401000 --limit 512
+./build/rex dataflow ./program --va 0x401000 --limit 512
 
 # Static ELF model
 ./build/rex summary ./program
@@ -369,33 +371,30 @@ small variation from the previous run is benchmark noise on the shared host,
 not an algorithmic regression.
 
 New static-analysis first answers remain sub-millisecond in the local
-`python3 bench/features.py` harness: `funcs` 16 rows on `perf` ~0.57 ms and on
-`libLLVM.so` ~0.92 ms, `func` ~0.48 ms, `cfg` ~0.46 ms, `callgraph` ~0.45 ms,
-`analyze` on a small fixture ~0.52 ms, `line` ~0.22 ms, `dwarf` ~0.25 ms,
-`inline` ~0.28 ms, `decompile` ~0.38 ms, paged `decompile` ~0.41 ms, resumed
-`decompile` ~0.40 ms, `decompile-all` ~0.60 ms, paged `cfg` ~0.40 ms,
-`callers` on a fixture ~0.43 ms, `demangle` ~0.23 ms, and `vtables`
-~0.35 ms. Whole-binary operations are bounded and substantially faster after
-the discovery/CFG cleanup: `analyze ./build/rex` ~222 ms and
-`funcs --discover ./build/rex` ~224 ms (complete recovery of 2,574 functions
+`python3 bench/features.py --runs 15 --slow-runs 3` harness: `funcs` 16 rows
+on `perf` ~0.48 ms and on `libLLVM.so` ~0.78 ms, `func` ~0.40 ms, `cfg`
+~0.42 ms, `callgraph` ~0.46 ms, `analyze` on a small fixture ~0.24 ms, `line`
+~0.24 ms, `dwarf` ~0.25 ms, `inline` ~0.26 ms, `decompile` ~0.39 ms, paged
+`decompile` ~0.43 ms, resumed `decompile` ~0.44 ms, `decompile-all` ~0.54 ms,
+paged `cfg` ~0.39 ms, `callers` on a fixture ~0.40 ms, `demangle` ~0.24 ms,
+`refs /usr/bin/perf` ~64 ms, and warmed `analyze build/rex`/`funcs --discover`
+~0.4-0.6 ms (cold single-core ~147-149 ms, still under the 150 ms gate).
+Whole-binary operations are bounded and substantially faster after the
+discovery/CFG cleanup: cold `analyze ./build/rex` ~147 ms and
+`funcs --discover ./build/rex` ~147 ms (complete recovery of ~2.6k functions
 and 100% of `.text`, including gap scanning and cross-block jump-table
 resolution, down from ~655/658 ms before optimization). `refs` is a
-CFG-aware function-range scan plus data-reference scan: ~213 ms on `/usr/bin/perf`
-(3 MB `.text`); `callers` is likewise a linear
-executable sweep (~104 ms on `build/rex` after analysis, plus one-time
-discovery on cold stripped queries). Use paged `function_cfg`/`decompile`,
+CFG-aware function-range scan plus data-reference scan with raw-byte
+prefiltering; `callers` is a linear executable sweep plus one-time discovery
+on cold stripped queries. Use paged `function_cfg`/`decompile`,
 `references`/`callers` with limits, or a fixture-sized target when latency
 matters. `decompile` pages stay bounded by the 8,192-line page cap; `cfg`
 stays bounded by the default 128-block page; `refs` stays within the 64 MiB
 pointer-scan budget. Coverage checks on `build/rex` report 0 uncovered `.text`
-bytes, 0 overlaps, 0 missing direct-call targets, and 33/33 `"usage: rex"`
-references attributed to `sub_43afc0`. Structured decompilation keeps fixture
-pages around 0.4 ms; in an analyzed MCP session the fully recovered
-2,053-block / 9,562-insn stripped dispatcher takes ~4.9 ms for a paged
-`function_cfg` and ~20.6 ms for a 512-line `decompile` page because its complete
-structured body (10,621 lines) is recovered before slicing. On a cold stripped
-binary, the first query for an address outside symbol/FDE coverage pays the
-one-time recursive discovery cost so boundaries match the post-`analyze` state.
+bytes and 0 overlaps. Structured decompilation keeps fixture pages around
+0.4 ms; on a cold stripped binary, the first query for an address outside
+symbol/FDE coverage pays the one-time recursive discovery cost so boundaries
+match the post-`analyze` state.
 
 The new indexing path is bounded and memory-conscious: on `build/rex`,
 `index` builds a ~2.6k-function / ~17k-edge cache in ~0.55 s with ~24 MiB peak
@@ -531,9 +530,29 @@ Persistent function-discovery cache: after `analyze` (or discovery), the full
 normalized function table and analysis counters are saved under the cache
 directory (identity-validated like the graph cache) and reused by later CLI/MCP
 sessions, so warmed `analyze`/`funcs --discover` queries are ~1 ms while cold
-discovery stays bounded. `ir_function`/`ir` exposes the compact IR and
-dataflow facts; straight-line constant/stack propagation resolves simple
-indirect calls and pointer parameters.
+discovery stays bounded. `ir_function`/`ir` (CLI alias `dataflow`, MCP
+`dataflow_function`) exposes per-instruction register/flags defs/uses, SSA
+definition ids, reaching definitions (`reaching_defs`), live-out registers and
+flags, constant/origin/width/sign-extension facts, stack-slot widths and struct
+field offsets, alias classes (`stack:*`, `global:*`, escaped), pointer-argument
+inference (also used by the decompiler), return-width inference (used for
+fallback decompiler signatures and return casts), and resolved constant
+indirect-call targets. CFG/dataflow lifting runs a deterministic worklist
+merge over CFG edges; constant/stack propagation resolves simple indirect calls
+and pointer parameters, and join blocks conservatively widen conflicting
+constants/origins.
+
+Exception/unwind edges: CFG parsing loads the function's FDE and parses its
+`.eh_frame` LSDA callsite table (LPStart/TType/callsite encodings, cleanup and
+action chains) when present. Call-site ranges are mapped to the actual call
+instruction and exposed as `eh_call_site` edges to the landing pad, with the
+landing pad classified as `eh_landing_pad` (handler action) or `eh_cleanup`
+(action 0). `cfg` emits these alongside canonical direct-branch edges plus a
+top-level `eh_edges` array (range, call site, landing pad, action, type index,
+cleanup/role); `decompile` adds marked `synthetic:true` fallback comment lines
+with call-site provenance; `index`/`graph` persists `eh_call_site`,
+`eh_landing_pad` and `eh_cleanup` roles. Canonical direct branch edges and
+function-boundary recovery are unchanged.
 
 `refs`/`references` (and the `xrefs`/`find_xrefs` CLI/MCP aliases) are
 CFG-aware: references are validated against recovered function instruction
