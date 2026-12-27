@@ -1,7 +1,7 @@
 Package {
     name: "rex"
     src: "src"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.23"
     entry: "rex.main"
     caps: [.Stdio, .Fs]

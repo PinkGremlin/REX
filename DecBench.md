@@ -135,6 +135,11 @@ Type run feeds REX's structured `variables` JSON through
 `bench/rex_decbench_wrapper.convert_variables` into native backend metadata
 (argument index and stack offset).
 
+v0.2.0 also adds bytecode analysis (JVM class/DEX/Wasm) and multi-architecture
+ELF/PE32 code analysis; the DecBench table above remains the x86-64 ELF
+sample-set comparison for apples-to-apples scoring. The wrapper now reports
+version 0.2.0.
+
 ## 4. ZWord in the competition
 
 - Repository: <https://github.com/sai2fast/zword>

@@ -12,11 +12,13 @@
 </p>
 
 REX gives people and coding agents a compact, read-only static analysis engine
-for x86-64 binaries. ELF has the deepest coverage; PE32+ and thin Mach-O also
-support address mapping, disassembly, function and CFG recovery, and heuristic
-decompilation. Separate readers inspect formats such as APK and WebAssembly
-without claiming to decompile their bytecode. Results are structured and
-bounded rather than dumping an entire binary into context.
+for ELF, PE, Mach-O and bytecode/container formats. ELF has the deepest
+coverage across x86-64, x86-32, ARM/Thumb and AArch64; PE32/PE32+ and thin
+Mach-O support address mapping, disassembly, function/CFG recovery, IR and
+heuristic decompilation. Java class files, DEX and WebAssembly support bounded
+bytecode listing, disassembly, CFG recovery and heuristic pseudocode through
+`bytecode`. Results are structured and bounded rather than dumping an entire
+binary into context.
 
 REX is written in [Blood](https://github.com/anomalyco/blood) with small native
 C helpers for Capstone bindings and hot SIMD scanning paths. Static analysis
@@ -57,6 +59,8 @@ never executes the input.
 | IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
 | Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with bounded value/expression recovery (args, stack slots, fields, derefs, arithmetic, scalar SSE/floating point, division/bit ops, call args/results), call-temp folding into calls, argument-count trimming, forwarded parameter and variadic-format inference, materialized multi-write locals, direct epilogue returns and branch-join values, structured `variables` metadata (`arg_index`, `stack_offset`, type/size), use-based pointer/narrow/bool type inference (prototype, format-string, frame-slot alias and bounded direct-callee summaries), DWARF names/types, compiler ABI clear-run suppression, hidden extern globals and local-call prototypes, per-line VA provenance, paged/resumable output, bulk `decompile_all`, string/immediate annotations and return casts. DecBench comparison and wrapper: [`DecBench.md`](DecBench.md), `bench/rex_decbench_wrapper.py` |
+| Bytecode analysis | `bytecode` lists and decodes JVM class, DEX and WebAssembly methods/functions: instruction stream with offsets/bytes/operands and resolved constant-pool/member references, CFG blocks/edges/switch and exception-handler recovery, and bounded heuristic pseudocode, with the same JSON through CLI and MCP |
+| Multi-architecture ELF / PE | ELF32/ELF64 x86, x86-64, ARM/Thumb and AArch64 disassembly, CFG/functions, IR/dataflow, refs/callers/graph and heuristic decompilation; generalized ET_REL relocations; PE32 i386 and PE32+ x86-64 section-backed code analysis |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -126,7 +130,7 @@ is reserved for MCP messages and diagnostics go to stderr.
 | MCP tool | Purpose |
 |---|---|
 | `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly for supported x86-64 images |
-| `detect_format`, `pe_info`, `macho_info`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info` | Format detection and bounded metadata queries; see the [support matrix](#scope-and-limits) |
+| `detect_format`, `pe_info`, `macho_info`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, bounded metadata queries and bytecode listing/disassembly/CFG/pseudocode; see the [support matrix](#scope-and-limits) |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
 | `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
 | `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
@@ -212,6 +216,12 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex decompile ./program --va 0x401000 --line-start 512 --line-limit 512
 ./build/rex decompile-all ./program --limit 4 --line-limit 128
 
+# JVM class, DEX and WebAssembly bytecode analysis
+./build/rex bytecode ./A.class
+./build/rex bytecode ./A.class --method add --line-limit 128
+./build/rex bytecode ./classes.dex --index 0
+./build/rex bytecode ./module.wasm --name add
+
 # Stripped coverage, RTTI/vtables, demangling, similarity, signatures and shared libraries
 ./build/rex analyze ./program
 ./build/rex vtables ./program --limit 32
@@ -282,9 +292,10 @@ src/native/strings.c        SIMD string scanner and JSON row emitter
 src/native/symbols.c        Symbol-table scanner and JSON row emitter
 src/native/elf.c            Inspect/sections fast paths, native output and MCP I/O
 src/native/analysis.c       Unity entry point for the static analysis engine
-src/native/analysis/*.inc   Engine subsystems (core/ELF, unwind/PLT, functions/CFG,
-                            queries, refs/RTTI/signatures, search, debug line,
-                            DWARF, decompiler, dispatcher)
+src/native/analysis/*.inc   Engine subsystems (core/ELF, architecture decode,
+                            unwind/PLT, functions/CFG, queries, refs/RTTI/signatures,
+                            search, debug line, DWARF, decompiler, IR/indirect,
+                            bytecode JVM/DEX/WASM, dispatcher)
 src/analysis/static.blood   StaticAnalyzer FFI wrapper and error mapping
 src/tests/elf_tests.blood   Native Blood tests (unit + CLI/MCP integration)
 tools/static-cc.sh          Clang wrapper that adds -static at link time
@@ -471,12 +482,13 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 56 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 59 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
 pseudocode, DWARF line/type/variable/inline metadata, external `.gnu_debuglink`
-lookup, type-aware decompilation and stack locals, static pointer data
+lookup, type-aware decompilation and stack locals, multi-architecture ELF/PE32 and
+JVM/DEX/Wasm bytecode analysis with CLI/MCP parity, static pointer data
 references, UTF-16LE strings, C++/legacy Rust/Rust v0/Go demangling,
 RTTI/vtables (including stripped relocation recovery), exact masked signature
 make/match, decompiler use-type/prototype/ABI-clear recovery, DWARF location lists and `inline` frame/variable reconstruction,
@@ -544,19 +556,20 @@ every query or file variant.
 | Input | Code analysis | Metadata CLI / MCP |
 |---|---|---|
 | Little-endian x86-64 ELF | Primary target: disassembly, CFGs, native decompilation, DWARF and ELF-specific views | `inspect` / `inspect`; `summary` / `summary` |
-| x86-64 PE32+ EXE/DLL | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; `.pdata`, imports, exports and TLS seeds; Win64 integer-register arguments | `pe` / `pe_info` |
-| Little-endian thin x86-64 Mach-O | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; symbol, stub and `LC_FUNCTION_STARTS` evidence | `macho` / `macho_info` |
-| PE32, non-x86-64 PE and other Mach-O slices | Metadata only | `pe` / `pe_info`; `macho` / `macho_info` |
-| APK, ZIP and JAR | No container or bytecode decompilation | `apk` / `apk_info`; `zip` / `zip_entries` |
-| Standalone DEX, Java class and WebAssembly | Metadata only | `dex` / `dex_info`; `class` / `java_class`; `wasm` / `wasm_info` |
+| Other little-endian ELF (x86-32, ARM/Thumb, AArch64) | Generic ELF32/64 parsing, disassembly, functions, CFGs, IR/dataflow, refs/callers/graph and heuristic decompilation (architecture-specific semantics remain heuristic) | `inspect` / `inspect`; `summary` / `summary` |
+| x86-64 PE32+, PE32 i386 and little-endian thin x86-64 Mach-O | Section-backed mapping, disassembly, functions, CFGs, IR and heuristic decompilation; PE imports/exports/`.pdata`/TLS seeds, Mach-O symbols/stubs/function starts | `pe` / `pe_info`; `macho` / `macho_info` |
+| Other PE machines and other Mach-O slices | Metadata only | `pe` / `pe_info`; `macho` / `macho_info` |
+| APK, ZIP and JAR | Metadata and central-directory listing; no container extraction or APK-wide bytecode decompilation | `apk` / `apk_info`; `zip` / `zip_entries` |
+| Standalone Java class, DEX and WebAssembly | Method/function listing, bounded instruction disassembly, CFG recovery (including handlers/switches) and heuristic pseudocode | `bytecode` / `bytecode`; `dex` / `dex_info`; `class` / `java_class`; `wasm` / `wasm_info` |
 
-For PE32+ and Mach-O, `inspect`, `map`, `disasm`, `funcs`, `cfg` and
+For PE and Mach-O, `inspect`, `map`, `disasm`, `funcs`, `cfg` and
 `decompile` use image addresses, not runtime addresses or PE RVAs. Mapping
 covers sections, not the full loader layout. ELF-specific metadata queries
 such as `dynamic`, `relocs` and `dwarf` do not apply. PE PDB data, Mach-O
-object relocations, fat-slice code analysis, ARM/AArch64 lifting and bytecode
-lifting are not supported. Pseudocode is heuristic: unresolved control flow
-and unlifted instructions remain visible.
+object relocations, fat-slice code analysis and full source-level lifting for
+unsupported architectures remain out of scope. Pseudocode is heuristic:
+unresolved control flow, unsupported instructions and truncated or malformed
+bytecode remain explicitly marked rather than guessed.
 
 ZIP and APK use `next_cursor` to resume the central-directory listing. A
 malformed directory or the 65,536-entry scan cap returns a partial page with

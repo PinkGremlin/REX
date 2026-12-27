@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- Multi-architecture ELF and PE code analysis in v0.2.0: generic ELF32/ELF64 parsing (x86, x86-64, ARM, AArch64), Thumb/AArch64/x86-32 Capstone decoding, ARM mapping symbols, `.ARM.exidx` seeds, generalized ET_REL relocations for ELF32/64, CFG/refs/callgraph/graph/similarity support, architecture-aware IR/dataflow, and a bounded heuristic decompiler for ARM, Thumb, AArch64 and x86-32. PE32 i386 images now support section mapping, disassembly, function/CFG recovery, IR and decompilation alongside PE32+.
+- Unified bytecode static analysis for Java class files, DEX and WebAssembly via `rex bytecode` and MCP `bytecode`: paginated method/function inventory with descriptors/signatures, bounded instruction decoding with operands/resolved constant-pool references, CFG blocks/successor edges/exception handlers, switch payload recovery, and bounded heuristic pseudocode. Malformed/truncated and oversize inputs fail with structured errors and explicit limits.
+- Extended architecture/PE32/ELF32 regression coverage (59 native tests) covering cross-arch callers/refs/callgraph/callgraph relocations, IR, decompilation and JVM/DEX/Wasm bytecode listing/lifting plus CLI/MCP parity.
+
 ### Added
 
 - Decompiler use-based type and ABI cleanup: bounded CFG origin/type dataflow
@@ -305,5 +313,6 @@ AI agents.
 - `find_xrefs` is a linear operand sweep and may report constants or lose
   alignment after embedded data.
 
-[Unreleased]: https://github.com/PinkGremlin/REX/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/PinkGremlin/REX/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/PinkGremlin/REX/releases/tag/v0.2.0
 [0.1.0]: https://github.com/PinkGremlin/REX/releases/tag/v0.1.0

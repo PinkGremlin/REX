@@ -381,7 +381,7 @@ def run_kit(kit_dir: Path, rex_bin: Path, stats_path: Path | None = None) -> int
     results_dir = kit_dir / "results"
     results_dir.mkdir(exist_ok=True)
     submission: dict = {
-        "decompiler": {"name": "rex", "version": "0.1.0"},
+        "decompiler": {"name": "rex", "version": "0.2.0"},
         "results": {},
     }
     all_stats = []
