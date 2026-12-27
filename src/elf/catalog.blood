@@ -63,6 +63,10 @@ pub struct StringRow {
     pub file_offset: u64
     pub length: u64
     pub text: str
+    pub preview: str
+    pub encoding: str
+    pub va: Option<u64> = .None
+    pub section: str = ""
     pub preview_truncated: bool
     pub continues_before: bool
     pub continues_after: bool
@@ -361,13 +365,15 @@ priv struct StringStop {
 }
 
 priv fn emit_string(mut sink: StringSink, offset: u64, length: u64, preview: [u8],
-                    truncated: bool, before: bool, after: bool) {
+                    truncated: bool, before: bool, after: bool, encoding: str) {
     if sink.direct {
-        append_string_row(mut sink.json, sink.count == 0, offset, length, preview, truncated, before, after)
+        append_string_row(mut sink.json, sink.count == 0, offset, length, preview, truncated, before, after, encoding)
     } else {
         let text = std.text.from_utf8_slice(preview) ?? ""
+        let pv = std.text.from_utf8_slice(preview) ?? ""
         sink.items.push(StringRow { file_offset: offset, length,
-            text: move text, preview_truncated: truncated, continues_before: before, continues_after: after })
+            text: move text, preview: move pv, encoding: encoding.clone(),
+            preview_truncated: truncated, continues_before: before, continues_after: after })
     }
     sink.count += 1
 }
@@ -375,128 +381,103 @@ priv fn emit_string(mut sink: StringSink, offset: u64, length: u64, preview: [u8
 priv fn scan_strings(fd: std.os.Fd, size: u64, cursor: u64, limit: u64, mut sink: StringSink)
     -> Result<StringStop, Rejected> needs { std.sys.Fs } fails { std.sys.IoError } {
     if cursor > size { return .Err(Rejected { code: "invalid_cursor", message: "string scan offset is past EOF" }) }
-    let before_byte = std.bytes.Bytes.with_capacity(1)
+    let ascii_before = false
+    let utf_before = false
     if cursor > 0 {
-        if std.sys.Fs.read_at(fd, cursor - 1, 1, mut before_byte)? != 1 {
+        let prev = std.bytes.Bytes.with_capacity(1)
+        if std.sys.Fs.read_at(fd, cursor - 1, 1, mut prev)? != 1 {
             return .Err(Rejected { code: "short_read", message: "short string scan" })
         }
+        ascii_before = printable(prev.view_of()[0])
     }
-    let mut_before = cursor > 0 && printable(before_byte.view_of()[0])
-    let pos = cursor
+    if cursor >= 2 {
+        let prev2 = std.bytes.Bytes.with_capacity(2)
+        if std.sys.Fs.read_at(fd, cursor - 2, 2, mut prev2)? != 2 {
+            return .Err(Rejected { code: "short_read", message: "short string scan" })
+        }
+        let pb = prev2.view_of()
+        utf_before = printable(pb[0]) && pb[1] == 0
+    }
+    if cursor == size {
+        return .Ok(StringStop { stop_reason: "end", next_cursor: .None })
+    }
+    let remain = size - cursor
+    let window_max: u64 = 5 * 1024 * 1024
+    let want = std.num.min(remain, window_max)
+    let buf = std.bytes.Bytes.with_capacity(want)
+    if std.sys.Fs.read_at(fd, cursor, want, mut buf)? != want {
+        return .Err(Rejected { code: "short_read", message: "short string scan" })
+    }
+    let bytes = buf.view_of()
+    let pos: u64 = 0
     let scanned: u64 = 0
-    let open = false
-    let open_start: u64 = 0
-    let open_len: u64 = 0
-    let run_before = false
-    let preview = std.bytes.Bytes.with_capacity(STRING_PREVIEW)
-    let buf = std.bytes.Bytes.with_capacity(STRING_CHUNK)
-    // Build each 32-byte printable mask once, then walk only its bit transitions.
-    let lo = std.simd.u8x32.splat(32)
-    let hi = std.simd.u8x32.splat(126)
-    // State carries an unclosed printable run across reads. A full-page cursor is
-    // always positioned after a terminator, so no string is emitted twice.
-    while pos < size && (scanned < STRING_SCAN_BUDGET || open) {
-        let budget = if scanned < STRING_SCAN_BUDGET { STRING_SCAN_BUDGET - scanned } else { STRING_CHUNK }
-        let want = std.num.min(size - pos, std.num.min(STRING_CHUNK, budget))
-        buf.clear()
-        if std.sys.Fs.read_at(fd, pos, want, mut buf)? != want {
-            return .Err(Rejected { code: "short_read", message: "short string scan" })
+    while pos < want {
+        if scanned >= STRING_SCAN_BUDGET {
+            return .Ok(StringStop { stop_reason: "scan_limit", next_cursor: .Some(cursor + pos) })
         }
-        let bytes = buf.view_of()
-        let i: u64 = 0
-        while i + 32 <= want {
-            let v = std.simd.u8x32.load(bytes, i)
-            let mask = ((v >= lo) & (v <= hi)).bitmask()
-            let bit: u64 = 0
-            while bit < 32 {
-                if !open {
-                    let rem: u32 = mask >> bit.to_u32()
-                    if rem == 0 { break }
-                    bit += rem.trailing_zeros().to_u64()
-                    if bit >= 32 { break }
-                    open = true
-                    open_start = pos + i + bit
-                    open_len = 0
-                    // Only a caller-chosen cursor can begin inside an existing run.
-                    run_before = (open_start == cursor) && mut_before
-                    preview.clear()
-                }
-                // A zero in the shifted mask is the next terminator. All ones
-                // means this run continues into the next 32-byte block.
-                let shifted: u32 = mask >> bit.to_u32()
-                let inv = shifted ^ 0xffffffffu32
-                let remaining = 32 - bit
-                let zeros = if inv == 0 { remaining } else { inv.trailing_zeros().to_u64() }
-                let take = std.num.min(zeros, remaining)
-                let room = STRING_PREVIEW - preview.len()
-                let kept = std.num.min(take, room)
-                if kept > 0 { preview.push_bytes(bytes[i + bit..i + bit + kept]) }
-                open_len += take
-                if open_len > STRING_MAX {
-                    emit_string(mut sink, open_start, open_len, preview.view_of(), true, run_before, true)
-                    return .Ok(StringStop { stop_reason: "string_limit", next_cursor: .Some(pos + i + bit + take) })
-                }
-                // No zero in the rest of this block means the printable run
-                // continues into the next block or the next read window.
-                if take == remaining {
-                    bit = 32
-                    break
-                }
-                if open_len >= 4 {
-                    emit_string(mut sink, open_start, open_len, preview.view_of(), open_len > STRING_PREVIEW, run_before, false)
-                    if sink.count == limit {
-                        let next = pos + i + bit + take + 1
-                        if next < size {
-                            return .Ok(StringStop { stop_reason: "page_limit", next_cursor: .Some(next) })
-                        }
-                        return .Ok(StringStop { stop_reason: "end", next_cursor: .None })
-                    }
-                }
-                open = false
-                mut_before = false
-                bit += take + 1
+        let b0 = bytes[pos]
+        let run_start = pos
+        let chars: u64 = 0
+        let is_utf16 = false
+        if printable(b0) && pos + 1 < want && bytes[pos + 1] == 0 {
+            while pos + chars * 2 + 1 < want && chars < STRING_MAX
+                && printable(bytes[pos + chars * 2]) && bytes[pos + chars * 2 + 1] == 0 {
+                chars += 1
             }
-            i += 32
+            if chars >= 4 { is_utf16 = true } else { chars = 0 }
         }
-        // A trailing partial block is rare (one per file) and stays scalar.
-        while i < want {
-            let b = bytes[i]
-            if printable(b) {
-                if !open {
-                    open = true
-                    open_start = pos + i
-                    open_len = 0
-                    run_before = (open_start == cursor) && mut_before
-                    preview.clear()
+        if !is_utf16 {
+            if printable(b0) {
+                while pos + chars < want && chars < STRING_MAX && printable(bytes[pos + chars]) {
+                    chars += 1
                 }
-                open_len += 1
-                if preview.len() < STRING_PREVIEW { preview.push_byte(b) }
-                mut_before = true
-            } else if open {
-                if open_len >= 4 {
-                    emit_string(mut sink, open_start, open_len, preview.view_of(), open_len > STRING_PREVIEW, run_before, false)
-                    if sink.count == limit {
-                        let next = pos + i + 1
-                        if next < size {
-                            return .Ok(StringStop { stop_reason: "page_limit", next_cursor: .Some(next) })
-                        }
-                        return .Ok(StringStop { stop_reason: "end", next_cursor: .None })
-                    }
+                if chars < 4 {
+                    let adv = if chars == 0 { 1 } else { chars }
+                    pos += adv
+                    scanned += adv
+                    continue
                 }
-                open = false
-                mut_before = false
+            } else {
+                pos += 1
+                scanned += 1
+                continue
             }
-            i += 1
         }
-        scanned += want
-        pos += want
+        let byte_len = if is_utf16 { chars * 2 } else { chars }
+        let truncated = chars > STRING_PREVIEW
+        let shown = if truncated { STRING_PREVIEW } else { chars }
+        let preview = std.bytes.Bytes.with_capacity(shown)
+        if is_utf16 {
+            for k in 0..shown { preview.push_byte(bytes[run_start + k * 2]) }
+        } else {
+            preview.push_bytes(bytes[run_start..run_start + shown])
+        }
+        let run_before = (run_start == 0) && (if is_utf16 { utf_before } else { ascii_before })
+        let end_byte = run_start + byte_len
+        let at_max = chars >= STRING_MAX && end_byte < want && (if is_utf16 {
+            end_byte + 1 < want && printable(bytes[end_byte]) && bytes[end_byte + 1] == 0
+        } else { printable(bytes[end_byte]) })
+        let enc = if is_utf16 { "utf16le" } else { "ascii" }
+        emit_string(mut sink, cursor + run_start, chars, preview.view_of(),
+            truncated, run_before, at_max, enc)
+        pos = end_byte
+        scanned += byte_len
+        if at_max {
+            let nx = cursor + pos
+            return .Ok(StringStop { stop_reason: "string_limit",
+                next_cursor: if nx < size { .Some(nx) } else { .None } })
+        }
+        if sink.count == limit {
+            let skip = if is_utf16 { 2 } else { 1 }
+            let nx = cursor + end_byte + skip
+            if nx < size {
+                return .Ok(StringStop { stop_reason: "page_limit", next_cursor: .Some(nx) })
+            }
+            return .Ok(StringStop { stop_reason: "end", next_cursor: .None })
+        }
     }
-    if open && open_len >= 4 {
-        emit_string(mut sink, open_start, open_len, preview.view_of(), open_len > STRING_PREVIEW, run_before, false)
-    }
-    if pos < size {
-        let reason = if scanned >= STRING_SCAN_BUDGET { "scan_limit" } else { "page_limit" }
-        return .Ok(StringStop { stop_reason: reason, next_cursor: .Some(pos) })
+    if cursor + want < size {
+        return .Ok(StringStop { stop_reason: "scan_limit", next_cursor: .Some(cursor + want) })
     }
     .Ok(StringStop { stop_reason: "end", next_cursor: .None })
 }
@@ -569,7 +550,7 @@ pub fn strings_page_json(path: str, cursor: u64, limit: u64) -> Result<str, Reje
     needs { X86Decoder } {
     // 160 bytes/row fits ordinary records; a long preview can fill the buffer
     // early and the C scanner then returns page_limit with a resume cursor.
-    let cap = limit * 160 + 1024
+    let cap = limit * 512 + 2048
     let out = Vec.filled<u8>(cap, 0)
     let stats = Vec.filled<u64>(5, 0)
     let rc = X86Decoder.scan_strings_json(path, cursor, limit,

@@ -61,8 +61,16 @@ static int find_name_for_target(uint64_t target, const uint8_t **nm, size_t *nl)
     uint64_t st = 0, en = 0;
     if (plt_name_for_va(target, &st, &en, nm, nl))
         return 1;
-    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO)
-        return pe_export_name_for_va(target, nm, nl);
+    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO) {
+        if (pe_export_name_for_va(target, nm, nl))
+            return 1;
+    }
+    const RexImportSlot *imp = import_find_slot(target);
+    if (imp && imp->name && imp->name_len) {
+        *nm = imp->name;
+        *nl = imp->name_len;
+        return 1;
+    }
     return 0;
 }
 
@@ -772,12 +780,38 @@ static int emit_funcs_query_fast(Buf *out, uint64_t cursor, uint64_t limit,
     return 1;
 }
 
+static int func_name_matches(const uint8_t *fn, size_t fl, const uint8_t *q,
+                             size_t ql, int substring, int ignore_case)
+{
+    if (!ql)
+        return 1;
+    if (!fn || !fl)
+        return 0;
+    if (!substring) {
+        if (fl != ql)
+            return 0;
+        if (!ignore_case)
+            return memcmp(fn, q, ql) == 0;
+        for (size_t i = 0; i < ql; ++i) {
+            uint8_t a = fn[i], b = q[i];
+            if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32);
+            if (a != b)
+                return 0;
+        }
+        return 1;
+    }
+    return imp_name_contains(fn, fl, q, ql, ignore_case);
+}
+
 static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uint8_t *name,
-                            size_t name_len, int discover)
+                            size_t name_len, int discover, int substring,
+                            int ignore_case)
 {
     if (limit == 0 || limit > AN_MAX_PAGE)
         return AN_ERR_ARGS;
-    if (!discover && G.image_format == IMAGE_FMT_ELF && G.arch == REX_ARCH_X86_64
+    if (!discover && !substring && !ignore_case
+        && G.image_format == IMAGE_FMT_ELF && G.arch == REX_ARCH_X86_64
         && G.e_type != 1 && emit_funcs_query_fast(out, cursor, limit, name, name_len))
         return AN_OK;
     ensure_funcs_loaded();
@@ -796,11 +830,11 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
     uint64_t rows = 0;
     while (i < G.nfuncs) {
         const RexFunc *f = &G.funcs[i];
-        if (name_len > 0) {
-            if (!(f->name && f->name_len == name_len && memcmp(f->name, name, name_len) == 0)) {
-                i++;
-                continue;
-            }
+        if (name_len > 0
+            && !func_name_matches(f->name, f->name_len, name, name_len,
+                                  substring, ignore_case)) {
+            i++;
+            continue;
         }
         if (rows == limit)
             break;
@@ -827,7 +861,8 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
     size_t next = i;
     while (name_len > 0 && next < G.nfuncs) {
         const RexFunc *f = &G.funcs[next];
-        if (f->name && f->name_len == name_len && memcmp(f->name, name, name_len) == 0)
+        if (func_name_matches(f->name, f->name_len, name, name_len,
+                              substring, ignore_case))
             break;
         next++;
     }
@@ -1164,17 +1199,211 @@ static int emit_callgraph_query(Buf *out, uint64_t start_va, uint64_t depth, uin
 }
 
 
-/* Reverse call graph for one function: direct call/tail-jump sites in
-   executable sections whose target lands in the resolved function range. */
-static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t limit)
+/* Shared named-target resolution for callers/caller_args/refs:
+   exact import, exact function, then case-insensitive exact, then substring. */
+static int resolve_named_target(const uint8_t *name, size_t name_len,
+                                uint64_t *va_out, const RexImportSlot **imp_out,
+                                RexFunc *func_out, int *is_import_out)
+{
+    if (va_out) *va_out = 0;
+    if (imp_out) *imp_out = NULL;
+    if (is_import_out) *is_import_out = 0;
+    if (!name || !name_len)
+        return 0;
+    ensure_imports_loaded();
+    const RexImportSlot *s = import_find_name_exact(name, name_len, 0);
+    if (s) {
+        if (imp_out) *imp_out = s;
+        if (is_import_out) *is_import_out = 1;
+        if (va_out) *va_out = s->has_va ? s->va : (s->has_stub ? s->stub : 0);
+        return 1;
+    }
+    ensure_funcs_loaded();
+    for (int pass = 0; pass < 2; ++pass) {
+        int ci = pass == 1;
+        for (size_t i = 0; i < G.nfuncs; ++i) {
+            const RexFunc *f = &G.funcs[i];
+            if (!f->name || !f->name_len)
+                continue;
+            if (func_name_matches(f->name, f->name_len, name, name_len, 0, ci)) {
+                if (func_out) *func_out = *f;
+                if (va_out) *va_out = f->addr;
+                return 1;
+            }
+        }
+    }
+    s = import_find_name_exact(name, name_len, 1);
+    if (!s)
+        s = import_find_name_substr(name, name_len, 1);
+    if (s) {
+        if (imp_out) *imp_out = s;
+        if (is_import_out) *is_import_out = 1;
+        if (va_out) *va_out = s->has_va ? s->va : (s->has_stub ? s->stub : 0);
+        return 1;
+    }
+    for (size_t i = 0; i < G.nfuncs; ++i) {
+        const RexFunc *f = &G.funcs[i];
+        if (!f->name || !f->name_len)
+            continue;
+        if (func_name_matches(f->name, f->name_len, name, name_len, 1, 1)) {
+            if (func_out) *func_out = *f;
+            if (va_out) *va_out = f->addr;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int insn_mem_ref_target(const cs_insn *ci, uint64_t *out)
+{
+    if (!ci || !ci->detail || !arch_is_x86())
+        return 0;
+    const cs_x86 *x = &ci->detail->x86;
+    for (uint8_t i = 0; i < x->op_count; ++i) {
+        const cs_x86_op *op = &x->operands[i];
+        if (op->type != X86_OP_MEM)
+            continue;
+        uint64_t t = 0;
+        if (op->mem.base == X86_REG_RIP)
+            t = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+        else if (op->mem.base == X86_REG_INVALID
+                 && op->mem.index == X86_REG_INVALID)
+            t = (uint64_t)op->mem.disp;
+        if (t) {
+            *out = t;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    int loaded;
+    CFG cfg;
+} CallerCfgCache;
+
+static void caller_cfg_cache_reset(CallerCfgCache *c)
+{
+    if (c->loaded)
+        cfg_free(&c->cfg);
+    memset(c, 0, sizeof *c);
+}
+
+static int caller_cfg_get(CallerCfgCache *c, uint64_t start, uint64_t end)
+{
+    if (c->loaded && c->start == start && c->end == end)
+        return 1;
+    if (c->loaded)
+        cfg_free(&c->cfg);
+    memset(c, 0, sizeof *c);
+    c->start = start;
+    c->end = end;
+    RexFunc ff;
+    if (!fast_resolve_func(start, &ff, 0))
+        return 0;
+    uint64_t fend = end ? end : (ff.end > start ? ff.end : 0);
+    if (fend <= start)
+        return 0;
+    if (!cfg_parse(start, fend, &c->cfg) || c->cfg.nblocks == 0
+        || c->cfg.ninsns == 0) {
+        cfg_free(&c->cfg);
+        return 0;
+    }
+    c->loaded = 1;
+    return 1;
+}
+
+/* Decode a NUL/nonprintable-terminated ASCII or UTF-16LE string at a VA. */
+static int caller_decode_string(uint64_t va, char *out, size_t cap,
+                                size_t *len_out, const char **enc_out)
+{
+    uint64_t off = 0, avail = 0;
+    if (!va || !va_to_file(va, &off, &avail) || avail < 4 || !G.map)
+        return 0;
+    const uint8_t *p = G.map + off;
+    size_t max = avail < 512 ? (size_t)avail : 512;
+    size_t n = 0;
+    while (n < max && p[n] >= 0x20 && p[n] <= 0x7e)
+        n++;
+    if (n >= 4) {
+        size_t take = n;
+        if (take >= cap) take = cap - 1;
+        memcpy(out, p, take);
+        out[take] = 0;
+        *len_out = take;
+        if (enc_out) *enc_out = "ascii";
+        return 1;
+    }
+    if (avail >= 8) {
+        size_t chars = 0;
+        while (chars < max / 2 && p[chars * 2] >= 0x20
+               && p[chars * 2] <= 0x7e && p[chars * 2 + 1] == 0)
+            chars++;
+        if (chars >= 4) {
+            size_t take = chars;
+            if (take >= cap) take = cap - 1;
+            for (size_t i = 0; i < take; ++i)
+                out[i] = (char)p[i * 2];
+            out[take] = 0;
+            *len_out = take;
+            if (enc_out) *enc_out = "utf16le";
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int site_in_plt_range(uint64_t site)
+{
+    load_plts();
+    size_t lo = 0, hi = G.nplts;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (G.plts[mid].stub <= site) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0)
+        return 0;
+    const RexPlt *p = &G.plts[lo - 1];
+    uint64_t end = p->end > p->stub ? p->end : p->stub + 16;
+    return site >= p->stub && site < end;
+}
+
+__attribute__((noinline)) static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor,
+                              uint64_t limit, const uint8_t *name,
+                              size_t name_len)
 {
     if (limit == 0) limit = 64;
     if (limit > 256) limit = 256;
     RexFunc targetf;
-    if (!fast_resolve_func(va, &targetf, 1))
-        return AN_ERR_NOT_FOUND;
-    uint64_t tstart = targetf.addr;
-    uint64_t tend = targetf.end;
+    memset(&targetf, 0, sizeof targetf);
+    const RexImportSlot *imp = NULL;
+    int is_import = 0;
+    if (!va && name_len > 0) {
+        if (!resolve_named_target(name, name_len, &va, &imp, &targetf, &is_import))
+            return AN_ERR_NOT_FOUND;
+    } else if (va) {
+        imp = import_find_slot(va);
+        if (!imp)
+            imp = import_find_stub(va);
+        if (imp) {
+            is_import = 1;
+            if (imp->has_va)
+                va = imp->va;
+            else if (imp->has_stub)
+                va = imp->stub;
+        }
+    }
+    uint64_t tstart = 0, tend = 0;
+    if (is_import && imp) {
+        tstart = imp->has_va ? imp->va : imp->stub;
+    } else {
+        if (!fast_resolve_func(va, &targetf, 1))
+            return AN_ERR_NOT_FOUND;
+        tstart = targetf.addr;
+        tend = targetf.end;
+    }
     load_sections();
     load_phdrs();
     if (!cfg_ensure_handle())
@@ -1188,9 +1417,32 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
         buf_hex_field(out, "end", tend, &first);
         buf_hex_field(out, "size", tend - tstart, &first);
     }
-    buf_key(out, "name", &first);
-    emit_func_name(out, &targetf);
-    buf_bool_field(out, "symbol", targetf.name != NULL && targetf.name_len > 0, &first);
+    if (is_import && imp) {
+        buf_key(out, "target_kind", &first);
+        buf_json_cstr(out, "import", 6);
+        buf_key(out, "name", &first);
+        if (imp->name && imp->name_len)
+            buf_json_str(out, imp->name, imp->name_len);
+        else
+            buf_lit(out, "\"\"");
+        if (imp->library && imp->library_len)
+            buf_str_field(out, "library", imp->library, imp->library_len, &first);
+        if (imp->has_va)
+            buf_hex_field(out, "slot", imp->va, &first);
+        if (imp->has_stub)
+            buf_hex_field(out, "stub", imp->stub, &first);
+        if (imp->has_ordinal)
+            buf_dec_field(out, "ordinal", imp->ordinal, &first);
+        if (imp->has_hint)
+            buf_dec_field(out, "hint", imp->hint, &first);
+        buf_bool_field(out, "symbol", 1, &first);
+    } else {
+        buf_key(out, "target_kind", &first);
+        buf_json_cstr(out, "function", 8);
+        buf_key(out, "name", &first);
+        emit_func_name(out, &targetf);
+        buf_bool_field(out, "symbol", targetf.name != NULL && targetf.name_len > 0, &first);
+    }
     buf_key(out, "items", &first);
     buf_ch(out, '[');
 
@@ -1202,6 +1454,8 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
     int scan_limited = 0;
     int decoder_error = 0;
     uint64_t resynced = 0;
+    uint64_t imp_va = (is_import && imp) ? (imp->has_va ? imp->va : 0) : 0;
+    uint64_t imp_stub = (is_import && imp && imp->has_stub) ? imp->stub : 0;
     if (G.sec_valid && G.secs) {
         for (size_t si = 0; si < G.shnum && !has_more && !decoder_error; ++si) {
             const RexSec *sec = &G.secs[si];
@@ -1240,12 +1494,34 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
                 int is_jump = arch_insn_is_jump(ci) && arch_insn_is_uncond_jmp(ci);
                 if (!ci->detail || (!is_call && !is_jump))
                     continue;
-                uint64_t tgt = 0;
-                if (!arch_insn_imm_target(ci, &tgt))
+                if (is_import && site_in_plt_range(site))
                     continue;
-                int kind = is_call ? 0 : 1;
-                if (tgt != tstart && (tgt & ~1ull) != tstart) continue;
-                if (site <= cursor) continue;
+                uint64_t tgt = 0;
+                int matched = 0, via_stub = 0;
+                if (is_import && imp) {
+                    if (arch_insn_imm_target(ci, &tgt)
+                        && imp_stub && (tgt == imp_stub
+                                        || (tgt & ~1ull) == imp_stub)) {
+                        matched = 1;
+                        via_stub = 1;
+                    }
+                    if (!matched && imp_va) {
+                        uint64_t memt = 0;
+                        if (insn_mem_ref_target(ci, &memt) && memt == imp_va) {
+                            matched = 1;
+                            tgt = imp_va;
+                        }
+                    }
+                    if (!matched)
+                        continue;
+                } else {
+                    if (!arch_insn_imm_target(ci, &tgt))
+                        continue;
+                    if (tgt != tstart && (tgt & ~1ull) != tstart) continue;
+                    matched = 1;
+                }
+                if (!matched || site <= cursor)
+                    continue;
                 if (emitted >= limit) {
                     has_more = 1;
                     break;
@@ -1278,7 +1554,26 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
                 buf_bool_field(out, "symbol", csym, &f);
                 buf_hex_field(out, "target", tgt, &f);
                 buf_key(out, "kind", &f);
-                buf_json_cstr(out, kind == 0 ? "call" : "tail_call", kind == 0 ? 4 : 9);
+                if (is_import && imp) {
+                    const char *kn = is_call ? "import_call" : "tail_import_call";
+                    buf_json_cstr(out, kn, strlen(kn));
+                    buf_bool_field(out, "import", 1, &f);
+                    if (imp->name && imp->name_len)
+                        buf_str_field(out, "name", imp->name, imp->name_len, &f);
+                    if (imp->library && imp->library_len)
+                        buf_str_field(out, "library", imp->library, imp->library_len, &f);
+                    if (imp->has_va)
+                        buf_hex_field(out, "slot", imp->va, &f);
+                    if (imp->has_stub)
+                        buf_hex_field(out, "stub", imp->stub, &f);
+                    buf_key(out, "confidence", &f);
+                    buf_json_cstr(out, "exact", 5);
+                    buf_key(out, "via", &f);
+                    buf_json_cstr(out, via_stub ? "stub" : "slot", 4);
+                } else {
+                    buf_json_cstr(out, is_call ? "call" : "tail_call",
+                                  is_call ? 4 : 9);
+                }
                 buf_ch(out, '}');
                 last_site = site;
                 emitted++;
@@ -1299,6 +1594,563 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
         buf_json_cstr(out, "page_limit", 10);
     else if (decoder_error)
         buf_json_cstr(out, "decoder_error", 13);
+    else if (scan_limited)
+        buf_json_cstr(out, "scan_limit", 10);
+    else
+        buf_json_cstr(out, "end", 3);
+    buf_ch(out, '}');
+    return AN_OK;
+}
+
+/* ------------------------------------------------------------ caller_args */
+
+enum {
+    ARGV_UNKNOWN = 0,
+    ARGV_CONST,
+    ARGV_STRING,
+    ARGV_STACK,
+};
+
+typedef struct {
+    uint8_t kind;
+    uint8_t width;
+    uint64_t value;
+    int64_t stack_off;
+    char text[164];
+    size_t text_len;
+    const char *encoding;
+} CallerArgVal;
+
+typedef struct {
+    int active;
+    int arg_index;
+    int cur_reg;
+} CallerTrack;
+
+static int caller_reg_caller_saved(int canon)
+{
+    return canon == 0 || canon == 2 || canon == 3 || canon == 4 || canon == 5
+        || canon == 8 || canon == 9 || canon == 10 || canon == 11;
+}
+
+static void caller_arg_set_const(CallerArgVal *v, uint64_t value, uint8_t width)
+{
+    v->kind = ARGV_CONST;
+    v->value = value;
+    v->width = width;
+    v->text_len = 0;
+}
+
+static void caller_arg_set_ptr(CallerArgVal *v, uint64_t value, uint8_t width)
+{
+    size_t sl = 0;
+    const char *enc = NULL;
+    if (caller_decode_string(value, v->text, sizeof v->text, &sl, &enc)) {
+        v->kind = ARGV_STRING;
+        v->value = value;
+        v->width = width;
+        v->text_len = sl;
+        v->encoding = enc;
+        return;
+    }
+    caller_arg_set_const(v, value, width);
+}
+
+static int caller_args_block_pos(const CFG *cfg, uint64_t site,
+                                 size_t *bi_out, uint32_t *k_out)
+{
+    for (size_t bi = 0; bi < cfg->nblocks; ++bi) {
+        const RBlock *b = &cfg->blocks[bi];
+        if (site < b->start || site >= b->end)
+            continue;
+        for (uint32_t k = 0; k < b->insn_count; ++k) {
+            if (cfg->insns[b->first_insn + k].va == site) {
+                *bi_out = bi;
+                *k_out = k;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t va;
+    int is_import;
+} CallerHit;
+
+static void caller_args_recover(CallerCfgCache *cache, uint64_t site,
+                                const int *arg_regs, int nargs,
+                                CallerArgVal *vals)
+{
+    for (int i = 0; i < nargs; ++i)
+        memset(&vals[i], 0, sizeof vals[i]);
+    RexFunc f;
+    if (!fast_resolve_func(site, &f, 1) || !f.addr)
+        return;
+    if (!caller_cfg_get(cache, f.addr, f.end))
+        return;
+    const CFG *cfg = &cache->cfg;
+    size_t bi = 0;
+    uint32_t k = 0;
+    if (!caller_args_block_pos(cfg, site, &bi, &k))
+        return;
+    CallerTrack tr[6];
+    for (int i = 0; i < nargs; ++i) {
+        tr[i].active = 1;
+        tr[i].arg_index = i;
+        tr[i].cur_reg = arg_regs[i];
+    }
+    uint64_t visited[8];
+    int nvisited = 0;
+    uint64_t cur_block_start = cfg->blocks[bi].start;
+    uint32_t end_k = k; /* exclusive index of call instruction */
+    int hops = 0;
+    for (;;) {
+        const RBlock *b = &cfg->blocks[bi];
+        int active_any = 0;
+        for (int i = 0; i < nargs; ++i)
+            if (tr[i].active) active_any = 1;
+        if (!active_any)
+            break;
+        /* Scan instructions [0, end_k) backwards in this block. */
+        for (uint32_t idx = end_k; idx-- > 0; ) {
+            const RInsn *ri = &cfg->insns[b->first_insn + idx];
+            const uint8_t *cp = ri->bytes;
+            size_t clen = ri->size;
+            uint64_t a = ri->va;
+            if (!cs_disasm_iter(G.cfg_handle, &cp, &clen, &a, G.cfg_insn))
+                continue;
+            const cs_insn *ci = G.cfg_insn;
+            if (!ci->detail)
+                continue;
+            cs_regs regs_r, regs_w;
+            uint8_t nr = 0, nw = 0;
+            if (cs_regs_access(G.cfg_handle, ci, regs_r, &nr, regs_w, &nw) != CS_ERR_OK) {
+                nw = 0;
+            }
+            for (int ti = 0; ti < nargs; ++ti) {
+                if (!tr[ti].active)
+                    continue;
+                int cr = tr[ti].cur_reg;
+                int writes = 0;
+                for (uint8_t wi = 0; wi < nw; ++wi) {
+                    if (reg_canon_idx(regs_w[wi]) == cr) { writes = 1; break; }
+                }
+                if (!writes)
+                    continue;
+                CallerArgVal *v = &vals[ti];
+                const cs_x86 *x = &ci->detail->x86;
+                int handled = 0;
+                if ((ci->id == X86_INS_MOV || ci->id == X86_INS_MOVABS)
+                    && x->op_count >= 2 && x->operands[0].type == X86_OP_REG
+                    && reg_canon_idx(x->operands[0].reg) == cr) {
+                    const cs_x86_op *d = &x->operands[0];
+                    const cs_x86_op *src = &x->operands[1];
+                    if (d->size == 4 || d->size == 8) {
+                        uint8_t width = (uint8_t)(d->size * 8);
+                        if (src->type == X86_OP_IMM) {
+                            uint64_t val = (uint64_t)src->imm;
+                            if (d->size == 4) val &= 0xffffffffull;
+                            caller_arg_set_ptr(v, val, width);
+                            handled = 1;
+                        } else if (src->type == X86_OP_REG) {
+                            int sreg = reg_canon_idx(src->reg);
+                            if (sreg >= 0 && src->size == d->size) {
+                                tr[ti].cur_reg = sreg;
+                                handled = 1; /* needs a definition earlier */
+                            }
+                        } else if (src->type == X86_OP_MEM) {
+                            if ((src->mem.base == X86_REG_RBP
+                                 || src->mem.base == X86_REG_RSP)
+                                && src->mem.index == X86_REG_INVALID) {
+                                v->kind = ARGV_STACK;
+                                v->stack_off = src->mem.disp;
+                                v->width = width;
+                                handled = 1;
+                            }
+                        }
+                    }
+                } else if (ci->id == X86_INS_LEA && x->op_count >= 2
+                           && x->operands[0].type == X86_OP_REG
+                           && reg_canon_idx(x->operands[0].reg) == cr
+                           && x->operands[1].type == X86_OP_MEM) {
+                    const cs_x86_op *d = &x->operands[0];
+                    const cs_x86_op *src = &x->operands[1];
+                    if (d->size == 4 || d->size == 8) {
+                        uint8_t width = (uint8_t)(d->size * 8);
+                        if ((src->mem.base == X86_REG_RBP
+                             || src->mem.base == X86_REG_RSP)
+                            && src->mem.index == X86_REG_INVALID) {
+                            v->kind = ARGV_STACK;
+                            v->stack_off = src->mem.disp;
+                            v->width = width;
+                            handled = 1;
+                        } else {
+                            uint64_t ea = 0;
+                            if (src->mem.base == X86_REG_RIP)
+                                ea = (uint64_t)(ci->address + ci->size
+                                                + (uint64_t)src->mem.disp);
+                            else if (src->mem.base == X86_REG_INVALID
+                                     && src->mem.index == X86_REG_INVALID)
+                                ea = (uint64_t)src->mem.disp;
+                            if (ea) {
+                                caller_arg_set_ptr(v, ea, width);
+                                handled = 1;
+                            }
+                        }
+                    }
+                } else if ((ci->id == X86_INS_XOR || ci->id == X86_INS_SUB)
+                           && x->op_count >= 2
+                           && x->operands[0].type == X86_OP_REG
+                           && x->operands[1].type == X86_OP_REG
+                           && reg_canon_idx(x->operands[0].reg) == cr
+                           && reg_canon_idx(x->operands[1].reg) == cr
+                           && x->operands[0].size >= 4) {
+                    caller_arg_set_const(v, 0, (uint8_t)(x->operands[0].size * 8));
+                    handled = 1;
+                }
+                if (handled) {
+                    if (v->kind != 0)
+                        tr[ti].active = 0;
+                    continue;
+                }
+                v->kind = ARGV_UNKNOWN;
+                tr[ti].active = 0;
+            }
+            if (ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL)) {
+                for (int ti = 0; ti < nargs; ++ti) {
+                    if (!tr[ti].active)
+                        continue;
+                    if (caller_reg_caller_saved(tr[ti].cur_reg)) {
+                        vals[ti].kind = ARGV_UNKNOWN;
+                        tr[ti].active = 0;
+                    }
+                }
+            }
+        }
+        active_any = 0;
+        for (int i = 0; i < nargs; ++i)
+            if (tr[i].active) active_any = 1;
+        if (!active_any || hops >= 8)
+            break;
+        int pred = -1, npred = 0;
+        for (size_t pi = 0; pi < cfg->nblocks; ++pi) {
+            const RBlock *pb = &cfg->blocks[pi];
+            for (uint8_t e = 0; e < pb->succ_count; ++e) {
+                if (pb->succ_va[e] == cur_block_start
+                    && pb->succ_kind[e] != 3) {
+                    npred++;
+                    pred = (int)pi;
+                    break;
+                }
+            }
+        }
+        if (npred != 1 || pred < 0)
+            break;
+        int seen = 0;
+        for (int vi = 0; vi < nvisited; ++vi)
+            if (visited[vi] == cfg->blocks[pred].start) { seen = 1; break; }
+        if (seen)
+            break;
+        visited[nvisited++] = cfg->blocks[pred].start;
+        bi = (size_t)pred;
+        cur_block_start = cfg->blocks[bi].start;
+        end_k = cfg->blocks[bi].insn_count;
+        hops++;
+    }
+    for (int i = 0; i < nargs; ++i) {
+        if (tr[i].active && vals[i].kind == ARGV_UNKNOWN)
+            vals[i].kind = ARGV_UNKNOWN;
+    }
+}
+
+static void emit_caller_arg_row(Buf *out, uint64_t site, const RexFunc *callerf,
+                                int have_caller, int is_import,
+                                const RexImportSlot *imp, int is_call,
+                                int via_stub, const CallerArgVal *vals,
+                                const char *const *reg_names, int nargs)
+{
+    buf_ch(out, '{');
+    int f = 1;
+    buf_hex_field(out, "call_site", site, &f);
+    uint64_t caddr = have_caller ? callerf->addr : site;
+    buf_hex_field(out, "caller", caddr, &f);
+    buf_key(out, "caller_name", &f);
+    if (have_caller && callerf->name && callerf->name_len)
+        buf_json_str(out, callerf->name, callerf->name_len);
+    else {
+        char synthetic[32];
+        snprintf(synthetic, sizeof synthetic, "sub_%llx", (unsigned long long)caddr);
+        buf_json_cstr(out, synthetic, strlen(synthetic));
+    }
+    buf_bool_field(out, "caller_symbol",
+                   have_caller && callerf->name && callerf->name_len, &f);
+    buf_key(out, "kind", &f);
+    if (is_import && imp) {
+        const char *kn = is_call ? "import_call" : "tail_import_call";
+        buf_json_cstr(out, kn, strlen(kn));
+    } else {
+        buf_json_cstr(out, is_call ? "call" : "tail_call", is_call ? 4 : 9);
+    }
+    if (is_import && imp) {
+        buf_bool_field(out, "import", 1, &f);
+        buf_key(out, "via", &f);
+        buf_json_cstr(out, via_stub ? "stub" : "slot", 4);
+        if (imp->name && imp->name_len)
+            buf_str_field(out, "name", imp->name, imp->name_len, &f);
+        if (imp->library && imp->library_len)
+            buf_str_field(out, "library", imp->library, imp->library_len, &f);
+        if (imp->has_va)
+            buf_hex_field(out, "slot", imp->va, &f);
+        if (imp->has_stub)
+            buf_hex_field(out, "stub", imp->stub, &f);
+    }
+    int partial = 0;
+    buf_key(out, "args", &f);
+    buf_ch(out, '[');
+    for (int i = 0; i < nargs; ++i) {
+        if (i) buf_ch(out, ',');
+        const CallerArgVal *v = &vals[i];
+        buf_ch(out, '{');
+        int af = 1;
+        buf_dec_field(out, "index", (uint64_t)i, &af);
+        buf_key(out, "register", &af);
+        buf_json_cstr(out, reg_names[i], strlen(reg_names[i]));
+        const char *kind = v->kind == ARGV_CONST ? "constant"
+            : v->kind == ARGV_STRING ? "string"
+            : v->kind == ARGV_STACK ? "stack" : "unknown";
+        buf_key(out, "kind", &af);
+        buf_json_cstr(out, kind, strlen(kind));
+        if (v->kind == ARGV_CONST) {
+            buf_dec_field(out, "value", v->value, &af);
+            buf_hex_field(out, "value_hex", v->value, &af);
+            if (v->width)
+                buf_dec_field(out, "width", v->width, &af);
+        } else if (v->kind == ARGV_STRING) {
+            buf_key(out, "value", &af);
+            buf_json_str(out, (const uint8_t *)v->text, v->text_len);
+            buf_hex_field(out, "value_hex", v->value, &af);
+            buf_key(out, "string", &af);
+            buf_json_str(out, (const uint8_t *)v->text, v->text_len);
+            if (v->encoding) {
+                buf_key(out, "encoding", &af);
+                buf_json_cstr(out, v->encoding, strlen(v->encoding));
+            }
+            if (v->width)
+                buf_dec_field(out, "width", v->width, &af);
+        } else if (v->kind == ARGV_STACK) {
+            buf_i64_field(out, "stack_offset", v->stack_off, &af);
+            if (v->width)
+                buf_dec_field(out, "width", v->width, &af);
+        } else {
+            partial = 1;
+        }
+        const char *conf = v->kind == ARGV_CONST ? "exact"
+            : v->kind == ARGV_UNKNOWN ? "unknown" : "heuristic";
+        buf_key(out, "confidence", &af);
+        buf_json_cstr(out, conf, strlen(conf));
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+    buf_bool_field(out, "partial", partial, &f);
+    buf_key(out, "confidence", &f);
+    buf_json_cstr(out, partial ? "partial" : "exact", partial ? 7 : 5);
+    buf_ch(out, '}');
+}
+
+__attribute__((noinline)) static int emit_caller_args_query(Buf *out, uint64_t va, uint64_t cursor,
+                                  uint64_t limit, const uint8_t *name,
+                                  size_t name_len)
+{
+    if (limit == 0) limit = 32;
+    if (limit > 128) limit = 128;
+    RexFunc targetf;
+    memset(&targetf, 0, sizeof targetf);
+    const RexImportSlot *imp = NULL;
+    int is_import = 0;
+    if (!va && name_len > 0) {
+        if (!resolve_named_target(name, name_len, &va, &imp, &targetf, &is_import))
+            return AN_ERR_NOT_FOUND;
+    } else if (va) {
+        imp = import_find_slot(va);
+        if (!imp)
+            imp = import_find_stub(va);
+        if (imp) {
+            is_import = 1;
+            if (imp->has_va) va = imp->va;
+            else if (imp->has_stub) va = imp->stub;
+        }
+    }
+    uint64_t tstart = 0, tend = 0;
+    if (is_import && imp)
+        tstart = imp->has_va ? imp->va : imp->stub;
+    else {
+        if (!fast_resolve_func(va, &targetf, 1))
+            return AN_ERR_NOT_FOUND;
+        tstart = targetf.addr;
+        tend = targetf.end;
+    }
+    int is_x86_64 = G.arch == REX_ARCH_X86_64;
+    int ms_abi = is_x86_64 && G.image_format == IMAGE_FMT_PE;
+    static const char *const sysv_names[6] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+    static const char *const ms_names[4] = {"rcx", "rdx", "r8", "r9"};
+    const char *const *reg_names = ms_abi ? ms_names : sysv_names;
+    int nargs = ms_abi ? 4 : 6;
+    int arg_regs[6] = {0};
+    if (is_x86_64) {
+        if (ms_abi) {
+            arg_regs[0] = 2; arg_regs[1] = 3; arg_regs[2] = 8; arg_regs[3] = 9;
+        } else {
+            arg_regs[0] = 5; arg_regs[1] = 4; arg_regs[2] = 3;
+            arg_regs[3] = 2; arg_regs[4] = 8; arg_regs[5] = 9;
+        }
+    } else {
+        nargs = 0;
+    }
+    if (!is_x86_64) {
+        nargs = 0;
+        reg_names = sysv_names;
+    }
+    load_sections();
+    load_phdrs();
+    if (!cfg_ensure_handle())
+        return AN_ERR_OOM;
+
+    buf_ch(out, '{');
+    int first = 1;
+    buf_dec_field(out, "schema_version", 1, &first);
+    buf_hex_field(out, "target", tstart, &first);
+    if (tend > tstart) {
+        buf_hex_field(out, "end", tend, &first);
+        buf_hex_field(out, "size", tend - tstart, &first);
+    }
+    buf_key(out, "target_kind", &first);
+    buf_json_cstr(out, is_import ? "import" : "function",
+                  is_import ? 6 : 8);
+    buf_key(out, "abi", &first);
+    buf_json_cstr(out, is_x86_64 ? (ms_abi ? "ms_x64" : "sysv_x64") : "unsupported",
+                  is_x86_64 ? (ms_abi ? 6 : 8) : 11);
+    buf_key(out, "name", &first);
+    if (is_import && imp) {
+        if (imp->name && imp->name_len)
+            buf_json_str(out, imp->name, imp->name_len);
+        else
+            buf_lit(out, "\"\"");
+        if (imp->library && imp->library_len)
+            buf_str_field(out, "library", imp->library, imp->library_len, &first);
+        if (imp->has_va)
+            buf_hex_field(out, "slot", imp->va, &first);
+        if (imp->has_stub)
+            buf_hex_field(out, "stub", imp->stub, &first);
+        if (imp->has_ordinal)
+            buf_dec_field(out, "ordinal", imp->ordinal, &first);
+        if (imp->has_hint)
+            buf_dec_field(out, "hint", imp->hint, &first);
+    } else {
+        emit_func_name(out, &targetf);
+        if (targetf.name && targetf.name_len)
+            buf_bool_field(out, "symbol", 1, &first);
+    }
+    buf_key(out, "items", &first);
+    buf_ch(out, '[');
+
+    uint64_t budget = 16ull * 1024 * 1024;
+    uint64_t scanned = 0;
+    uint64_t emitted = 0;
+    uint64_t last_site = 0;
+    int has_more = 0;
+    int scan_limited = 0;
+    uint64_t imp_va = (is_import && imp) ? (imp->has_va ? imp->va : 0) : 0;
+    uint64_t imp_stub = (is_import && imp && imp->has_stub) ? imp->stub : 0;
+    CallerCfgCache cache;
+    memset(&cache, 0, sizeof cache);
+    if (G.sec_valid && G.secs) {
+        for (size_t si = 0; si < G.shnum && !has_more; ++si) {
+            const RexSec *sec = &G.secs[si];
+            if (!(sec->flags & 4) || !(sec->flags & 2))
+                continue;
+            if (sec->type == 8 || sec->size < 1 || sec->off > G.size
+                || sec->size > G.size - sec->off)
+                continue;
+            if (scanned >= budget) { scan_limited = 1; break; }
+            uint64_t avail = sec->size;
+            if (avail > budget - scanned) avail = budget - scanned;
+            const uint8_t *ptr = G.map + sec->off;
+            size_t left = (size_t)avail;
+            uint64_t addr = sec->addr;
+            while (left > 0) {
+                uint64_t site = addr;
+                uint64_t before_left = left;
+                if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
+                    if (left <= 1) { left = 0; break; }
+                    ptr++;
+                    left--;
+                    addr++;
+                    if (scanned + 1 > budget) { scan_limited = 1; break; }
+                    scanned++;
+                    continue;
+                }
+                scanned += before_left - left;
+                const cs_insn *ci = G.cfg_insn;
+                int is_call = arch_insn_is_call(ci);
+                int is_jump = arch_insn_is_jump(ci) && arch_insn_is_uncond_jmp(ci);
+                if (!ci->detail || (!is_call && !is_jump))
+                    continue;
+                if (is_import && site_in_plt_range(site))
+                    continue;
+                int matched = 0, via_stub = 0;
+                if (is_import && imp) {
+                    uint64_t tgt = 0;
+                    if (arch_insn_imm_target(ci, &tgt)
+                        && imp_stub && (tgt == imp_stub
+                                        || (tgt & ~1ull) == imp_stub)) {
+                        matched = 1;
+                        via_stub = 1;
+                    }
+                    if (!matched && imp_va) {
+                        uint64_t memt = 0;
+                        if (insn_mem_ref_target(ci, &memt) && memt == imp_va)
+                            matched = 1;
+                    }
+                } else {
+                    uint64_t tgt = 0;
+                    if (arch_insn_imm_target(ci, &tgt)
+                        && (tgt == tstart || (tgt & ~1ull) == tstart))
+                        matched = 1;
+                }
+                if (!matched || site <= cursor)
+                    continue;
+                if (emitted >= limit) {
+                    has_more = 1;
+                    break;
+                }
+                RexFunc callerf;
+                int have_caller = fast_resolve_func(site, &callerf, 1);
+                CallerArgVal vals[6];
+                memset(vals, 0, sizeof vals);
+                if (nargs > 0)
+                    caller_args_recover(&cache, site, arg_regs, nargs, vals);
+                if (emitted) buf_ch(out, ',');
+                emit_caller_arg_row(out, site, &callerf, have_caller,
+                                    is_import, imp, is_call, via_stub,
+                                    vals, reg_names, nargs);
+                last_site = site;
+                emitted++;
+            }
+            if (scanned >= budget && left > 0) scan_limited = 1;
+        }
+    }
+    caller_cfg_cache_reset(&cache);
+    buf_ch(out, ']');
+    buf_dec_field(out, "count", emitted, &first);
+    if (has_more) {
+        buf_key(out, "next_cursor", &first);
+        buf_hex_str(out, last_site);
+    }
+    buf_key(out, "stop_reason", &first);
+    if (has_more)
+        buf_json_cstr(out, "page_limit", 10);
     else if (scan_limited)
         buf_json_cstr(out, "scan_limit", 10);
     else

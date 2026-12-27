@@ -523,6 +523,13 @@ static void graph_classify_va(const RefGraphBuilder *b, uint64_t va,
         }
         return;
     }
+    const RexImportSlot *imp = import_find_slot(va);
+    if (imp) {
+        *kind = TGT_IMPORT;
+        *name = imp->name;
+        *name_len = imp->name_len;
+        return;
+    }
     const RefGraphSym *sym = graph_sym_find(b, va);
     if (sym) {
         if (sym->name_len >= 4 && memcmp(sym->name, "_ZTV", 4) == 0) {
@@ -608,6 +615,20 @@ static int graph_node_add_known(RefGraphBuilder *b, uint64_t va, uint8_t kind,
     b->map_keys[pos] = va;
     b->map_vals[pos] = idx;
     return (int)idx;
+}
+
+static void graph_node_force_name(RefGraphBuilder *b, int idx,
+                                 const uint8_t *name, size_t name_len)
+{
+    if (idx < 0 || idx >= (int)b->nnodes || !name || !name_len)
+        return;
+    if (name_len > 256) name_len = 256;
+    if (b->names.len + name_len > GRAPH_MAX_NAME_BYTES)
+        return;
+    RefGraphNode *n = &b->nodes[idx];
+    n->name_off = (uint32_t)b->names.len;
+    n->name_len = (uint32_t)name_len;
+    buf_put(&b->names, name, name_len);
 }
 
 static int graph_node_add_va(RefGraphBuilder *b, uint64_t va)
@@ -845,8 +866,11 @@ static void graph_scan_dependencies(RefGraphBuilder *b)
         }
         if (dl < 0) dl = 0;
         if ((size_t)dl >= sizeof display) dl = (int)sizeof display - 1;
-        graph_node_add_known(b, gr->got, TGT_IMPORT,
-                             (const uint8_t *)display, (size_t)dl);
+        int dep_ni = graph_node_add_known(b, gr->got, TGT_IMPORT,
+                                          (const uint8_t *)display,
+                                          (size_t)dl);
+        graph_node_force_name(b, dep_ni, (const uint8_t *)display,
+                              (size_t)dl);
         for (size_t pi = 0; pi < G.nplts; ++pi) {
             if (G.plts[pi].got != gr->got)
                 continue;
@@ -979,8 +1003,13 @@ static void graph_scan_instruction(RefGraphBuilder *b, uint64_t func, uint64_t f
         if (nidx < 0)
             continue;
         const RefGraphNode *tn = &b->nodes[nidx];
-        graph_edge_add(b, insn_va, target, func,
-                       (uint32_t)graph_role_for_target(tn->kind), 1, 0);
+        int import_call = is_call && tn->kind == TGT_IMPORT;
+        if (import_call)
+            graph_edge_add_conf(b, insn_va, target, func, GR_CALL, 1, 0,
+                                ICONF_EXACT);
+        else
+            graph_edge_add(b, insn_va, target, func,
+                           (uint32_t)graph_role_for_target(tn->kind), 1, 0);
         if (b->truncated)
             return;
     }
@@ -1856,6 +1885,11 @@ static int emit_graph_query(Buf *out, uint64_t mode, uint64_t arg,
                 else kind = TGT_GLOBAL;
                 name = sym->name;
                 name_len = sym->name_len;
+            } else if (import_find_slot(va)) {
+                const RexImportSlot *imp = import_find_slot(va);
+                kind = TGT_IMPORT;
+                name = imp->name;
+                name_len = imp->name_len;
             } else if (xref_read_printable_string(va, &name, &name_len)) {
                 kind = TGT_STRING;
             } else if (is_exec_va(va)) {

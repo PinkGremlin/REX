@@ -13,7 +13,7 @@
 #define GRAPH_MAX_SYMS 131072u
 #define GRAPH_CFG_CFG_BUDGET (64ull * 1024 * 1024)
 #define GRAPH_CACHE_MAX (2ull * 1024 * 1024 * 1024)
-#define GRAPH_CACHE_VERSION 5
+#define GRAPH_CACHE_VERSION 6
 
 enum {
     GR_NONE = 0,

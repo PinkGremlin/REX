@@ -11,6 +11,7 @@
 #include "analysis/02c_macho.inc"
 #include "analysis/02d_coff.inc"
 #include "analysis/03_unwind_plt.inc"
+#include "analysis/03b_imports.inc"
 #include "analysis/04_functions.inc"
 #include "analysis/04_graph_types.inc"
 #include "analysis/05_cfg.inc"

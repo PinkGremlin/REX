@@ -42,6 +42,8 @@ pub struct OffsetMapping {
 pub struct Rejected {
     pub code: str
     pub message: str
+    pub hint: str = ""
+    pub accepted: str = ""
 }
 
 pub enum ElfQuery {

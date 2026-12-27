@@ -503,6 +503,39 @@ typedef struct {
     size_t name_len;
 } RexPeSym;
 
+/* Unified import-slot model: PE IAT/delay IAT, ELF GOT/PLT/dynsym and
+   Mach-O bind/GOT/indirect entries. Slots are addressable by refs/callers. */
+enum {
+    IMP_SRC_UNKNOWN = 0,
+    IMP_SRC_PE_IAT,
+    IMP_SRC_PE_DELAY,
+    IMP_SRC_ELF_GOT,
+    IMP_SRC_ELF_PLT,
+    IMP_SRC_ELF_DYNSYM,
+    IMP_SRC_MACHO_BIND,
+    IMP_SRC_MACHO_LAZY_BIND,
+    IMP_SRC_MACHO_WEAK_BIND,
+    IMP_SRC_MACHO_GOT,
+    IMP_SRC_MACHO_STUB,
+};
+
+typedef struct {
+    uint64_t va;
+    uint64_t stub;
+    uint64_t rva;
+    const uint8_t *name;
+    size_t name_len;
+    const uint8_t *library;
+    size_t library_len;
+    uint32_t ordinal;
+    uint32_t hint;
+    uint8_t has_va;
+    uint8_t has_stub;
+    uint8_t has_ordinal;
+    uint8_t has_hint;
+    uint8_t source;
+} RexImportSlot;
+
 enum {
     IMAGE_FMT_NONE = 0,
     IMAGE_FMT_ELF = 1,
@@ -604,6 +637,9 @@ typedef struct {
     GotRel *gots;
     size_t ngots, capgots;
     int gots_loaded;
+    RexImportSlot *import_slots;
+    size_t nimport_slots, cap_import_slots;
+    int import_slots_loaded;
     RexLineRow *lines;
     size_t nlines, caplines;
     int lines_loaded;
@@ -799,6 +835,11 @@ static void analysis_reset_indexes(void)
     G.ngots = 0;
     G.capgots = 0;
     G.gots_loaded = 0;
+    free(G.import_slots);
+    G.import_slots = NULL;
+    G.nimport_slots = 0;
+    G.cap_import_slots = 0;
+    G.import_slots_loaded = 0;
     free(G.lines);
     G.lines = NULL;
     G.nlines = 0;

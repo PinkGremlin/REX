@@ -1,7 +1,7 @@
 namespace rex
 
 priv const VERSION: str = "0.2.0"
-pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--substring] [--ignore-case] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] [--save] [--label TEXT] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex coverage FILE [--cursor N] [--limit N] | rex {store|read-artifact ID|read-decompilation ID} | rex sweep {start FILE|status JOB|page JOB [--cursor N] [--limit N]|cancel JOB} | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex detect FILE | rex pe FILE [--limit N] | rex coff FILE [--cursor N] [--limit N] | rex clr FILE [--name SUBSTR] [--cursor N] [--limit N] | rex pdb FILE [--name SUBSTR] [--cursor N] [--limit N] | rex {macho|objc|wasm|zip|apk} FILE [--cursor N] [--limit N] | rex {class|dex} FILE [--name SUBSTR] [--cursor N] [--limit N] | rex bytecode FILE [--name SUBSTR] [--cursor N] [--limit N] [--method NAME|--index N] [--line-limit N] | rex mcp | rex --version"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--substring] [--ignore-case] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] [--save] [--label TEXT] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex coverage FILE [--cursor N] [--limit N] | rex {store|read-artifact ID|read-decompilation ID} | rex sweep {start FILE|status JOB|page JOB [--cursor N] [--limit N]|cancel JOB} | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex detect FILE | rex pe FILE [--limit N] | rex coff FILE [--cursor N] [--limit N] | rex clr FILE [--name SUBSTR] [--cursor N] [--limit N] | rex pdb FILE [--name SUBSTR] [--cursor N] [--limit N] | rex {macho|objc|wasm|zip|apk} FILE [--cursor N] [--limit N] | rex {class|dex} FILE [--name SUBSTR] [--cursor N] [--limit N] | rex bytecode FILE [--name SUBSTR] [--cursor N] [--limit N] [--method NAME|--index N] [--line-limit N] | rex search-constants FILE --value VALUE [--limit N] [--cursor 0xOFFSET] | rex search-instructions FILE --pattern PATTERN [--limit N] [--cursor 0xOFFSET] | rex find-string FILE --substring TEXT [--limit N] [--cursor 0xOFFSET] | rex caller-args FILE {--va 0xADDRESS|--name NAME} [--limit N] [--cursor 0xOFFSET] | rex find-function FILE --substring TEXT [--ignore-case] [--kind code|import|data] [--limit N] [--cursor 0xOFFSET] | rex refs FILE {--va 0xADDRESS|--name NAME} [--limit N] [--cursor 0xOFFSET] | rex callers FILE {--va 0xADDRESS|--name NAME} [--limit N] [--cursor 0xOFFSET] | rex mcp | rex --version"
 pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
 
 pub fn parse_view(word: str) -> Option<View> {
@@ -37,6 +37,278 @@ pub fn parse_number(text: str) -> Option<u64> {
         v = next + d
     }
     .Some(v)
+}
+
+priv fn valid_hex_bytes(text: str) -> bool {
+    if text.len() == 0 || (text.len() & 1) != 0 { return false }
+    for i in 0..text.len() {
+        if std.enc.hex_nibble(text.byte(i)) is .None { return false }
+    }
+    true
+}
+
+priv fn cli_search_ext(first: str, end: u64) -> Option<u8>
+    needs { std.sys.Stdio, X86Decoder, StaticAnalyzer, std.os.Argv } fails { std.sys.IoError } {
+    if end >= 2 && first == "search-constants" {
+        let query = ""
+        let cursor: u64 = 0
+        let limit: u64 = 32
+        let i: u64 = 2
+        if i < end && !arg_at(i).starts_with("--") {
+            query = arg_at(i)
+            i += 1
+        }
+        while i < end {
+            if i + 1 >= end {
+                std.sys.Stdio.eprintln(USAGE); return .Some(2)
+            }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--value" | "--query" | "--constant" | "--name" => { query = value },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return .Some(2) }
+                    cursor = c
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown search-constants argument",
+                        hint: "pass --value 0xHEX, a decimal constant or a named constant",
+                        accepted: "--value 0x811c9dc5|FNV_OFFSET|FNV_PRIME|CRC32_POLY|MAGIC_ELF",
+                    }))
+                    return .Some(2)
+                },
+            }
+            i += 2
+        }
+        if query.is_empty() {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "search-constants requires --value",
+                hint: "provide a hex literal, decimal literal or named constant",
+                accepted: "--value 0x811c9dc5|FNV_OFFSET|FNV_PRIME|CRC32_POLY|MAGIC_ELF",
+            }))
+            return .Some(2)
+        }
+        return .Some(print_analysis("search-constants", arg_at(1), cursor, limit, 0, query)?)
+    }
+    if end >= 2 && first == "search-instructions" {
+        let pattern = ""
+        let mnemonic = ""
+        let operands = ""
+        let cursor: u64 = 0
+        let limit: u64 = 32
+        let ignore_case = true
+        let i: u64 = 2
+        if i < end && !arg_at(i).starts_with("--") {
+            pattern = arg_at(i)
+            i += 1
+        }
+        while i < end {
+            let flag = arg_at(i)
+            if flag == "--ignore-case" { ignore_case = true; i += 1; continue }
+            if flag == "--case-sensitive" { ignore_case = false; i += 1; continue }
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return .Some(2) }
+            let value = arg_at(i + 1)
+            match flag {
+                "--pattern" | "--query" => { pattern = value },
+                "--mnemonic" => { mnemonic = value },
+                "--operands" => { operands = value },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return .Some(2) }
+                    cursor = c
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown search-instructions argument",
+                        hint: "use --pattern 'mnemonic operands' or --mnemonic/--operands",
+                        accepted: "--pattern 'call ->CreateFileW'|--mnemonic|--operands|--ignore-case",
+                    }))
+                    return .Some(2)
+                },
+            }
+            i += 2
+        }
+        if pattern.is_empty() {
+            if mnemonic.is_empty() {
+                std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                    code: "invalid_query",
+                    message: "search-instructions requires --pattern or --mnemonic",
+                    hint: "patterns support ? and * wildcards and ->IMPORT resolution",
+                    accepted: "--pattern 'call ->CreateFileW'|--mnemonic mov --operands 'rax, *'",
+                }))
+                return .Some(2)
+            }
+            if operands.is_empty() {
+                pattern = mnemonic
+            } else {
+                let b = std.bytes.Bytes.new()
+                b.push_str(mnemonic); b.push_byte(' '); b.push_str(operands)
+                pattern = std.bytes.Bytes.into_str(move b) ?? ""
+            }
+        }
+        let icase: u64 = if ignore_case { 1 } else { 0 }
+        return .Some(print_analysis("search-instructions", arg_at(1), cursor, limit, icase, pattern)?)
+    }
+    if end >= 2 && first == "find-string" {
+        let substring = ""
+        let cursor: u64 = 0
+        let limit: u64 = 32
+        let ignore_case = false
+        let i: u64 = 2
+        if i < end && !arg_at(i).starts_with("--") {
+            substring = arg_at(i)
+            i += 1
+        }
+        while i < end {
+            let flag = arg_at(i)
+            if flag == "--ignore-case" { ignore_case = true; i += 1; continue }
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return .Some(2) }
+            let value = arg_at(i + 1)
+            match flag {
+                "--substring" | "--query" | "--string" => { substring = value },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return .Some(2) }
+                    cursor = c
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown find-string argument",
+                        hint: "pass --substring TEXT to join matching strings to references and functions",
+                        accepted: "--substring TEXT [--ignore-case] [--limit N] [--cursor 0xOFFSET]",
+                    }))
+                    return .Some(2)
+                },
+            }
+            i += 2
+        }
+        if substring.is_empty() {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "find-string requires --substring",
+                hint: "provide an ASCII substring to match in ASCII and UTF-16LE strings",
+                accepted: "--substring TEXT [--limit N] [--cursor 0xOFFSET]",
+            }))
+            return .Some(2)
+        }
+        let icase: u64 = if ignore_case { 1 } else { 0 }
+        return .Some(print_analysis("find-string", arg_at(1), cursor, limit, icase, substring)?)
+    }
+    if end >= 2 && first == "caller-args" {
+        let va: u64 = 0
+        let have_va = false
+        let target_name = ""
+        let cursor: u64 = 0
+        let limit: u64 = 32
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return .Some(2) }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else {
+                        std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone(), hint: "va must be 0x-prefixed hexadecimal", accepted: "--va 0xADDRESS|--name NAME" }))
+                        return .Some(2)
+                    }
+                    va = v; have_va = true
+                },
+                "--name" | "--symbol" => { target_name = value },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return .Some(2) }
+                    cursor = c
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown caller-args argument",
+                        hint: "target a function or import by VA or name",
+                        accepted: "--va 0xADDRESS|--name NAME|--limit N|--cursor 0xOFFSET",
+                    }))
+                    return .Some(2)
+                },
+            }
+            i += 2
+        }
+        if !have_va && target_name.is_empty() {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "caller-args requires --va or --name",
+                hint: "identify the callee function or import slot",
+                accepted: "--va 0xADDRESS|--name NAME",
+            }))
+            return .Some(2)
+        }
+        let ava: u64 = if have_va { va } else { 0 }
+        return .Some(print_analysis("caller-args", arg_at(1), ava, cursor, limit, target_name)?)
+    }
+    if end >= 2 && (first == "find-function" || first == "lookup-symbol") {
+        let query = ""
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let ignore_case = false
+        let kind: u64 = 0
+        let i: u64 = 2
+        if i < end && !arg_at(i).starts_with("--") {
+            query = arg_at(i)
+            i += 1
+        }
+        while i < end {
+            let flag = arg_at(i)
+            if flag == "--ignore-case" { ignore_case = true; i += 1; continue }
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return .Some(2) }
+            let value = arg_at(i + 1)
+            match flag {
+                "--substring" | "--name" | "--query" | "--symbol" => { query = value },
+                "--ignore-case" => { ignore_case = true },
+                "--kind" => {
+                    kind = if value == "all" { 0 } else if value == "code" { 1 } else if value == "import" { 2 } else if value == "data" { 3 } else {
+                        std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                            code: "invalid_query",
+                            message: "unknown find-function kind",
+                            hint: "kind must be code, import, data or all",
+                            accepted: "code|import|data|all",
+                        }))
+                        return .Some(2)
+                    }
+                },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return .Some(2) }
+                    cursor = c
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown find-function argument",
+                        hint: "search code/import/data entities by exact name then substring",
+                        accepted: "--substring TEXT|--name TEXT|--ignore-case|--kind code|import|data|--limit N|--cursor 0xOFFSET",
+                    }))
+                    return .Some(2)
+                },
+            }
+            i += 2
+        }
+        if query.is_empty() {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "find-function requires --substring or --name",
+                hint: "provide a name substring to search functions, imports and data symbols",
+                accepted: "--substring TEXT [--ignore-case] [--kind code|import|data]",
+            }))
+            return .Some(2)
+        }
+        let flags: u64 = (if ignore_case { 1 } else { 0 }) | (kind << 1)
+        return .Some(print_analysis("find-function", arg_at(1), cursor, limit, flags, query)?)
+    }
+    .None
 }
 
 pub fn main() -> u8 {
@@ -448,12 +720,40 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
                     let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
                     cursor = c
                 },
-                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown search argument",
+                        hint: "use --string, --symbol or --bytes",
+                        accepted: "--string TEXT|--symbol TEXT|--bytes HEX|--limit N|--cursor 0xOFFSET",
+                    }))
+                    return 2
+                },
             }
             i += 2
         }
-        if !have_mode { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if !have_mode {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "search requires a mode",
+                hint: "use --string, --symbol or --bytes",
+                accepted: "--string TEXT|--symbol TEXT|--bytes HEX",
+            }))
+            return 2
+        }
+        if mode == 2 && !valid_hex_bytes(query) {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "bytes query must be non-empty even-length hexadecimal",
+                hint: "use an even number of hex digits (for example --bytes 4889e5)",
+                accepted: "string|symbol|bytes",
+            }))
+            return 2
+        }
         return print_analysis("search", arg_at(1), mode, cursor, limit, query)?
+    }
+    if end >= 2 {
+        if cli_search_ext(first, end)? is .Some(rc) { return rc }
     }
     if end >= 2 && first == "relocs" {
         let cursor: u64 = 0
@@ -480,11 +780,28 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         let limit: u64 = 64
         let name = ""
         let discover = false
+        let substring = false
+        let ignore_case = false
         let i: u64 = 2
         while i < end {
             let flag = arg_at(i)
             if flag == "--discover" {
                 discover = true
+                i += 1
+                continue
+            }
+            if flag == "--substring" {
+                substring = true
+                if i + 1 < end && !arg_at(i + 1).starts_with("--") {
+                    name = arg_at(i + 1)
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if flag == "--ignore-case" {
+                ignore_case = true
                 i += 1
                 continue
             }
@@ -501,7 +818,7 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             }
             i += 2
         }
-        let flag: u64 = if discover { 1 } else { 0 }
+        let flag: u64 = (if discover { 1 } else { 0 }) | (if substring { 2 } else { 0 }) | (if ignore_case { 4 } else { 0 })
         return print_analysis("funcs", arg_at(1), cursor, limit, flag, name)?
     }
     if end >= 4 && (first == "ir" || first == "dataflow") && arg_at(2) == "--va" {
@@ -862,8 +1179,16 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             }
             i += 2
         }
-        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "refs" || op == "bytes" || op == "search" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all" || op == "detect" || op == "pe" || op == "coff" || op == "clr" || op == "pdb" || op == "macho" || op == "objc" || op == "class" || op == "wasm" || op == "zip" || op == "apk" || op == "dex" || op == "bytecode" || op == "bytecodemethod" || op == "store" || op == "artifact" || op == "read-decompilation" || op == "sweep-start" || op == "sweep-status" || op == "sweep-cancel" || op == "sweep-page" || op == "coverage" || op == "gaps"
-        if !allowed { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_query", message: "operation is not in the read-only query capability set" })); return 2 }
+        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "callers" || op == "refs" || op == "bytes" || op == "search" || op == "search-constants" || op == "search-instructions" || op == "find-string" || op == "caller-args" || op == "find-function" || op == "lookup-symbol" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all" || op == "detect" || op == "pe" || op == "coff" || op == "clr" || op == "pdb" || op == "macho" || op == "objc" || op == "class" || op == "wasm" || op == "zip" || op == "apk" || op == "dex" || op == "bytecode" || op == "bytecodemethod" || op == "store" || op == "artifact" || op == "read-decompilation" || op == "sweep-start" || op == "sweep-status" || op == "sweep-cancel" || op == "sweep-page" || op == "coverage" || op == "gaps"
+        if !allowed {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "operation is not in the read-only query capability set",
+                hint: "use one of the accepted read-only query operations",
+                accepted: "summary|funcs|func|cfg|callgraph|callers|refs|bytes|search|search-constants|search-instructions|find-string|caller-args|find-function|lookup-symbol|line|decompile|dwarf|btf|ctf|go|core|debuginfo|ir|dataflow|similar|graph|deps|resolve|vtables|ar|wstrings|inline|decompile-all|detect|pe|coff|clr|pdb|macho|objc|class|wasm|zip|apk|dex|bytecode|bytecodemethod|store|artifact|read-decompilation|sweep-start|sweep-status|sweep-cancel|sweep-page|coverage|gaps",
+            }))
+            return 2
+        }
         return print_analysis(op, path, a, b, c, qname)?
     }
     if end >= 4 && first == "bsim" && arg_at(1) == "build" {
@@ -987,29 +1312,54 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         }
         return print_analysis("decompile-all", arg_at(1), cursor, limit, line_limit, "")?
     }
-    if end >= 4 && (first == "refs" || first == "callers") && arg_at(2) == "--va" {
-        let .Some(va) = parse_va(arg_at(3)) else {
-            std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() }))
-            return 2
-        }
+    if end >= 2 && (first == "refs" || first == "callers") {
+        let va: u64 = 0
+        let have_va = false
+        let target_name = ""
         let cursor: u64 = 0
         let limit: u64 = 64
-        let i: u64 = 4
+        let i: u64 = 2
         while i < end {
             if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
             let flag = arg_at(i)
             let value = arg_at(i + 1)
             match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else {
+                        std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone(), hint: "va must be 0x-prefixed hexadecimal", accepted: "--va 0xADDRESS|--name NAME" }))
+                        return 2
+                    }
+                    va = v; have_va = true
+                },
+                "--name" | "--symbol" => { target_name = value },
                 "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
                 "--cursor" => {
                     let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
                     cursor = c
                 },
-                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+                _ => {
+                    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                        code: "invalid_query",
+                        message: "unknown target argument",
+                        hint: "target by --va or --name",
+                        accepted: "--va 0xADDRESS|--name NAME|--limit N|--cursor 0xOFFSET",
+                    }))
+                    return 2
+                },
             }
             i += 2
         }
-        return print_analysis(first, arg_at(1), va, cursor, limit, "")?
+        if !have_va && target_name.is_empty() {
+            std.sys.Stdio.eprintln(encode_rejected(Rejected {
+                code: "invalid_query",
+                message: "expected --va or --name",
+                hint: "target a function/import slot by VA or name",
+                accepted: "--va 0xADDRESS|--name NAME",
+            }))
+            return 2
+        }
+        let ava: u64 = if have_va { va } else { 0 }
+        return print_analysis(first, arg_at(1), ava, cursor, limit, target_name)?
     }
     if end == 4 && first == "map" && arg_at(2) == "--offset" {
         let .Some(offset) = parse_va(arg_at(3)) else {
@@ -1075,7 +1425,12 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
             return print_answer(read_code_image(arg_at(1), .DisassembleNative { va, count }))?
         }
     }
-    std.sys.Stdio.eprintln(USAGE)
+    std.sys.Stdio.eprintln(encode_rejected(Rejected {
+        code: "invalid_query",
+        message: "unknown command or invalid arguments",
+        hint: USAGE,
+        accepted: "inspect|strings|sections|symbols|functions|imports|search|search-constants|search-instructions|find-string|find-function|caller-args|funcs|refs|callers|mcp|--help|--version",
+    }))
     2
 }
 

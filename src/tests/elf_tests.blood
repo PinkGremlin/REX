@@ -5480,6 +5480,356 @@ print('ok')
     }
 }
 
+
+@tag("integration")
+test "intent search, import slots and caller args cover ELF fixtures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-intent")?
+        defer dir.close_quiet()
+        let src = dir.join("intent.c")?
+        let bin = dir.join("intent")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("#include <stdio.h>\n")
+        source.push_str("const char *g = \"hello-marker\";\n")
+        source.push_str("__attribute__((noinline)) int addfn(int a, int b) { return a + b; }\n")
+        source.push_str("__attribute__((noinline)) int alpha(void) { return 1; }\n")
+        source.push_str("__attribute__((noinline)) int alphabet(void) { return 2; }\n")
+        source.push_str("__attribute__((noinline)) int c1(void) { return 0x123456; }\n")
+        source.push_str("__attribute__((noinline)) int c2(void) { return 0x811c9dc5; }\n")
+        source.push_str("__attribute__((noinline)) int c3(void) { return 0x811c9dc5; }\n")
+        source.push_str("__attribute__((noinline)) int callit(const char *s) { int x = addfn(0x1234, 7); puts(\"hello-alpha\"); puts(\"hello-beta\"); printf(\"%s %d\\n\", s, x); return x + 0x811c9dc5; }\n")
+        source.push_str("int main(int argc, char **argv) { return callit(g) + alpha() + alphabet() + c1() + c2() + c3() + argc; }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-g", "-no-pie", "-fno-omit-frame-pointer", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        let built = std.sys.Process.run_status(cc)?
+        if built.status == .Code(0) {
+            let sub = run_rex(["funcs", bin.clone(), "--name", "ADD", "--substring", "--ignore-case"])?
+            assert sub.status == .Code(0) && sub.stderr.is_empty()
+            assert sub.stdout.contains("\"name\":\"addfn\"")
+
+            let ff = run_rex(["find-function", bin.clone(), "--substring", "alpha", "--kind", "code"])?
+            assert ff.status == .Code(0) && ff.stderr.is_empty()
+            let ffi = std.json.Cursor.new(ff.stdout).field("items")?
+            assert ffi.index(0)?.field("name")?.as_str()? == "alpha"
+            assert ffi.index(1)?.field("name")?.as_str()? == "alphabet"
+            let ffc = run_rex(["find-function", bin.clone(), "--substring", "ALPHA", "--ignore-case", "--limit", "1"])?
+            assert ffc.stdout.contains("\"name\":\"alpha\"")
+
+            let sc = run_rex(["search-constants", bin.clone(), "--value", "FNV_OFFSET", "--limit", "1"])?
+            assert sc.status == .Code(0) && sc.stderr.is_empty()
+            let scj = std.json.Cursor.new(sc.stdout)
+            assert scj.field("query_kind")?.as_str()? == "named"
+            assert scj.field("value_hex")?.as_str()? == "0x811c9dc5"
+            let sci = scj.field("items")?
+            assert sci.index(0)?.field("matched_value")?.as_str()? == "0x811c9dc5"
+            assert sci.index(0)?.field("operand_width")?.as_u64()? >= 8
+            let sc_cursor = scj.field("next_cursor")?.as_str()?
+            let sc2 = run_rex(["search-constants", bin.clone(), "--value", "FNV_OFFSET", "--cursor", sc_cursor, "--limit", "1"])?
+            assert sc2.status == .Code(0)
+            let sc2j = std.json.Cursor.new(sc2.stdout).field("items")?
+            assert sc2j.index(0)?.field("va")?.as_str()? != sci.index(0)?.field("va")?.as_str()?
+
+            let si = run_rex(["search-instructions", bin.clone(), "--pattern", "call *", "--limit", "1"])?
+            assert si.status == .Code(0) && si.stderr.is_empty()
+            let sij = std.json.Cursor.new(si.stdout)
+            let sii = sij.field("items")?
+            assert sii.index(0)?.field("mnemonic")?.as_str()? == "call"
+            let si_cursor = sij.field("next_cursor")?.as_str()?
+            let si2 = run_rex(["search-instructions", bin.clone(), "--pattern", "call *", "--cursor", si_cursor, "--limit", "1"])?
+            assert si2.status == .Code(0)
+            assert std.json.Cursor.new(si2.stdout).field("items")?.index(0)?.field("va")?.as_str()? != sii.index(0)?.field("va")?.as_str()?
+            let sii_import = run_rex(["search-instructions", bin.clone(), "--pattern", "call ->puts"])?
+            assert sii_import.status == .Code(0) && sii_import.stdout.contains("\"resolved_import\"") && sii_import.stdout.contains("\"name\":\"puts\"")
+
+            let fs = run_rex(["find-string", bin.clone(), "--substring", "hello", "--limit", "1"])?
+            assert fs.status == .Code(0) && fs.stderr.is_empty()
+            let fsj = std.json.Cursor.new(fs.stdout)
+            let fsi = fsj.field("items")?
+            let fs0 = fsi.index(0)?
+            assert fs0.field("encoding")?.as_str()? == "ascii"
+            assert fs0.field("section")?.as_str()? == ".rodata"
+            assert fs0.field("preview")?.as_str()?.contains("hello")
+            assert fs0.field("va")?.as_str()? != ""
+            assert fs0.field("reference_count")?.as_u64()? >= 1
+            let fs_cursor = fsj.field("next_cursor")?.as_str()?
+            let fs2 = run_rex(["find-string", bin.clone(), "--substring", "hello", "--cursor", fs_cursor, "--limit", "1"])?
+            assert fs2.status == .Code(0) && fs2.stdout.contains("\"preview\":\"hello")
+
+            let iff = run_rex(["find-function", bin.clone(), "--substring", "puts", "--kind", "import"])?
+            assert iff.status == .Code(0) && iff.stderr.is_empty()
+            let iff0 = std.json.Cursor.new(iff.stdout).field("items")?.index(0)?
+            assert iff0.field("kind")?.as_str()? == "import"
+            assert iff0.field("name")?.as_str()? == "puts"
+            assert iff0.field("addressable")?.as_bool()? == true
+            let slot = iff0.field("address")?.as_str()?
+            let rf = run_rex(["refs", bin.clone(), "--va", slot, "--limit", "8"])?
+            assert rf.status == .Code(0) && rf.stdout.contains("\"target_kind\":\"import\"")
+            assert std.json.Cursor.new(rf.stdout).field("items")?.index(0)?.field("from")?.as_str()? != ""
+            let cl = run_rex(["callers", bin.clone(), "--name", "puts", "--limit", "8"])?
+            assert cl.status == .Code(0) && cl.stdout.contains("\"caller_name\":\"callit\"")
+            assert cl.stdout.contains("\"kind\":\"import_call\"")
+
+            let ca = run_rex(["caller-args", bin.clone(), "--name", "addfn", "--limit", "4"])?
+            assert ca.status == .Code(0) && ca.stderr.is_empty()
+            let cai = std.json.Cursor.new(ca.stdout).field("items")?
+            assert cai.index(0)?.field("args")?.index(0)?.field("kind")?.as_str()? == "constant"
+            assert cai.index(0)?.field("args")?.index(0)?.field("value")?.as_u64()? == 4660
+            let cap = run_rex(["caller-args", bin.clone(), "--name", "puts", "--limit", "8"])?
+            assert cap.status == .Code(0) && cap.stderr.is_empty()
+            assert cap.stdout.contains("\"caller_name\":\"callit\"")
+            assert cap.stdout.contains("\"kind\":\"string\"")
+            assert cap.stdout.contains("hello-alpha") || cap.stdout.contains("hello-beta")
+
+            // CLI/MCP parity for the new intent tools.
+            let encoded = std.json.encode(bin.clone())
+            let wire = frame(1, "server/discover", "", true)
+            wire.push(frame(2, "tools/call", "\"name\":\"list_functions\",\"arguments\":{\"path\":$encoded,\"name\":\"ADD\",\"substring\":true,\"ignore_case\":true}", true))
+            wire.push(frame(3, "tools/call", "\"name\":\"find_function\",\"arguments\":{\"path\":$encoded,\"substring\":\"alpha\",\"kind\":\"code\"}", true))
+            wire.push(frame(4, "tools/call", "\"name\":\"search_constants\",\"arguments\":{\"path\":$encoded,\"value\":\"FNV_OFFSET\",\"limit\":1}", true))
+            wire.push(frame(5, "tools/call", "\"name\":\"search_instructions\",\"arguments\":{\"path\":$encoded,\"pattern\":\"call ->puts\"}", true))
+            wire.push(frame(6, "tools/call", "\"name\":\"find_string\",\"arguments\":{\"path\":$encoded,\"substring\":\"hello\",\"limit\":1}", true))
+            wire.push(frame(7, "tools/call", "\"name\":\"caller_args\",\"arguments\":{\"path\":$encoded,\"name\":\"addfn\",\"limit\":4}", true))
+            let out = mcp_exchange(wire)?
+            assert out.status == .Code(0) && out.stderr.is_empty()
+            let seen: u64 = 0
+            for line in out.stdout.lines() {
+                if line.is_empty() { continue }
+                let reply = std.json.Cursor.new(line)
+                let id = reply.field("id")?.as_u64()?
+                if id < 2 { continue }
+                let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+                if id == 2 { assert payload == sub.stdout.trim() }
+                if id == 3 { assert payload == ff.stdout.trim() }
+                if id == 4 { assert payload == sc.stdout.trim() }
+                if id == 5 { assert payload == sii_import.stdout.trim() }
+                if id == 6 { assert payload == fs.stdout.trim() }
+                if id == 7 { assert payload == ca.stdout.trim() }
+                seen += 1
+            }
+            assert seen == 6
+        }
+    }
+}
+
+@tag("integration")
+test "strings browse and string search detect ASCII/UTF-16LE and skip executable sections" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-strings-seg")?
+        defer dir.close_quiet()
+        let raw = dir.join("mixed-strings.bin")?
+        let blob = std.bytes.Bytes.with_capacity(128)
+        for _ in 0..16 { blob.push_byte(0) }
+        blob.push_str("ascii-marker")
+        blob.push_byte(0)
+        for _ in 0..3 { blob.push_byte(0) }
+        let wide = "wide-marker"
+        for i in 0..wide.len() {
+            blob.push_byte(wide.byte(i))
+            blob.push_byte(0)
+        }
+        blob.push_byte(0)
+        blob.push_byte(0)
+        std.sys.Fs.write(raw, std.bytes.Bytes.into_vec(move blob))?
+        let out = run_rex(["strings", raw.clone(), "--limit", "10"])?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let items = std.json.Cursor.new(out.stdout).field("items")?
+        let first = items.index(0)?
+        assert first.field("file_offset")?.as_str()? == "0x10"
+        assert first.field("encoding")?.as_str()? == "ascii"
+        assert first.field("length")?.as_u64()? == 12
+        assert first.field("preview")?.as_str()? == "ascii-marker"
+        let second = items.index(1)?
+        assert second.field("encoding")?.as_str()? == "utf16le"
+        assert second.field("length")?.as_u64()? == 11
+        assert second.field("preview")?.as_str()? == "wide-marker"
+        let sw = run_rex(["search", raw.clone(), "--string", "wide", "--limit", "1"])?
+        assert sw.status == .Code(0) && sw.stderr.is_empty()
+        let swj = std.json.Cursor.new(sw.stdout)
+        assert swj.field("items")?.index(0)?.field("encoding")?.as_str()? == "utf16le"
+        assert swj.field("items")?.index(0)?.field("length")?.as_u64()? == 11
+        let ww = run_rex(["wstrings", raw, "--limit", "4"])?
+        assert ww.status == .Code(0) && ww.stdout.contains("\"text\":\"wide-marker\"")
+
+        let elf = dir.join("segments.elf")?
+        let image = catalog_elf()
+        let code = "code-marker"
+        let cdst = image.slice_mut(0x100, 0x100 + code.len())
+        for i in 0..code.len() { cdst[i] = code.byte(i) }
+        let data = "data-marker"
+        let ddst = image.slice_mut(0x580, 0x580 + data.len())
+        for i in 0..data.len() { ddst[i] = data.byte(i) }
+        let nul = image.slice_mut(0x58b, 0x58c)
+        nul[0] = 0
+        std.sys.Fs.write(elf, std.bytes.Bytes.into_vec(move image))?
+        let so = run_rex(["strings", elf.clone(), "--limit", "64"])?
+        assert so.status == .Code(0) && so.stderr.is_empty()
+        assert so.stdout.contains("data-marker")
+        assert !so.stdout.contains("code-marker")
+        assert !so.stdout.contains("\"section\":\".text\"")
+        let sj = std.json.Cursor.new(so.stdout).field("items")?
+        let found = false
+        while sj.next_elem()? is .Some(item) {
+            if item.field("preview")?.as_str()? == "data-marker" {
+                assert item.field("section")?.as_str()? == ".symstr"
+                assert item.field("encoding")?.as_str()? == "ascii"
+                assert item.field("length")?.as_u64()? == 11
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+@tag("integration")
+test "invalid query inputs return structured hints and accepted fields" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-invalid-meta")?
+        defer dir.close_quiet()
+        let path = dir.join("catalog.elf")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(catalog_elf()))?
+        let odd = run_rex(["search", path.clone(), "--bytes", "488"])?
+        assert odd.status == .Code(2)
+        let oj = std.json.Cursor.new(odd.stderr)
+        assert oj.field("code")?.as_str()? == "invalid_query"
+        assert oj.field("hint")?.as_str()?.contains("even")
+        assert !oj.field("accepted")?.as_str()?.is_empty()
+        let badop = run_rex(["query", path.clone(), "bogus"])?
+        assert badop.status == .Code(2)
+        let bj = std.json.Cursor.new(badop.stderr)
+        assert bj.field("code")?.as_str()? == "invalid_query"
+        assert bj.field("accepted")?.as_str()?.contains("find-function")
+        let badkind = run_rex(["find-function", path.clone(), "--substring", "x", "--kind", "bogus"])?
+        assert badkind.status == .Code(2)
+        assert std.json.Cursor.new(badkind.stderr).field("code")?.as_str()? == "invalid_query"
+
+        let encoded = std.json.encode(path.clone())
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/call", "\"name\":\"search\",\"arguments\":{\"path\":$encoded,\"mode\":\"bogus\",\"query\":\"x\"}", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"search\",\"arguments\":{\"path\":$encoded,\"mode\":\"bytes\",\"query\":\"488\"}", true))
+        wire.push(frame(4, "tools/call", "\"name\":\"no_such_tool\",\"arguments\":{}}", true))
+        wire.push(frame(5, "tools/call", "\"name\":\"query\",\"arguments\":{\"operation\":\"bogus_op\",\"path\":$encoded}", true))
+        let out = mcp_exchange(wire)?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        let saw_mode = false
+        let saw_odd = false
+        let saw_tool = false
+        let saw_query = false
+        for line in out.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id == 2 || id == 3 || id == 5 {
+                let result = reply.field("result")?
+                assert result.field("isError")?.as_bool()? == true
+                let payload = std.json.Cursor.new(std.text.from_utf8_slice(result.field("structuredContent")?.raw())?)
+                assert payload.field("code")?.as_str()? == "invalid_query"
+                assert !payload.field("hint")?.as_str()?.is_empty()
+                assert !payload.field("accepted")?.as_str()?.is_empty()
+                if id == 2 { saw_mode = true }
+                if id == 3 { saw_odd = true }
+                if id == 5 { saw_query = true }
+            } else if id == 4 {
+                let err = reply.field("error")?
+                let eraw = err.raw()?
+                assert std.text.from_utf8_slice(eraw)?.contains("-32602")
+                assert err.field("data")?.field("hint")?.as_str()?.contains("tools/list")
+                assert !err.field("data")?.field("accepted")?.as_str()?.is_empty()
+                saw_tool = true
+            }
+        }
+        assert saw_mode && saw_odd && saw_tool && saw_query
+    }
+}
+
+@tag("integration")
+test "PE import slots work with search, refs, callers and MS x64 caller args" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-pe-imports")?
+        defer dir.close_quiet()
+        let script = r#"import sys,struct,pathlib
+buf=bytearray(0x1200)
+def put(off,data): buf[off:off+len(data)]=data
+put(0,b'MZ'); struct.pack_into('<I',buf,0x3c,0x100); put(0x100,b'PE\0\0')
+struct.pack_into('<HHIIIHH',buf,0x104,0x8664,2,0,0,0,0xF0,0x22)
+opt=0x118; struct.pack_into('<H',buf,opt,0x20b)
+struct.pack_into('<I',buf,opt+16,0x1000); struct.pack_into('<Q',buf,opt+24,0x140000000)
+struct.pack_into('<I',buf,opt+32,0x1000); struct.pack_into('<I',buf,opt+36,0x200)
+struct.pack_into('<I',buf,opt+56,0x5000); struct.pack_into('<I',buf,opt+60,0x400)
+struct.pack_into('<H',buf,opt+68,3); struct.pack_into('<H',buf,opt+70,0x160)
+struct.pack_into('<Q',buf,opt+72,0x100000); struct.pack_into('<Q',buf,opt+80,0x1000)
+struct.pack_into('<Q',buf,opt+88,0x100000); struct.pack_into('<Q',buf,opt+96,0x1000)
+struct.pack_into('<I',buf,opt+108,16); struct.pack_into('<II',buf,opt+112+8,0x2400,40)
+sec=opt+0xF0
+def section(i,name,vsize,rva,rawsz,rawoff,chars):
+ o=sec+i*40; put(o,name.ljust(8,b'\0')[:8]); struct.pack_into('<IIIIIIHHI',buf,o+8,vsize,rva,rawsz,rawoff,0,0,0,0,chars)
+section(0,b'.text',0x200,0x1000,0x200,0x400,0x60000020)
+section(1,b'.rdata',0x600,0x2000,0x600,0x600,0x40000040)
+put(0xa00, struct.pack('<IIIII',0x2440,0,0,0x2420,0x2460)+b'\0'*20)
+put(0xa20,b'KERNEL32.dll\0'); put(0xa40, struct.pack('<Q',0x2450)+b'\0'*8)
+put(0xa50, struct.pack('<H',0)+b'CreateFileW\0'); put(0xa60, struct.pack('<Q',0x2450)+b'\0'*8)
+put(0xa80,b'win-string\0')
+code=bytearray([0x48,0x83,0xec,0x28, 0x48,0xc7,0xc1,0x34,0x12,0,0, 0x48,0xba])
+code+=struct.pack('<Q',0x140002480)
+va=0x140001000+len(code); disp=(0x140002460-(va+6))&0xffffffff
+code+=bytes([0xff,0x15])+struct.pack('<I',disp)+bytes([0x48,0x83,0xc4,0x28,0xc3])
+put(0x400,bytes(code))
+pathlib.Path(sys.argv[1]).write_bytes(buf)
+"#
+        let gen = dir.join("gen_pe.py")?
+        let pe = dir.join("imports.exe")?
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(script)
+        std.sys.Fs.write(gen, std.bytes.Bytes.into_vec(move sb))?
+        let py = std.sys.command("python3")
+        py.args = [gen.clone(), pe.clone()]
+        py.timeout_ns = CHILD_TIMEOUT
+        let generated: Option<std.sys.Output> = try {
+            let out = std.sys.Process.run_status(py)?
+            .Some(out)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match generated {
+            .Some(pr) => {
+                if pr.status == .Code(0) {
+                    let ff = run_rex(["find-function", pe.clone(), "--substring", "CreateFile", "--kind", "import"])?
+                    assert ff.status == .Code(0) && ff.stderr.is_empty()
+                    let fi = std.json.Cursor.new(ff.stdout).field("items")?.index(0)?
+                    assert fi.field("kind")?.as_str()? == "import"
+                    assert fi.field("name")?.as_str()? == "CreateFileW"
+                    assert fi.field("address")?.as_str()? == "0x140002460"
+                    assert fi.field("library")?.as_str()? == "KERNEL32.dll"
+                    assert fi.field("source")?.as_str()? == "pe_iat"
+                    let si = run_rex(["search-instructions", pe.clone(), "--pattern", "call ->CreateFileW"])?
+                    assert si.status == .Code(0) && si.stdout.contains("\"resolved_import\"")
+                    assert si.stdout.contains("\"library\":\"KERNEL32.dll\"")
+                    let rf = run_rex(["refs", pe.clone(), "--va", "0x140002460"])?
+                    assert rf.status == .Code(0) && rf.stdout.contains("\"role\":\"call\"")
+                    assert rf.stdout.contains("\"target_kind\":\"import\"")
+                    let cl = run_rex(["callers", pe.clone(), "--name", "CreateFileW"])?
+                    assert cl.status == .Code(0) && cl.stdout.contains("\"kind\":\"import_call\"")
+                    let ca = run_rex(["caller-args", pe.clone(), "--name", "CreateFileW"])?
+                    assert ca.status == .Code(0) && ca.stderr.is_empty()
+                    let caj = std.json.Cursor.new(ca.stdout)
+                    assert caj.field("abi")?.as_str()? == "ms_x64"
+                    let arg0 = caj.field("items")?.index(0)?.field("args")?.index(0)?
+                    assert arg0.field("register")?.as_str()? == "rcx"
+                    assert arg0.field("kind")?.as_str()? == "constant"
+                    assert arg0.field("value")?.as_u64()? == 4660
+                    let arg1 = caj.field("items")?.index(0)?.field("args")?.index(1)?
+                    assert arg1.field("register")?.as_str()? == "rdx"
+                    assert arg1.field("kind")?.as_str()? == "string"
+                    assert arg1.field("string")?.as_str()? == "win-string"
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+
 @tag("integration")
 test "PE emulation covers Win64 ABI, synthetic runtime, imports and limits" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -5661,6 +6011,7 @@ msect = struct.pack('<16s16sQQIIIIIIII', b'__text', b'__TEXT', 0x100000000, 1, 3
         assert matched
     }
 }
+
 
 @tag("integration")
 test "PE Win64 Windows decompiler prototypes wide strings IAT and uncertainty metadata" {

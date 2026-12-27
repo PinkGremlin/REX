@@ -28,22 +28,24 @@ priv fn push_true_field(mut out: std.bytes.Bytes, name: str, value: bool) {
 // Direct-scan rows start from raw printable bytes; escaping happens in place
 // without constructing an intermediate StringRow or validating UTF-8 again.
 priv fn append_string_row(mut out: std.bytes.Bytes, first: bool, offset: u64, length: u64,
-                         text: [u8], preview_truncated: bool, before: bool, after: bool) {
+                         text: [u8], preview_truncated: bool, before: bool, after: bool,
+                         encoding: str) {
     if !first { out.push_byte(',') }
     out.push_str("{\"file_offset\":")
     push_hex_digits(mut out, offset)
+    out.push_str(",\"encoding\":")
+    push_quoted(mut out, encoding)
+    out.push_str(",\"length\":")
+    out.push_u64(length)
     out.push_str(",\"text\":")
     push_quoted_bytes(mut out, text)
-    if preview_truncated {
-        out.push_str(",\"length\":")
-        out.push_u64(length)
-    }
+    out.push_str(",\"preview\":")
+    push_quoted_bytes(mut out, text)
     push_true_field(mut out, "preview_truncated", preview_truncated)
     push_true_field(mut out, "continues_before", before)
     push_true_field(mut out, "continues_after", after)
     out.push_byte('}')
 }
-
 priv fn push_quoted_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
     out.push_byte('"')
     let start: u64 = 0
@@ -146,6 +148,14 @@ pub fn encode_rejected(error: Rejected) -> str {
     push_quoted(mut out, error.code)
     out.push_str(",\"message\":")
     push_quoted(mut out, error.message)
+    if !error.hint.is_empty() {
+        out.push_str(",\"hint\":")
+        push_quoted(mut out, error.hint)
+    }
+    if !error.accepted.is_empty() {
+        out.push_str(",\"accepted\":")
+        push_quoted(mut out, error.accepted)
+    }
     out.push_str(",\"status\":\"rejected\",\"partial\":true,\"partial_reasons\":[{\"reason\":")
     push_quoted(mut out, error.code)
     out.push_str(",\"at\":\"query\"}],\"provenance\":{\"engine\":\"rex\",\"version\":\"0.2.0\",\"mode\":\"static_readonly\"}")
@@ -292,12 +302,22 @@ priv fn write_symbol(mut out: std.bytes.Bytes, row: SymbolRow) {
 priv fn write_string(mut out: std.bytes.Bytes, row: StringRow) {
     out.push_str("{\"file_offset\":")
     push_hex_digits(mut out, row.file_offset)
+    if row.va is .Some(va) {
+        out.push_str(",\"va\":")
+        push_hex_digits(mut out, va)
+    }
+    if !row.section.is_empty() {
+        out.push_str(",\"section\":")
+        push_quoted(mut out, row.section)
+    }
+    out.push_str(",\"encoding\":")
+    push_quoted(mut out, row.encoding)
+    out.push_str(",\"length\":")
+    out.push_u64(row.length)
     out.push_str(",\"text\":")
     push_scanned_quoted(mut out, row.text)
-    if row.preview_truncated {
-        out.push_str(",\"length\":")
-        out.push_u64(row.length)
-    }
+    out.push_str(",\"preview\":")
+    push_scanned_quoted(mut out, row.preview)
     push_true_field(mut out, "preview_truncated", row.preview_truncated)
     push_true_field(mut out, "continues_before", row.continues_before)
     push_true_field(mut out, "continues_after", row.continues_after)

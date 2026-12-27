@@ -14,10 +14,10 @@ priv fn analysis_error(rc: i32) -> Rejected {
     if rc == -4 { return Rejected { code: "not_elf", message: "ELF magic bytes are missing" } }
     if rc == -5 { return Rejected { code: "unsupported_elf", message: "expected little-endian x86-64 ELF" } }
     if rc == -6 { return Rejected { code: "invalid_header", message: "unexpected ELF version or header size" } }
-    if rc == -7 { return Rejected { code: "invalid_query", message: "invalid analysis query arguments" } }
+    if rc == -7 { return Rejected { code: "invalid_query", message: "invalid analysis query arguments", hint: "check query arguments or run rex --help / tools/list for accepted values" } }
     if rc == -8 { return Rejected { code: "invalid_cursor", message: "analysis cursor is outside the result" } }
     if rc == -9 { return Rejected { code: "analysis_failed", message: "analysis output exceeded its buffer" } }
-    if rc == -10 { return Rejected { code: "invalid_query", message: "unsupported analysis query" } }
+    if rc == -10 { return Rejected { code: "invalid_query", message: "unsupported analysis query", hint: "use an accepted read-only query operation or tools/list" } }
     if rc == -11 { return Rejected { code: "not_found", message: "requested analysis target was not found" } }
     if rc == -12 { return Rejected { code: "unmapped", message: "address is not mapped by any PT_LOAD segment" } }
     if rc == -13 { return Rejected { code: "zero_fill", message: "address is in a zero-fill region" } }

@@ -40,6 +40,8 @@ typedef struct {
     uint8_t kind;
     const uint8_t *name;
     size_t name_len;
+    const uint8_t *library;
+    size_t library_len;
 } TargetInfo;
 
 static const char *target_kind_str(uint8_t kind)
@@ -140,6 +142,17 @@ static void classify_target_va(uint64_t va, TargetInfo *ti)
     ti->kind = TGT_UNKNOWN;
     if (!va)
         return;
+    if (!is_exec_va(va)) {
+        const RexImportSlot *imp = import_find_slot(va);
+        if (imp) {
+            ti->kind = TGT_IMPORT;
+            ti->name = imp->name;
+            ti->name_len = imp->name_len;
+            ti->library = imp->library;
+            ti->library_len = imp->library_len;
+            return;
+        }
+    }
     if (is_exec_va(va)) {
         RexFunc ff;
         if (fast_resolve_func(va, &ff, 0) && ff.addr == va) {
@@ -367,6 +380,8 @@ static void emit_ref_row(Buf *out, uint64_t insn_va, const char *mn, size_t mn_l
     buf_json_cstr(out, tk, strlen(tk));
     if (ti->name && ti->name_len)
         buf_str_field(out, "target_name", ti->name, ti->name_len, &rf);
+    if (ti->library && ti->library_len)
+        buf_str_field(out, "target_library", ti->library, ti->library_len, &rf);
     if (have_ff && ff->addr) {
         buf_hex_field(out, "function", ff->addr, &rf);
         buf_key(out, "function_name", &rf);
@@ -823,6 +838,7 @@ static int xref_raw_function_maybe(const RexFunc *f, uint64_t target,
 }
 
 static int xref_hit_from_cfg(CFG *cfg, const RexFunc *f, uint64_t target,
+                             uint64_t alias_target,
                              const TargetInfo *tinfo, uint64_t global_va_limit,
                              XrefHit **hits_out, size_t *nhits_out)
 {
@@ -873,7 +889,8 @@ static int xref_hit_from_cfg(CFG *cfg, const RexFunc *f, uint64_t target,
             continue;
         const cs_insn *ci = G.cfg_insn;
         uint8_t op_kind = 0;
-        if (!ref_kind_for_insn(ci, target, &op_kind))
+        if (!ref_kind_for_insn(ci, target, &op_kind)
+            && !(alias_target && ref_kind_for_insn(ci, alias_target, &op_kind)))
             continue;
         int is_switch_site = 0;
         for (size_t hi = 0; hi < nhits; ++hi)
@@ -1043,7 +1060,66 @@ static void emit_cached_refs_items(RefGraphView *gv, Buf *out,
     *rows_out = rows;
 }
 
-static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t limit)
+static int find_va_by_symbol_name(const uint8_t *name, size_t name_len,
+                                  int ignore_case, uint64_t *va_out)
+{
+    if (!name || !name_len)
+        return 0;
+    load_sections();
+    if (G.sec_valid && G.secs) {
+        uint32_t syment = elf_sym_entsize();
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t si = 0; si < G.shnum; ++si) {
+                const RexSec *ss = &G.secs[si];
+                if (ss->type != 2 && ss->type != 11)
+                    continue;
+                if (ss->entsize != syment || ss->off > G.size
+                    || ss->size > G.size - ss->off)
+                    continue;
+                const RexSec *strsec = section_by_index(ss->link);
+                if (!strsec || strsec->type != 3 || strsec->off > G.size
+                    || strsec->size > G.size - strsec->off)
+                    continue;
+                uint64_t count = ss->size / syment;
+                if (count > 131072) count = 131072;
+                const uint8_t *tab = G.map + ss->off;
+                const uint8_t *str = G.map + strsec->off;
+                for (uint64_t i = 0; i < count; ++i) {
+                    const uint8_t *p = tab + i * syment;
+                    uint16_t shndx = rex_rd16(p + 6);
+                    if (shndx == 0)
+                        continue;
+                    const uint8_t *nm = NULL;
+                    size_t nl = 0;
+                    str_at(str, (size_t)strsec->size, rex_rd32(p), &nm, &nl);
+                    if (!nl || !imp_name_eq(nm, nl, name, name_len,
+                                            pass == 1 || ignore_case))
+                        continue;
+                    uint64_t eff = symbol_value_va(shndx, elf_sym_value(p));
+                    if (eff) {
+                        *va_out = eff;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    if (G.image_format == IMAGE_FMT_PE || G.image_format == IMAGE_FMT_MACHO) {
+        pe_build_exports();
+        for (size_t i = 0; i < G.npe_exports; ++i) {
+            const RexPeSym *s2 = &G.pe_exports[i];
+            if (imp_name_eq(s2->name, s2->name_len, name, name_len, ignore_case)) {
+                *va_out = s2->va;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor,
+                           uint64_t limit, const uint8_t *name,
+                           size_t name_len)
 {
     if (limit == 0 || limit > AN_MAX_XREFS)
         return AN_ERR_ARGS;
@@ -1051,12 +1127,26 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         return AN_ERR_OOM;
     load_phdrs();
     ensure_funcs_loaded();
+    if (!target && name_len > 0) {
+        const RexImportSlot *imp = NULL;
+        if (!resolve_named_target(name, name_len, &target, &imp, NULL, NULL)) {
+            if (!find_va_by_symbol_name(name, name_len, 0, &target)
+                && !find_va_by_symbol_name(name, name_len, 1, &target))
+                return AN_ERR_NOT_FOUND;
+        }
+    }
     if (!xref_functions_cover_exec())
         ensure_functions_expanded();
     TargetInfo tinfo;
     classify_target_va(target, &tinfo);
+    uint64_t alias_target = 0;
+    if (tinfo.kind == TGT_IMPORT) {
+        const RexImportSlot *timp = import_find_slot(target);
+        if (timp && timp->has_stub)
+            alias_target = timp->stub;
+    }
     RefGraphView gv;
-    int cache_ok = graph_view_open(&gv);
+    int cache_ok = alias_target ? 0 : graph_view_open(&gv);
     int target_is_vmethod = 0;
     if (!cache_ok && (tinfo.kind == TGT_FUNCTION || tinfo.kind == TGT_CODE)
         && tinfo.name && tinfo.name_len >= 2
@@ -1084,6 +1174,10 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
     if (tinfo.name && tinfo.name_len) {
         buf_lit(out, ",\"target_name\":");
         buf_json_str(out, tinfo.name, tinfo.name_len);
+    }
+    if (tinfo.library && tinfo.library_len) {
+        buf_lit(out, ",\"target_library\":");
+        buf_json_str(out, tinfo.library, tinfo.library_len);
     }
     char cache_path[4096];
     graph_cache_current_path(cache_path, sizeof cache_path);
@@ -1119,6 +1213,13 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         int need_switch = 0, need_vcall = 0;
         int maybe = xref_raw_function_maybe(f, target, tinfo.kind, &need_switch,
                                             &need_vcall);
+        if (!maybe && alias_target) {
+            int ns2 = 0, nv2 = 0;
+            maybe = xref_raw_function_maybe(f, alias_target, tinfo.kind,
+                                            &ns2, &nv2);
+            if (ns2) need_switch = 1;
+            if (nv2) need_vcall = 1;
+        }
         if (!maybe && !need_switch && !(target_is_vmethod && need_vcall))
             continue;
         uint64_t fsz = f->end - f->addr;
@@ -1134,7 +1235,8 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
         }
         XrefHit *hits = NULL;
         size_t nhits = 0;
-        xref_hit_from_cfg(&cfg, f, target, &tinfo, global_va_limit, &hits, &nhits);
+        xref_hit_from_cfg(&cfg, f, target, alias_target, &tinfo,
+                          global_va_limit, &hits, &nhits);
         if (target_is_vmethod && need_vcall) {
             VCallResult vc;
             if (analysis_resolve_indirect_calls(&cfg, f->addr, &vc) == AN_OK) {

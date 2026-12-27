@@ -288,10 +288,18 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     }
     int raw_ok = (op_len == 8 && memcmp(op, "wstrings", 8) == 0)
         || (op_len == 2 && memcmp(op, "ar", 2) == 0)
-        || (op_len == 6 && memcmp(op, "search", 6) == 0 && (a == 0 || a == 2));
+        || (op_len == 6 && memcmp(op, "search", 6) == 0 && a == 2);
+    int try_image_raw = (op_len == 6 && memcmp(op, "search", 6) == 0 && a == 0)
+        || (op_len == 11 && memcmp(op, "find-string", 11) == 0);
     int fmt_op = fmtq_op_handled(op, op_len);
-    int rc = raw_ok ? analysis_open_mode(path, path_len, 0)
-                    : analysis_open(path, path_len);
+    int rc;
+    if (raw_ok)
+        rc = analysis_open_mode(path, path_len, 0);
+    else {
+        rc = analysis_open(path, path_len);
+        if (rc != AN_OK && try_image_raw)
+            rc = analysis_open_mode(path, path_len, 0);
+    }
     if (rc != AN_OK) {
         if (fmt_op && (rc == AN_ERR_UNSUPPORTED_FORMAT || rc == AN_ERR_FORMAT)
             && fmtq_path_is_pe_macho(path, path_len)) {
@@ -507,8 +515,44 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
+    if (op_len == 16 && memcmp(op, "search-constants", 16) == 0) {
+        rc = emit_search_constants_query(&g_out, a, b, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 19 && memcmp(op, "search-instructions", 19) == 0) {
+        rc = emit_search_instructions_query(&g_out, a, b, name, name_len,
+                                            c != 0);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 11 && memcmp(op, "find-string", 11) == 0) {
+        rc = emit_find_string_query(&g_out, a, b, name, name_len, c != 0);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 11 && memcmp(op, "caller-args", 11) == 0) {
+        rc = emit_caller_args_query(&g_out, a, b, c ? c : 32, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 13
+        && (memcmp(op, "find-function", 13) == 0
+            || memcmp(op, "lookup-symbol", 13) == 0)) {
+        int ic = (c & 1) != 0;
+        int kf = (int)((c >> 1) & 3);
+        rc = emit_find_function_query(&g_out, a, b, name, name_len, ic, kf);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
     if (op_len == 5 && memcmp(op, "funcs", 5) == 0) {
-        rc = emit_funcs_query(&g_out, a, b ? b : 64, name, name_len, c != 0);
+        rc = emit_funcs_query(&g_out, a, b ? b : 64, name, name_len,
+                              (c & 1) != 0, (c & 2) != 0, (c & 4) != 0);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);
@@ -536,14 +580,14 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 7 && memcmp(op, "callers", 7) == 0) {
-        rc = emit_callers_query(&g_out, a, b, c ? c : 64);
+        rc = emit_callers_query(&g_out, a, b, c ? c : 64, name, name_len);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 4 && memcmp(op, "refs", 4) == 0) {
-        rc = emit_refs_query(&g_out, a, b, c ? c : 64);
+        rc = emit_refs_query(&g_out, a, b, c ? c : 64, name, name_len);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

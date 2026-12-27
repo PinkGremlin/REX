@@ -1,5 +1,3 @@
-}
-
 typedef struct {
     const uint8_t *name;
     size_t name_len;
