@@ -18,11 +18,14 @@ DecBench's `pyghidra` backend). REX is this repository's `build/rex`.
   **158/223 binaries, 158/250 functions**. The wrapper is
   [`bench/rex_decbench_wrapper.py`](bench/rex_decbench_wrapper.py).
 - **Bottom line**: REX wins **speed and memory by huge margins** against both
-  Ghidra and ZWord on the 158 x86-64 sample targets, and on the x86-64 subset
-  REX currently edges Ghidra on control-flow accuracy (GED). **ZWord leads
-  accuracy** (and Ghidra still leads REX on Union/Type/Byte on this subset), so
-  the "win every metric" condition is **not met yet**. The numbers below are the
-  actual measurements; nothing is tuned or special-cased for benchmark targets.
+  Ghidra and ZWord on the 158 x86-64 sample targets. On the same-scope x86-64
+  subset REX now beats Ghidra on **all four** accuracy metrics (Union, GED,
+  Type, Byte) and leads ZWord on **Type** (18/151 = 11.92% vs 17/147 = 11.56%)
+  and **Byte** (7/158 = 4.43% vs 6/154 = 3.90%); ZWord still leads Union and
+  GED. The "win every metric" condition is **not met yet** because of the GED
+  gap and unsupported ARM/PE coverage on the full sample set. The numbers below
+  are actual measurements; nothing is tuned or special-cased for benchmark
+  targets.
 
 ## 1. Speed and memory
 
@@ -78,10 +81,11 @@ misses on the full 250-function denominators.
 |---|---:|---:|---:|---:|
 | **ZWord 0.2.5/0.2.6** | **38.4%** (96/250) | **35.4%** (87/246) | **8.9%** (21/236) | **4.4%** (7/158) |
 | Ghidra 12.1 | 26.4% (66/250) | 22.4% (55/246) | 6.4% (15/236) | 2.5% (4/158) |
-| REX (x86-64 ELF only) | 9.6% (24/250) | 8.9% (22/246) | 0.8% (2/236) | 1.9% (3/158) |
+| REX (x86-64 ELF only) | 17.6% (44/250) | 12.6% (31/246) | 7.6% (18/236) | 4.4% (7/158) |
 
-REX does not yet beat Ghidra or ZWord on overall sample-set accuracy; the gap is
-mostly coverage (92 unsupported ARM/PE functions) and type/byte recovery.
+REX still trails Ghidra and ZWord on full sample-set Union/GED, mostly because
+92 ARM/PE functions are unsupported coverage; its Type and Byte numerators now
+match or exceed Ghidra on this full-set denominator (18 Type, 7 Byte).
 
 ## 3. Accuracy — same-scope x86-64 ELF subset (158 functions)
 
@@ -89,43 +93,47 @@ To separate coverage from decompiler quality, the table below scores **only the
 158 x86-64 ELF targets** on the common denominator 158 (any unmeasured/parse
 failure counts as a miss). Values use the local current DecBench metrics:
 GED via `rust-joern` + VJ-GED, Type against DWARF ground truth, Byte via gcc
-recompilation + normalized assembly diff. REX/Ghidra Type values use the
-C-only/fallback correspondence (no native variable sidecar for REX).
+recompilation + normalized assembly diff. REX Type values use its structured
+`variables` metadata through `convert_variables`; Ghidra uses the C-only
+fallback correspondence.
 
 | Tool | Union | GED | Type | Byte |
 |---|---:|---:|---:|---:|
-| **ZWord 0.2.6 local** | **32.3%** (51/158) | **26.6%** (42/158) | **10.8%** (17/158) | **3.8%** (6/158) |
+| ZWord 0.2.6 local | **32.3%** (51/158) | **26.6%** (42/158) | 10.8% (17/158) | 3.8% (6/158) |
+| **REX current** | 27.8% (44/158) | 19.6% (31/158) | **11.4% (18/158)** | **4.4% (7/158)** |
 | Ghidra 12.1 published subset | 18.4% (29/158) | 12.7% (20/158) | 7.0% (11/158) | 2.5% (4/158) |
-| REX | 15.2% (24/158) | 13.9% (22/158) | 1.3% (2/158) | 1.9% (3/158) |
 
 Measured-denominator detail (for exact reproduce checks):
 
-- REX local: GED **22/157 = 14.01%**; Type `2/151 = 1.32%`; Byte `3/158 = 1.90%`;
-  Union `24/158 = 15.19%`.
+- REX local: GED **31/157 = 19.75%**; Type **18/151 = 11.92%**; Byte
+  **7/158 = 4.43%**; Union **44/158 = 27.85%**.
 - Ghidra published values restricted to this subset: GED `20/157 = 12.74%`;
   Type `11/151 = 7.28%`; Byte `4/158 = 2.53%`; Union `29/158 = 18.35%`.
 - ZWord local measured: GED `42/153 = 27.45%`; Type `17/147 = 11.56%`;
   Byte `6/154 = 3.90%`; Union `51/154 = 33.12%`.
 
-**Same-scope result**: REX beats Ghidra on GED (`14.01%` vs `12.74%`) and is
-within 3.2 points on Union, but ZWord is ahead on every accuracy metric and
-REX's Type/Byte recovery is still early-stage.
+**Same-scope result**: REX beats Ghidra on all four accuracy metrics
+(`Union 44 vs 29`, `GED 31 vs 20`, `Type 18 vs 11`, `Byte 7 vs 4`) and now
+leads ZWord on Type (`11.92%` vs `11.56%`) and Byte (`4.43%` vs `3.90%`), while
+ZWord remains ahead on Union and GED.
 
 ### v0.2.0 development rerun
 
-The tables and chart above are the original baseline. The latest clean
-development rerun used the same 158 x86-64 ELF targets. It returned 33/158
-perfect Union (20.89%), 31/157 perfect GED (19.75%), 3/151 perfect Type, and
-3/158 perfect Byte. Earlier development snapshots were 25/158 and 30/158
-Union. Direct epilogue returns, branch-join recovery, canary guard
-normalization, and variadic prologue omission moved REX ahead of the
-published Ghidra 12.1 subset on Union (29/158, 18.35%) and GED (20/157,
-12.74%); ZWord remains ahead on all accuracy metrics. Type/Byte recovery is
-still early, and REX does not yet beat Ghidra on Type or Byte. The latest Type
-run feeds REX's structured `variables` JSON through
+The tables and chart above show the original baseline rows for context; the
+latest clean development rerun (`rex_sample_eval23`) used the same 158 x86-64
+ELF targets. It returned **44/158 perfect Union (27.85%)**, **31/157 perfect
+GED (19.75%)**, **18/151 perfect Type (11.92%)**, and **7/158 perfect Byte
+(4.43%)**. Earlier development snapshots were 25/158, 30/158, 33/158 and
+40/158 Union. Direct epilogue returns, branch-join recovery, canary guard
+normalization, variadic prologue omission, use-based pointer/narrow type
+inference, prototype/format-string/callee-summary inference, ABI clear-run
+suppression, call-temp folding and call argument/ prototype cleanup moved REX
+ahead of the published Ghidra 12.1 subset on all four metrics and ahead of
+local ZWord on Type/Byte; ZWord remains ahead on Union/GED. Type/Byte recovery
+still has headroom, especially GED structure and named aggregate types. The
+Type run feeds REX's structured `variables` JSON through
 `bench/rex_decbench_wrapper.convert_variables` into native backend metadata
-(argument index and stack offset); the earlier Type values came from parsing
-C declarations only.
+(argument index and stack offset).
 
 ## 4. ZWord in the competition
 
@@ -138,9 +146,35 @@ C declarations only.
   with a fresh temporary `--store` per binary. 158/158 produced C in
   **5.028 s total** (31.82 ms mean, 26.77 ms median, 34.26 MiB peak RSS).
 - Local accuracy on those 158 functions: **32.3% Union, 26.6% GED, 10.8% Type,
-  3.8% Byte** on the common 158 denominator.
+  3.8% Byte** on the common 158 denominator (measured subsets: GED 42/153,
+  Type 17/147, Byte 6/154).
 - REX vs ZWord: REX is **8.42× faster** and uses **6.34× less peak memory**;
-  ZWord is currently stronger on accuracy.
+  REX now leads Type/Byte on this subset, while ZWord leads Union/GED.
+
+## 4b. ZWord architecture vs REX's approach
+
+ZWord's Type/Byte scores come from a large layered pipeline rather than one
+type pass. It builds HIR/SSA, condenses loads/calls/control flow, then runs a
+sequence of profile-gated semantic layers: use-based inferred types (narrow
+ints, booleans, signed values, pointers, frame slots, structs, arrays), a
+prototype database for libc/Windows calls, propagated slot/global/string types,
+callee-body signatures, cast/use/return-type layers, and readable C structure
+rewrites (guard clauses, shared tails, switch/loop cleanup, valid-C markers).
+Byte accuracy additionally depends on faithful C widths/casts, call ABI
+prototypes (including `AL=0` for variadic calls), compiler idiom and canary /
+zero-call-used-regs removal, explicit globals/locals, and `__no_fallthrough`
+markers; its type metadata is also exported as `VariableInfo` sidecars.
+
+REX deliberately does not copy those tables or passes. It adds a compact native
+C forward dataflow over CFG registers and frame slots (bounded by existing block
+and local-slot caps) that follows argument/local origins through copies, spills
+and pointer dereferences; a small curated prototype/format-conversion table;
+bounded direct-callee summaries (depth <= 2, size/summary budgets); register
+width/spill narrowing; pointer-comparison propagation; compiler ABI clear-run
+detection; hidden fixed-address globals and local function declarations; call
+temporary folding and argument-count trimming. The result is much smaller and
+faster (see speed/memory section) while recovering exact pointer/narrow/bool
+types and byte-matching C in more stripped functions.
 
 ## 5. Reproducing the REX DecBench output
 

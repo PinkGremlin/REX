@@ -56,7 +56,7 @@ never executes the input.
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`), persistent cross-binary BSim fingerprint DBs (`bsim build`/`bsim`, `similar --db`), and FLIRT-style signatures (`sig`) with 8192-byte full-length wildcard patterns, length ranges, CRC32/tail checks, arbitrary `??` patterns, and both REXSIG3 text and native REXSIGB1 binary databases |
 | IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
-| Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with bounded value/expression recovery (args, stack slots, fields, derefs, arithmetic, scalar SSE/floating point, division/bit ops, call args/results), materialized multi-write locals, direct epilogue returns and branch-join values, structured `variables` metadata (`arg_index`, `stack_offset`, type/size), DWARF names/types, stripped-signature argument inference, per-line VA provenance, paged/resumable output, bulk `decompile_all`, string/immediate annotations and return casts. DecBench comparison and wrapper: [`DecBench.md`](DecBench.md), `bench/rex_decbench_wrapper.py` |
+| Pseudocode | Structured heuristic C-like decompilation (`if`/`else`, `while`/`break`/`continue`, `switch`, annotated shared-goto fallbacks) with bounded value/expression recovery (args, stack slots, fields, derefs, arithmetic, scalar SSE/floating point, division/bit ops, call args/results), call-temp folding into calls, argument-count trimming, forwarded parameter and variadic-format inference, materialized multi-write locals, direct epilogue returns and branch-join values, structured `variables` metadata (`arg_index`, `stack_offset`, type/size), use-based pointer/narrow/bool type inference (prototype, format-string, frame-slot alias and bounded direct-callee summaries), DWARF names/types, compiler ABI clear-run suppression, hidden extern globals and local-call prototypes, per-line VA provenance, paged/resumable output, bulk `decompile_all`, string/immediate annotations and return casts. DecBench comparison and wrapper: [`DecBench.md`](DecBench.md), `bench/rex_decbench_wrapper.py` |
 | Agent interface | One binary serving both a CLI and a stdio MCP server |
 | Fast build | Statically linked executable with vendored Capstone archive |
 
@@ -471,7 +471,7 @@ tests:
 blood test --engine native
 ```
 
-`src/tests/elf_tests.blood` contains 38 native tests covering malformed and
+`src/tests/elf_tests.blood` contains 56 native tests covering malformed and
 truncated inputs, mapping boundaries, overlapping segments, disassembly stop
 reasons, symbol-table origins, string window crossings, compact output parity,
 xref operand kinds, static ELF queries, switch jump-table recovery and
@@ -479,7 +479,7 @@ pseudocode, DWARF line/type/variable/inline metadata, external `.gnu_debuglink`
 lookup, type-aware decompilation and stack locals, static pointer data
 references, UTF-16LE strings, C++/legacy Rust/Rust v0/Go demangling,
 RTTI/vtables (including stripped relocation recovery), exact masked signature
-make/match, DWARF location lists and `inline` frame/variable reconstruction,
+make/match, decompiler use-type/prototype/ABI-clear recovery, DWARF location lists and `inline` frame/variable reconstruction,
 Go build metadata summaries, stripped coverage analysis, CFG-aware typed
 references and switch-table detection, persistent reference-graph cache,
 BSim-style function similarity, wildcard signature matching, shared-library

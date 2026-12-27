@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Decompiler use-based type and ABI cleanup: bounded CFG origin/type dataflow
+  with frame-slot aliasing, small libc prototype and format-string conversion
+  inference, direct-callee summaries (depth<=2, bounded size/budget), pointer
+  comparison propagation, spill-width narrowing, compiler `-fzero-call-used-regs`
+  epilogue suppression with void-return detection, hidden extern globals,
+  local function designators/prototypes, call-temp folding into calls, returned
+  argument-count trimming, and forwarded parameter inference. Decompile JSON
+  `variables` now reports inferred pointer/bool/narrow types for parameters and
+  all recovered frame slots (when no DWARF subprogram names exist); regression
+  coverage includes use types, tail-call declarations and ABI clear runs.
 - Format detection and bounded metadata readers for PE32/PE32+, thin/fat
   Mach-O, APK/ZIP/JAR, DEX, Java class and WebAssembly, with matching CLI
   and MCP queries. The metadata readers do not lift bytecode. ZIP/APK directory
