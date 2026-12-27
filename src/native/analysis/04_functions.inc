@@ -1,5 +1,21 @@
 /* Function table                                                            */
 
+static uint64_t symbol_value_va(uint16_t shndx, uint64_t raw)
+{
+    if (G.e_type == 1) {
+        load_sections();
+        if (!G.sec_valid || !G.secs || shndx == 0 || shndx >= G.shnum)
+            return 0;
+        const RexSec *sc = &G.secs[shndx];
+        if (!(sc->flags & 2))
+            return 0;
+        if (raw > UINT64_MAX - sc->addr)
+            return 0;
+        return sc->addr + raw;
+    }
+    return raw;
+}
+
 static int is_exec_va(uint64_t va)
 {
     if (!G.ph_loaded)
@@ -96,16 +112,19 @@ static void collect_symbol_functions(RexFunc **arr, size_t *n, size_t *cap)
             uint8_t ty = sym.info & 15;
             if (ty != 2 && ty != 10)
                 continue;
-            if (sym.shndx == 0 || sym.value == 0)
+            if (sym.shndx == 0 || (sym.value == 0 && G.e_type != 1))
+                continue;
+            uint64_t eff = symbol_value_va(sym.shndx, sym.value);
+            if (!eff)
                 continue;
             const uint8_t *nm = NULL;
             size_t nl = 0;
             str_at(strtab, (size_t)strsec->size, sym.name_off, &nm, &nl);
             if (nl == 0)
                 continue;
-            uint64_t end = sym.size > 0 && sym.size < UINT64_MAX - sym.value
-                         ? sym.value + sym.size : 0;
-            func_add(arr, n, cap, sym.value, end, nm, nl, FUNC_SRC_SYMBOL,
+            uint64_t end = sym.size > 0 && sym.size < UINT64_MAX - eff
+                         ? eff + sym.size : 0;
+            func_add(arr, n, cap, eff, end, nm, nl, FUNC_SRC_SYMBOL,
                      sym.info >> 4, ty);
         }
     }
@@ -209,9 +228,9 @@ static void ensure_funcs_loaded(void)
     }
     if (G.e_entry)
         func_add(&arr, &n, &cap, G.e_entry, 0, NULL, 0, FUNC_SRC_ENTRY, 0, 0);
-    const RexSec *ia = find_section_name(".init_array");
+    const RexSec *ia = G.e_type == 1 ? NULL : find_section_name(".init_array");
     if (ia) collect_array_functions(&arr, &n, &cap, ia->addr, ia->size, FUNC_SRC_INIT_ARRAY);
-    const RexSec *fa = find_section_name(".fini_array");
+    const RexSec *fa = G.e_type == 1 ? NULL : find_section_name(".fini_array");
     if (fa) collect_array_functions(&arr, &n, &cap, fa->addr, fa->size, FUNC_SRC_INIT_ARRAY);
     if (G.dyn.loaded) {
         collect_array_functions(&arr, &n, &cap, G.dyn.init_array,
@@ -333,13 +352,15 @@ static int symbol_name_for_va(uint64_t va, const uint8_t **name, size_t *len,
         const uint8_t *tab = G.map + ss->off;
         for (uint64_t i = 0; i < count; ++i) {
             const uint8_t *p = tab + i * 24;
-            if (rex_rd64(p + 8) != va)
+            uint16_t shndx = rex_rd16(p + 6);
+            uint64_t eff = symbol_value_va(shndx, rex_rd64(p + 8));
+            if (eff != va)
                 continue;
             uint8_t info = p[4];
             uint8_t ty = info & 15;
             if (ty != 2 && ty != 10)
                 continue;
-            if (rex_rd16(p + 6) == 0)
+            if (shndx == 0)
                 continue;
             uint32_t name_off = rex_rd32(p);
             const uint8_t *nm = NULL;
@@ -431,9 +452,9 @@ static int symbol_containing_va(uint64_t va, uint64_t *start, uint64_t *end,
             uint16_t shndx = rex_rd16(p + 6);
             if (shndx == 0)
                 continue;
-            uint64_t val = rex_rd64(p + 8);
+            uint64_t val = symbol_value_va(shndx, rex_rd64(p + 8));
             uint64_t sz = rex_rd64(p + 16);
-            if (sz == 0 || va < val || va - val >= sz)
+            if (!val || sz == 0 || va < val || va - val >= sz)
                 continue;
             const uint8_t *nm = NULL;
             size_t nl = 0;
@@ -971,6 +992,74 @@ static int x86_direct_call_target(const cs_insn *ci, uint64_t *target)
     return 1;
 }
 
+typedef struct {
+    const uint8_t *code;
+    size_t len;
+    uint64_t addr;
+    AnalyzeStats *stats;
+    uint64_t *targets;
+    size_t ntargets, captargets;
+    int collect;
+} LinearTask;
+
+/* Worker using local cs_insn allocation to avoid shared global handles. */
+static void linear_task_scan(LinearTask *t)
+{
+    csh h = 0;
+    if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK) {
+        t->stats->decoder_error = 1;
+        return;
+    }
+    cs_option(h, CS_OPT_SYNTAX, CS_OPT_SYNTAX_INTEL);
+    cs_insn *insn = cs_malloc(h);
+    if (!insn) { cs_close(&h); t->stats->decoder_error = 1; return; }
+    const uint8_t *ptr = t->code;
+    size_t left = t->len;
+    uint64_t addr = t->addr;
+    while (left > 0) {
+        if (analysis_time_exceeded()) { t->stats->scan_limited = 1; break; }
+        uint64_t before_left = left;
+        if (!cs_disasm_iter(h, &ptr, &left, &addr, insn)) {
+            if (cs_errno(h) != CS_ERR_OK) t->stats->decoder_error = 1;
+            else t->stats->decoder_error = 1;
+            break;
+        }
+        uint64_t used = before_left - left;
+        t->stats->scanned_bytes += used;
+        t->stats->decoded_bytes += used;
+        t->stats->instructions++;
+        if (insn->id == X86_INS_CALL) {
+            uint64_t target = 0;
+            if (x86_direct_call_target(insn, &target)) {
+                t->stats->direct_calls++;
+                if (analyze_is_code_va(target)) {
+                    t->stats->call_targets++;
+                    if (t->collect) {
+                        if (t->ntargets == t->captargets) {
+                            size_t nc = t->captargets ? t->captargets * 2 : 64;
+                            uint64_t *na = realloc(t->targets, nc * sizeof *na);
+                            if (!na) break;
+                            t->targets = na;
+                            t->captargets = nc;
+                        }
+                        t->targets[t->ntargets++] = target;
+                    }
+                }
+            } else {
+                t->stats->indirect_calls++;
+            }
+        }
+    }
+    cs_free(insn, 1);
+    cs_close(&h);
+}
+
+static void *linear_thread_main(void *arg)
+{
+    linear_task_scan((LinearTask *)arg);
+    return NULL;
+}
+
 static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap,
                                            int add_funcs, AnalyzeStats *stats)
 {
@@ -993,6 +1082,70 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
     if (collect_starts)
         G.call_starts_loaded = 1;
     const uint64_t budget = 16ull * 1024 * 1024;
+    if (g_threads > 1 && G.shnum > 1) {
+        LinearTask tasks[16];
+        size_t ntasks = 0;
+        uint64_t assigned = 0;
+        uint64_t total_exec = 0;
+        for (size_t si = 0; si < G.shnum; ++si) {
+            const RexSec *sec = &G.secs[si];
+            if (!(sec->flags & 4) || !(sec->flags & 2) || sec->type == 8
+                || sec->size == 0 || sec->off > G.size || sec->size > G.size - sec->off)
+                continue;
+            total_exec += sec->size;
+            if (assigned >= budget) break;
+            if (ntasks >= 16) break;
+            uint64_t avail = sec->size;
+            if (avail > budget - assigned) avail = budget - assigned;
+            stats->exec_sections++;
+            stats->exec_bytes += sec->size;
+            LinearTask *t = &tasks[ntasks];
+            memset(t, 0, sizeof *t);
+            t->code = G.map + sec->off;
+            t->len = (size_t)avail;
+            t->addr = sec->addr;
+            t->collect = collect_starts;
+            ntasks++;
+            assigned += avail;
+        }
+        if (ntasks >= 2 && total_exec >= 4096) {
+            AnalyzeStats tstats[16];
+            for (size_t i = 0; i < ntasks; ++i) { memset(&tstats[i], 0, sizeof tstats[i]); tasks[i].stats = &tstats[i]; }
+            pthread_t tids[16];
+            int made[16];
+            int want = g_threads < (int)ntasks ? g_threads : (int)ntasks;
+            /* Bounded batches of at most g_threads workers. */
+            for (size_t base = 0; base < ntasks; base += (size_t)want) {
+                size_t end = base + (size_t)want;
+                if (end > ntasks) end = ntasks;
+                for (size_t i = base; i < end; ++i) {
+                    made[i] = pthread_create(&tids[i], NULL, linear_thread_main, &tasks[i]) == 0;
+                }
+                for (size_t i = base; i < end; ++i) {
+                    if (made[i]) pthread_join(tids[i], NULL);
+                    else linear_task_scan(&tasks[i]);
+                }
+            }
+            for (size_t i = 0; i < ntasks; ++i) {
+                stats->scanned_bytes += tstats[i].scanned_bytes;
+                stats->decoded_bytes += tstats[i].decoded_bytes;
+                stats->instructions += tstats[i].instructions;
+                stats->direct_calls += tstats[i].direct_calls;
+                stats->indirect_calls += tstats[i].indirect_calls;
+                stats->call_targets += tstats[i].call_targets;
+                if (tstats[i].scan_limited) stats->scan_limited = 1;
+                if (tstats[i].decoder_error) stats->decoder_error = 1;
+                if (collect_starts) {
+                    for (size_t k = 0; k < tasks[i].ntargets; ++k)
+                        call_starts_add(tasks[i].targets[k]);
+                    free(tasks[i].targets);
+                }
+            }
+            if (collect_starts) call_starts_finish();
+            return;
+        }
+        memset(stats, 0, sizeof *stats);
+    }
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *sec = &G.secs[si];
         if (!(sec->flags & 4) || !(sec->flags & 2))

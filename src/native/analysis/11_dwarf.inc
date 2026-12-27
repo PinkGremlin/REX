@@ -70,11 +70,11 @@ static void dabbrev_free(DAbbrevTable *t)
     memset(t, 0, sizeof *t);
 }
 
-static int dabbrev_parse(uint64_t off, DAbbrevTable *t)
+static int dabbrev_parse(uint64_t off, const char *suffix, DAbbrevTable *t)
 {
     memset(t, 0, sizeof *t);
     DbgBlob sec = {0};
-    if (!dbg_section(".debug_abbrev", &sec) || off >= sec.size)
+    if (!dbg_section_variant(".debug_abbrev", suffix, &sec) || off >= sec.size)
         return 0;
     const uint8_t *p = sec.data + off;
     const uint8_t *end = sec.data + sec.size;
@@ -768,10 +768,10 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
                              const uint8_t *rnglsec, size_t rnglsz,
                              const uint8_t *locsec, size_t locsz,
                              const uint8_t *loclsec, size_t loclsz,
-                             uint64_t debug_info_off)
+                             uint64_t debug_info_off, const char *suffix)
 {
     DAbbrevTable tab;
-    if (!dabbrev_parse(abbrev_off, &tab)) {
+    if (!dabbrev_parse(abbrev_off, suffix, &tab)) {
         dabbrev_free(&tab);
         return;
     }
@@ -823,6 +823,8 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
         DInfoValue ranges_val = {0}, rnglists_base_val = {0};
         DInfoValue loclists_base_val = {0};
         DInfoValue call_file = {0}, call_line = {0}, call_column = {0};
+        DInfoValue dwo_name = {0};
+        int attr_bad = 0;
         int have_byte_size = 0, have_type = 0, have_data_member = 0;
         int have_bit_offset = 0, have_const = 0, have_low_pc = 0, have_high_pc = 0;
         int have_origin = 0, have_location = 0, have_decl_file = 0, have_decl_line = 0;
@@ -832,6 +834,7 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
         for (size_t ai = 0; ai < ab->nattrs; ++ai) {
             DInfoValue v;
             if (!dinfo_read_attr(&ctx, &p, unit_end, &ab->attrs[ai], &v)) {
+                attr_bad = 1;
                 p = unit_end;
                 break;
             }
@@ -867,11 +870,18 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
             case 0x57: call_column = v; have_call_column = 1; break;
             case 0x58: call_file = v; have_call_file = 1; break;
             case 0x59: call_line = v; have_call_line = 1; break;
+            case 0x76: case 0x213: dwo_name = v; break;
             default: break;
             }
         }
-        if (p >= unit_end && first)
+        if (attr_bad)
             break;
+        if (dwo_name.is_str && dwo_name.len && !G.dwo_name[0]) {
+            size_t dl = dwo_name.len < sizeof G.dwo_name - 1
+                ? dwo_name.len : sizeof G.dwo_name - 1;
+            memcpy(G.dwo_name, dwo_name.str, dl);
+            G.dwo_name[dl] = 0;
+        }
         if (first) {
             RexDwarfUnit *u = NULL;
             if (G.ndunits == G.capdunits) {
@@ -1051,24 +1061,29 @@ static void dwarf_parse_unit(const uint8_t *unit, const uint8_t *unit_end,
     dabbrev_free(&tab);
 }
 
-static void ensure_dwarf_loaded(void)
+static void dwarf_load_info_section(const char *suffix, uint64_t base_off)
 {
-    if (G.dwarf_loaded)
-        return;
-    G.dwarf_loaded = 1;
-    G.dwarf_valid = 0;
+    char sname[64];
+    snprintf(sname, sizeof sname, ".debug_info%s", suffix ? suffix : "");
     DbgBlob di = {0}, ss = {0}, lss = {0}, sos = {0}, ads = {0};
     DbgBlob rng = {0}, rngl = {0}, loc = {0}, locl = {0};
-    if (!dbg_section(".debug_info", &di) || di.size == 0)
+    if (!dbg_section_variant(".debug_info", suffix, &di) || di.size == 0)
         return;
-    dbg_section(".debug_str", &ss);
-    dbg_section(".debug_line_str", &lss);
-    dbg_section(".debug_str_offsets", &sos);
-    dbg_section(".debug_addr", &ads);
-    dbg_section(".debug_ranges", &rng);
-    dbg_section(".debug_rnglists", &rngl);
-    dbg_section(".debug_loc", &loc);
-    dbg_section(".debug_loclists", &locl);
+    dbg_section_variant(".debug_str", suffix, &ss);
+    dbg_section_variant(".debug_str_offsets", suffix, &sos);
+    dbg_section_variant(".debug_rnglists", suffix, &rngl);
+    dbg_section_variant(".debug_loclists", suffix, &locl);
+    if (suffix && suffix[0]) {
+        dbg_section(".debug_line_str", &lss);
+        dbg_section(".debug_addr", &ads);
+        dbg_section(".debug_ranges", &rng);
+        dbg_section(".debug_loc", &loc);
+    } else {
+        dbg_section(".debug_line_str", &lss);
+        dbg_section(".debug_addr", &ads);
+        dbg_section(".debug_ranges", &rng);
+        dbg_section(".debug_loc", &loc);
+    }
     const uint8_t *strsec = ss.data, *linesec = lss.data;
     const uint8_t *stroffsec = sos.data, *addrsec = ads.data;
     size_t strsz = ss.size, linesz = lss.size;
@@ -1076,7 +1091,8 @@ static void ensure_dwarf_loaded(void)
     const uint8_t *base = di.data;
     const uint8_t *end = base + di.size;
     const uint8_t *p = base;
-    uint32_t cu_idx = 0;
+    uint64_t info_base_off = base_off ? base_off : di.file_off;
+    uint32_t cu_idx = (uint32_t)G.ndunits;
     while (p + 4 <= end) {
         const uint8_t *unit = p;
         uint64_t len = rex_rd32(p);
@@ -1101,18 +1117,26 @@ static void ensure_dwarf_loaded(void)
             unit_type = *p++;
             addr_size = *p++;
         }
-        if (version >= 5 && unit_type != 1 && unit_type != 3) {
+        if (version >= 5 && unit_type != 1 && unit_type != 3
+            && unit_type != 4 && unit_type != 5 && unit_type != 6) {
             p = unit_end;
             continue;
         }
         if (p + offset_size > unit_end) { p = unit_end; continue; }
         uint64_t abbrev_off = offset_size == 8 ? rex_rd64(p) : rex_rd32(p);
         p += offset_size;
+        if (version >= 5 && (unit_type == 4 || unit_type == 5)) {
+            if (p + 8 > unit_end) { p = unit_end; continue; }
+            p += 8; /* DWO id */
+        } else if (version >= 5 && (unit_type == 2 || unit_type == 6)) {
+            if (p + 8 + offset_size > unit_end) { p = unit_end; continue; }
+            p += 8 + offset_size; /* type signature + type offset */
+        }
         if (version <= 4) {
             if (p >= unit_end) { p = unit_end; continue; }
             addr_size = *p++;
         }
-        uint64_t cu_file_off = di.file_off + (uint64_t)(unit - di.data);
+        uint64_t cu_file_off = info_base_off + (uint64_t)(unit - di.data);
         dwarf_parse_unit(p, unit_end, di.data,
                          offset_size, version, addr_size,
                          abbrev_off, cu_file_off, cu_idx,
@@ -1120,9 +1144,24 @@ static void ensure_dwarf_loaded(void)
                          stroffsec, stroffsz, addrsec, addrsz,
                          rng.data, rng.size, rngl.data, rngl.size,
                          loc.data, loc.size, locl.data, locl.size,
-                         di.file_off);
+                         info_base_off, suffix);
         cu_idx++;
         p = unit_end;
+    }
+    (void)sname;
+}
+
+static void ensure_dwarf_loaded(void)
+{
+    if (G.dwarf_loaded)
+        return;
+    G.dwarf_loaded = 1;
+    G.dwarf_valid = 0;
+    dwarf_load_info_section("", 0);
+    if (G.dwo_name[0]) {
+        ensure_dwo_file();
+        if (G.dwo_valid)
+            dwarf_load_info_section(".dwo", 0x40000000ull);
     }
     G.dwarf_valid = G.ndtypes > 0 || G.ndunits > 0;
 }

@@ -272,6 +272,23 @@ static int32_t sections_scan_impl(const uint8_t *path, size_t path_len,
     uint64_t last = shnum;
     if (cursor + limit < last)
         last = cursor + limit;
+    int etrel = rex_rd16(h + 16) == 1;
+    uint64_t etrel_cur = 0x10000000ull;
+    if (etrel) {
+        for (uint64_t pre = 0; pre < cursor; ++pre) {
+            const uint8_t *sh = headers + pre * 64;
+            uint32_t pk = rex_rd32(sh + 4);
+            uint64_t pf = rex_rd64(sh + 8);
+            uint64_t pl = rex_rd64(sh + 32);
+            uint64_t pa = rex_rd64(sh + 48);
+            if (!(pf & 2) || pk == 0) continue;
+            if (pa < 16) pa = 16;
+            if (pa > 0x100000) pa = 0x100000;
+            etrel_cur = (etrel_cur + pa - 1) & ~(pa - 1);
+            if (etrel_cur >= 0x70000000ull) { etrel_cur = 0x70000000ull; break; }
+            if (pl <= 0x70000000ull - etrel_cur) etrel_cur += pl;
+        }
+    }
 
     for (uint64_t i = cursor; i < last; ++i) {
         const uint8_t *sh = headers + i * 64;
@@ -280,6 +297,21 @@ static int32_t sections_scan_impl(const uint8_t *path, size_t path_len,
         uint64_t addr = rex_rd64(sh + 16);
         uint64_t off = rex_rd64(sh + 24);
         uint64_t len = rex_rd64(sh + 32);
+        if (etrel) {
+            addr = 0;
+            if ((flags & 2) && kind != 0 && etrel_cur < 0x70000000ull) {
+                uint64_t align = rex_rd64(sh + 48);
+                if (align < 16) align = 16;
+                if (align > 0x100000) align = 0x100000;
+                etrel_cur = (etrel_cur + align - 1) & ~(align - 1);
+                if (etrel_cur < 0x70000000ull) {
+                    addr = etrel_cur;
+                    if (len <= 0x70000000ull - etrel_cur) etrel_cur += len;
+                } else {
+                    etrel_cur = 0x70000000ull;
+                }
+            }
+        }
         if (kind != 0 && kind != 8 && (off > size || len > size - off)) {
             stats[3] = SEC_ERR_SECTION;
             return -1;
@@ -555,13 +587,14 @@ int32_t rex_inspect_json(const uint8_t *path, size_t path_len, uint8_t *out, siz
     if (h[6] != 1 || rex_rd32(h + 20) != 1 || rex_rd16(h + 52) != 64)
         return -7;
     uint16_t kind = rex_rd16(h + 16);
-    if (kind != 2 && kind != 3)
+    if (kind != 1 && kind != 2 && kind != 3 && kind != 4)
         return -8;
     if (out_cap < 256)
         return -9;
     char *p = (char *)out;
     REX_LIT(p, "{\"schema_version\":1,\"format\":\"ELF64\",\"arch\":\"x86_64\",\"byte_order\":\"little\",\"elf_type\":\"");
-    p = rex_put_lit(p, kind == 2 ? "ET_EXEC" : "ET_DYN");
+    p = rex_put_lit(p, kind == 1 ? "ET_REL" : kind == 2 ? "ET_EXEC"
+                      : kind == 3 ? "ET_DYN" : "ET_CORE");
     REX_LIT(p, "\",\"entry_va\":\"");
     p = rex_put_hex(p, rex_rd64(h + 24));
     REX_LIT(p, "\",\"header_bytes\":64}");

@@ -2620,3 +2620,541 @@ test "strings spanning the scan window stay intact and tiny runs are ignored" {
         }
     }
 }
+
+priv fn core_fixture() -> std.bytes.Bytes {
+    let img = std.bytes.Bytes.with_capacity(0x1200)
+    for _ in 0..0x1200 { img.push_byte(0) }
+    let magic = [0x7fu8, 0x45, 0x4c, 0x46, 2, 1, 1, 0]
+    let mdst = img.slice_mut(0, 8)
+    for i in 0..8 { mdst[i] = magic[i] }
+    img.put_u16_le(16, 4)
+    img.put_u16_le(18, 62)
+    img.put_u32_le(20, 1)
+    img.put_u64_le(32, 64)
+    img.put_u16_le(52, 64)
+    img.put_u16_le(54, 56)
+    img.put_u16_le(56, 2)
+    let note_off: u64 = 0x200
+    let at: u64 = 0x200
+    // NT_PRSTATUS
+    img.put_u32_le(at, 5)
+    img.put_u32_le(at + 4, 336)
+    img.put_u32_le(at + 8, 1)
+    put_ascii(mut img, at + 12, "CORE")
+    let st = at + 20
+    img.put_u32_le(st + 32, 4242)
+    img.put_u32_le(st + 36, 1)
+    img.put_u32_le(st + 40, 4242)
+    img.put_u32_le(st + 44, 4242)
+    img.put_u64_le(st + 112 + 16 * 8, 0x400080)
+    img.put_u64_le(st + 112 + 19 * 8, 0x400300)
+    let a1 = at + 20 + 336
+    // NT_PRPSINFO
+    img.put_u32_le(a1, 5)
+    img.put_u32_le(a1 + 4, 136)
+    img.put_u32_le(a1 + 8, 3)
+    put_ascii(mut img, a1 + 12, "CORE")
+    let ps = a1 + 20
+    img.put_u32_le(ps + 24, 4242)
+    img.put_u32_le(ps + 28, 1)
+    put_ascii(mut img, ps + 40, "rex")
+    put_ascii(mut img, ps + 56, "rex core --test")
+    let a2 = a1 + 20 + 136
+    // NT_AUXV
+    img.put_u32_le(a2, 5)
+    img.put_u32_le(a2 + 4, 48)
+    img.put_u32_le(a2 + 8, 6)
+    put_ascii(mut img, a2 + 12, "CORE")
+    let ax = a2 + 20
+    img.put_u64_le(ax, 6)
+    img.put_u64_le(ax + 8, 0x1000)
+    img.put_u64_le(ax + 16, 9)
+    img.put_u64_le(ax + 24, 0x400080)
+    img.put_u64_le(ax + 32, 0)
+    let a3 = a2 + 20 + 48
+    // NT_FILE
+    img.put_u32_le(a3, 5)
+    img.put_u32_le(a3 + 4, 42)
+    img.put_u32_le(a3 + 8, 0x46494c45)
+    put_ascii(mut img, a3 + 12, "CORE")
+    let nf = a3 + 20
+    img.put_u64_le(nf, 1)
+    img.put_u64_le(nf + 8, 0x400000)
+    img.put_u64_le(nf + 16, 0x401000)
+    img.put_u64_le(nf + 24, 0)
+    put_ascii(mut img, nf + 32, "/tmp/prog")
+    let a4 = a3 + 20 + 44
+    // NT_X86_XSTATE
+    img.put_u32_le(a4, 5)
+    img.put_u32_le(a4 + 4, 64)
+    img.put_u32_le(a4 + 8, 0x202)
+    put_ascii(mut img, a4 + 12, "CORE")
+    let xs = a4 + 20
+    let xdst = img.slice_mut(xs, xs + 64)
+    for i in 0..64 { xdst[i] = i.to_u8() }
+    let note_len = a4 + 20 + 64 - note_off
+    // PHDR table: PT_NOTE then PT_LOAD.
+    img.put_u32_le(64, 4)
+    img.put_u32_le(68, 4)
+    img.put_u64_le(72, note_off)
+    img.put_u64_le(96, note_len)
+    img.put_u64_le(104, note_len)
+    img.put_u64_le(112, 4)
+    img.put_u32_le(120, 1)
+    img.put_u32_le(124, 6)
+    img.put_u64_le(128, 0x1000)
+    img.put_u64_le(136, 0x400000)
+    img.put_u64_le(152, 0x200)
+    img.put_u64_le(160, 0x400)
+    img.put_u64_le(168, 0x1000)
+    let data = img.slice_mut(0x1000, 0x1200)
+    for i in 0..0x200 { data[i] = (i * 7).to_u8() }
+    move img
+}
+
+@tag("integration")
+test "ET_REL objects expose synthetic addresses and relocation-aware debug info" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-etrel")?
+        defer dir.close_quiet()
+        let src = dir.join("s.c")?
+        let obj = dir.join("s.o")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("typedef struct { int x; long y; } P;\nint use(P *p) { return p->x + (int)p->y; }\nint main(void) { P p = {1,2}; return use(&p); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-g", "-c", "-o", obj.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+
+        let ins = run_rex(["inspect", obj.clone()])?
+        assert ins.status == .Code(0) && ins.stderr.is_empty()
+        assert std.json.Cursor.new(ins.stdout).field("elf_type")?.as_str()? == "ET_REL"
+        let sum = run_rex(["summary", obj.clone()])?
+        assert sum.status == .Code(0) && sum.stderr.is_empty()
+        let sj = std.json.Cursor.new(sum.stdout)
+        assert sj.field("relocatable")?.as_bool()? == true
+        assert sj.field("core")?.as_bool()? == false
+        let secs_cli = run_rex(["sections", obj.clone(), "--limit", "5"])?
+        assert secs_cli.status == .Code(0) && secs_cli.stderr.is_empty()
+        assert secs_cli.stdout.contains("\"name\":\".text\"")
+        assert secs_cli.stdout.contains("\"va\":\"0x10000000\"")
+
+        let funcs = run_rex(["funcs", obj.clone(), "--name", "use"])?
+        assert funcs.status == .Code(0) && funcs.stderr.is_empty()
+        let ua = std.json.Cursor.new(funcs.stdout).field("items")?.index(0)?.field("addr")?.as_str()?
+        assert ua == "0x10000000"
+
+        let line = run_rex(["line", obj.clone(), "--va", ua.clone()])?
+        assert line.status == .Code(0) && line.stderr.is_empty()
+        assert std.json.Cursor.new(line.stdout).field("found")?.as_bool()? == true
+        assert std.json.Cursor.new(line.stdout).field("line")?.as_u64()? == 2
+
+        let dw = run_rex(["dwarf", obj.clone(), "--name", "P", "--limit", "16"])?
+        assert dw.status == .Code(0) && dw.stderr.is_empty()
+        assert dw.stdout.contains("\"name\":\"P\"")
+        let dec = run_rex(["decompile", obj.clone(), "--va", ua.clone()])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        assert dec.stdout.contains("int use(P* p)")
+
+        let dis = run_rex(["disasm", obj.clone(), "--va", ua.clone(), "--count", "2"])?
+        assert dis.status == .Code(0) && dis.stderr.is_empty()
+        assert std.json.Cursor.new(dis.stdout).field("instructions")?.index(0)?.field("mnemonic")?.as_str()? == "push"
+        let bytes = run_rex(["bytes", obj.clone(), "--va", ua.clone(), "--length", "8"])?
+        assert bytes.status == .Code(0) && bytes.stderr.is_empty()
+        assert std.json.Cursor.new(bytes.stdout).field("address_kind")?.as_str()? == "va"
+        let mp = run_rex(["map", obj.clone(), "--va", ua.clone()])?
+        assert mp.status == .Code(0) && mp.stderr.is_empty()
+        assert std.json.Cursor.new(mp.stdout).field("kind")?.as_str()? == "file_backed"
+
+        let bad = dir.join("bad.o")?
+        let badbytes = fixture_header()
+        badbytes.put_u16_le(16, 1)
+        badbytes.put_u64_le(40, 0x10000)
+        badbytes.put_u16_le(58, 64)
+        badbytes.put_u16_le(60, 2)
+        badbytes.put_u16_le(62, 1)
+        std.sys.Fs.write(bad, std.bytes.Bytes.into_vec(move badbytes))?
+        let bs = run_rex(["sections", bad, "--limit", "4"])?
+        assert bs.status == .Code(1)
+        assert std.json.Cursor.new(bs.stderr).field("code")?.as_str()? == "invalid_sections"
+    }
+}
+
+@tag("integration")
+test "ET_CORE notes, segments and addresses decode with bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-core")?
+        defer dir.close_quiet()
+        let core = dir.join("core.bin")?
+        std.sys.Fs.write(core, std.bytes.Bytes.into_vec(core_fixture()))?
+        let sum = run_rex(["summary", core.clone()])?
+        assert sum.status == .Code(0) && sum.stderr.is_empty()
+        let sj = std.json.Cursor.new(sum.stdout)
+        assert sj.field("elf_type")?.as_str()? == "ET_CORE"
+        assert sj.field("core")?.as_bool()? == true
+        assert sj.field("core_load_segments")?.as_u64()? == 1
+        assert sj.field("core_note_segments")?.as_u64()? == 1
+        let segs = run_rex(["segments", core.clone()])?
+        assert segs.status == .Code(0) && segs.stderr.is_empty()
+        assert segs.stdout.contains("\"type_name\":\"PT_NOTE\"")
+        assert segs.stdout.contains("\"type_name\":\"PT_LOAD\"")
+        let notes = run_rex(["notes", core.clone()])?
+        assert notes.status == .Code(0) && notes.stderr.is_empty()
+        let nj = std.json.Cursor.new(notes.stdout)
+        assert nj.field("count")?.as_u64()? == 5
+        let arr = nj.field("notes")?
+        let found_status = false
+        let found_auxv = false
+        while arr.next_elem()? is .Some(n) {
+            let tn = n.field("type_name")?.as_str()?
+            if tn == "NT_PRSTATUS" {
+                assert n.field("prstatus")?.field("pid")?.as_u64()? == 4242
+                assert n.field("prstatus")?.field("regs")?.field("rip")?.as_str()? == "0x400080"
+                found_status = true
+            } else if tn == "NT_PRPSINFO" {
+                assert n.field("prpsinfo")?.field("fname")?.as_str()? == "rex"
+                assert n.field("prpsinfo")?.field("args")?.as_str()?.contains("core --test")
+            } else if tn == "NT_AUXV" {
+                assert n.field("auxv")?.index(0)?.field("name")?.as_str()? == "AT_PAGESZ"
+                assert n.field("auxv")?.index(0)?.field("value")?.as_str()? == "0x1000"
+                found_auxv = true
+            } else if tn == "NT_FILE" {
+                assert n.field("files")?.index(0)?.field("path")?.as_str()? == "/tmp/prog"
+            } else if tn == "NT_X86_XSTATE" {
+                assert n.field("xstate_size")?.as_u64()? == 64
+            }
+        }
+        assert found_status && found_auxv
+        let mp = run_rex(["map", core.clone(), "--va", "0x400080"])?
+        assert mp.status == .Code(0)
+        assert std.json.Cursor.new(mp.stdout).field("kind")?.as_str()? == "file_backed"
+        let zf = run_rex(["map", core.clone(), "--va", "0x400300"])?
+        assert std.json.Cursor.new(zf.stdout).field("kind")?.as_str()? == "zero_fill"
+        let by = run_rex(["bytes", core.clone(), "--va", "0x400008", "--length", "8"])?
+        assert by.status == .Code(0) && by.stderr.is_empty()
+        assert std.json.Cursor.new(by.stdout).field("hex")?.as_str()? == "383f464d545b6269"
+        let bad = dir.join("badcore.bin")?
+        let bc = std.bytes.Bytes.new()
+        for _ in 0..64 { bc.push_byte(0) }
+        std.sys.Fs.write(bad, std.bytes.Bytes.into_vec(move bc))?
+        let err = run_rex(["notes", bad])?
+        assert err.status == .Code(1)
+    }
+}
+
+@tag("integration")
+test "ar and thin archives list ELF members with pagination and malformed bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-ar")?
+        defer dir.close_quiet()
+        let src_a = dir.join("a.c")?
+        let src_b = dir.join("b.c")?
+        let obj_a = dir.join("a.o")?
+        let obj_b = dir.join("b.o")?
+        let sa = std.bytes.Bytes.new()
+        sa.push_str("int alpha(int x) { return x + 1; }\nint beta(int x) { return alpha(x) * 2; }\n")
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("int gamma(int x) { return x ^ 5; }\n")
+        std.sys.Fs.write(src_a, std.bytes.Bytes.into_vec(move sa))?
+        std.sys.Fs.write(src_b, std.bytes.Bytes.into_vec(move sb))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-c", "-o", obj_a.clone(), src_a.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let cc2 = std.sys.command("clang")
+        cc2.args = ["-O0", "-c", "-o", obj_b.clone(), src_b.clone()]
+        cc2.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc2)?).status == .Code(0)
+        let ar_path = dir.join("libx.a")?
+        let ar = std.sys.command("ar")
+        ar.args = ["rcs", ar_path.clone(), obj_a.clone(), obj_b.clone()]
+        ar.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(ar)?).status == .Code(0)
+        let list = run_rex(["ar", ar_path.clone()])?
+        assert list.status == .Code(0) && list.stderr.is_empty()
+        let lj = std.json.Cursor.new(list.stdout)
+        assert lj.field("format")?.as_str()? == "ar"
+        assert lj.field("count")?.as_u64()? == 2
+        let item0 = lj.field("items")?.index(0)?
+        assert item0.field("name")?.as_str()? == "a.o"
+        assert item0.field("elf")?.as_bool()? == true
+        assert item0.field("elf_type")?.as_str()? == "ET_REL"
+        assert item0.field("valid")?.as_bool()? == true
+        assert item0.field("functions")?.as_u64()? == 2
+        let p1 = run_rex(["ar", ar_path.clone(), "--limit", "1"])?
+        assert p1.status == .Code(0) && p1.stderr.is_empty()
+        let pj = std.json.Cursor.new(p1.stdout)
+        assert pj.field("stop_reason")?.as_str()? == "page_limit"
+        let cur = pj.field("next_cursor")?.as_str()?
+        let p2 = run_rex(["ar", ar_path.clone(), "--cursor", cur.clone(), "--limit", "1"])?
+        assert p2.status == .Code(0) && p2.stderr.is_empty()
+        let pj2 = std.json.Cursor.new(p2.stdout)
+        assert pj2.field("items")?.index(0)?.field("name")?.as_str()? == "b.o"
+
+        let thin = dir.join("libthin.a")?
+        let art = std.sys.command("ar")
+        art.args = ["rcsT", thin.clone(), obj_a.clone(), obj_b.clone()]
+        art.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(art)?).status == .Code(0)
+        let tl = run_rex(["ar", thin.clone()])?
+        assert tl.status == .Code(0) && tl.stderr.is_empty()
+        let tj = std.json.Cursor.new(tl.stdout)
+        assert tj.field("format")?.as_str()? == "thin"
+        assert tj.field("items")?.index(0)?.field("external")?.as_bool()? == true
+        assert tj.field("items")?.index(0)?.field("found")?.as_bool()? == true
+
+        let trunc = dir.join("trunc.a")?
+        let tb = std.bytes.Bytes.new()
+        tb.push_str("!<arch>\n")
+        for i in 0..20 { tb.push_byte((0x41 + i).to_u8()) }
+        std.sys.Fs.write(trunc, std.bytes.Bytes.into_vec(move tb))?
+        let mt = run_rex(["ar", trunc])?
+        assert mt.status == .Code(0) && mt.stderr.is_empty()
+        let mj = std.json.Cursor.new(mt.stdout)
+        assert mj.field("truncated")?.as_bool()? == true
+        assert mj.field("malformed")?.as_bool()? == true
+        let notar = dir.join("notar.bin")?
+        let nb = std.bytes.Bytes.new()
+        nb.push_str("hello")
+        std.sys.Fs.write(notar, std.bytes.Bytes.into_vec(move nb))?
+        let ne = run_rex(["ar", notar])?
+        assert ne.status == .Code(1)
+        assert std.json.Cursor.new(ne.stderr).field("code")?.as_str()? == "not_elf"
+    }
+}
+
+@tag("integration")
+test "compressed and split DWARF debug sections load with bounded fallbacks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-dwarf-p3")?
+        defer dir.close_quiet()
+        let src = dir.join("s.c")?
+        let base = dir.join("base")?
+        let source = std.bytes.Bytes.new()
+        source.push_str("typedef struct { int x; long y; } P;\nint use(P *p) { return p->x + (int)p->y; }\nint main(void) { P p = {1,2}; return use(&p); }\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move source))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-g", "-no-pie", "-o", base.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let uf = run_rex(["funcs", base.clone(), "--name", "use"])?
+        let ua = std.json.Cursor.new(uf.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+
+        for mode in ["zlib", "zlib-gnu"] {
+            let outbin = dir.join(if mode == "zlib" { "cmp-zlib" } else { "cmp-zlib-gnu" })?
+            let cp = std.sys.command("cp")
+            cp.args = [base.clone(), outbin.clone()]
+            cp.timeout_ns = CHILD_TIMEOUT
+            assert (std.sys.Process.run_status(cp)?).status == .Code(0)
+            let oc = std.sys.command("objcopy")
+            oc.args = [if mode == "zlib" { "--compress-debug-sections=zlib" } else { "--compress-debug-sections=zlib-gnu" }, outbin.clone()]
+            oc.timeout_ns = CHILD_TIMEOUT
+            assert (std.sys.Process.run_status(oc)?).status == .Code(0)
+            let sum = run_rex(["summary", outbin.clone()])?
+            assert sum.status == .Code(0) && sum.stderr.is_empty()
+            let sj = std.json.Cursor.new(sum.stdout)
+            assert sj.field("debug_info")?.as_bool()? == true
+            assert sj.field("debug_compressed")?.as_bool()? == true
+            assert sj.field("debug_compression")?.as_str()? == if mode == "zlib" { "zlib" } else { "zdebug" }
+            let line = run_rex(["line", outbin.clone(), "--va", ua.clone()])?
+            assert line.status == .Code(0) && line.stderr.is_empty()
+            assert std.json.Cursor.new(line.stdout).field("found")?.as_bool()? == true
+            let dw = run_rex(["dwarf", outbin.clone(), "--name", "P", "--limit", "16"])?
+            assert dw.status == .Code(0) && dw.stdout.contains("\"name\":\"P\"")
+            let dec = run_rex(["decompile", outbin.clone(), "--va", ua.clone()])?
+            assert dec.status == .Code(0) && dec.stderr.is_empty()
+            assert dec.stdout.contains("int use(P* p)")
+        }
+
+        let zbin = dir.join("zstd.bin")?
+        let cpz = std.sys.command("cp")
+        cpz.args = [base.clone(), zbin.clone()]
+        cpz.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cpz)?).status == .Code(0)
+        let ocz = std.sys.command("objcopy")
+        ocz.args = ["--compress-debug-sections=zstd", zbin.clone()]
+        ocz.timeout_ns = CHILD_TIMEOUT
+        let oczr = std.sys.Process.run_status(ocz)?
+        if oczr.status == .Code(0) {
+            let zsum = run_rex(["summary", zbin.clone()])?
+            assert zsum.status == .Code(0) && zsum.stderr.is_empty()
+            let zj = std.json.Cursor.new(zsum.stdout)
+            assert zj.field("debug_compression")?.as_str()? == "zstd"
+            assert zj.field("debug_compression_unsupported")?.as_bool()? == true
+            let zdw = run_rex(["dwarf", zbin.clone(), "--limit", "4"])?
+            assert zdw.status == .Code(0) && zdw.stderr.is_empty()
+            assert std.json.Cursor.new(zdw.stdout).field("available")?.as_bool()? == false
+        }
+
+        let split = dir.join("splitbin")?
+        let ccs = std.sys.command("clang")
+        ccs.args = ["-O0", "-g", "-gsplit-dwarf", "-no-pie", "-o", split.clone(), src.clone()]
+        ccs.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(ccs)?).status == .Code(0)
+        let sf = run_rex(["funcs", split.clone(), "--name", "use"])?
+        let sa = std.json.Cursor.new(sf.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let sdw = run_rex(["dwarf", split.clone(), "--name", "P", "--limit", "16"])?
+        assert sdw.status == .Code(0) && sdw.stderr.is_empty()
+        assert sdw.stdout.contains("\"name\":\"P\"")
+        let sdec = run_rex(["decompile", split.clone(), "--va", sa])?
+        assert sdec.status == .Code(0) && sdec.stderr.is_empty()
+        assert sdec.stdout.contains("int use(P* p)")
+
+        let alt = dir.join("alt-debug")?
+        let cpalt = std.sys.command("objcopy")
+        cpalt.args = ["--only-keep-debug", base.clone(), alt.clone()]
+        cpalt.timeout_ns = CHILD_TIMEOUT
+        if (std.sys.Process.run_status(cpalt)?).status == .Code(0) {
+            let linkf = dir.join("altlink.bin")?
+            let lb = std.bytes.Bytes.new()
+            lb.push_str("alt-debug")
+            lb.push_byte(0)
+            lb.push_byte(1)
+            std.sys.Fs.write(linkf, std.bytes.Bytes.into_vec(move lb))?
+            let oc = std.sys.command("objcopy")
+            let secarg = std.bytes.Bytes.new()
+            secarg.push_str(".gnu_debugaltlink=")
+            secarg.push_str(linkf)
+            let secstr = std.bytes.Bytes.into_str(move secarg) ?? ""
+            oc.args = ["--strip-debug", "--add-section", secstr, base.clone()]
+            oc.timeout_ns = CHILD_TIMEOUT
+            assert (std.sys.Process.run_status(oc)?).status == .Code(0)
+            let asum = run_rex(["summary", base.clone()])?
+            assert asum.status == .Code(0) && asum.stderr.is_empty()
+            let aj = std.json.Cursor.new(asum.stdout)
+            assert aj.field("has_debugaltlink")?.as_bool()? == true
+            assert aj.field("debug_altlink")?.as_str()? == "alt-debug"
+            assert aj.field("debug_alt_valid")?.as_bool()? == true
+            let adw = run_rex(["dwarf", base.clone(), "--name", "P", "--limit", "16"])?
+            assert adw.status == .Code(0) && adw.stdout.contains("\"name\":\"P\"")
+        }
+    }
+}
+
+@tag("integration")
+test "P3 BTF CTF Go-like readers and foreign adapters are bounded" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-p3-ext")?
+        defer dir.close_quiet()
+        let src = dir.join("base.c")?
+        let base = dir.join("base")?
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("int f(int x){return x+1;}\nint main(void){return f(1);}\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move sb))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-no-pie", "-o", base.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let script = r#"import sys,struct,pathlib,subprocess
+d=pathlib.Path(sys.argv[1]); base=d/'base'
+strs=b'\x00int\x00P\x00x\x00y\x00'
+def nm(s): return strs.index(s.encode()+b'\0')
+t=struct.pack('<III',nm('int'),(1<<24),4)+struct.pack('<I',0)
+t+=struct.pack('<III',nm('P'),(4<<24)|2,8)+struct.pack('<III',nm('x'),1,0)+struct.pack('<III',nm('y'),1,32)
+btf=struct.pack('<HBBIIIII',0xeb9f,1,0,24,0,len(t),len(t),len(strs))+t+strs
+(d/'btf.sec').write_bytes(btf)
+cs=b'\x00foo\x00bar\x00'
+ctf=struct.pack('<HBB12I',0xdff2,4,0,0,0,0,52,52,52,52,52,52,52,52,len(cs))+cs
+(d/'ctf.sec').write_bytes(ctf)
+btfelf=d/'btfelf'; ctelf=d/'ctfelf'
+for p in (btfelf,ctelf):
+ subprocess.run(['cp',str(base),str(p)],check=True)
+subprocess.run(['objcopy','--add-section','.BTF='+str(d/'btf.sec'),str(btfelf)],check=True)
+subprocess.run(['objcopy','--add-section','.ctf='+str(d/'ctf.sec'),str(ctelf)],check=True)
+(d/'pe.exe').write_bytes(b'MZ'+b'\0'*58+struct.pack('<I',64)+b'PE\0\0'+struct.pack('<HHIIIHH',0x8664,1,0x12345678,0,0,0xf0,0x22)+b'\x0b\x02'+b'\0'*60)
+(d/'macho.bin').write_bytes(struct.pack('<IIIIIIII',0xfeedfacf,0x01000007,3,2,10,0,0,0)+b'\0'*32)
+(d/'a64.elf').write_bytes(b'\x7fELF\x02\x01\x01'+b'\0'*9+struct.pack('<HHIQQQIHHHHHH',2,183,1,0x400000,64,0,0,64,56,0,64,0,0))
+(d/'raw.bin').write_bytes(b'\xde\xad\xbe\xefhello')"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+        let btf = run_rex(["btf", dir.join("btfelf")?])?
+        assert btf.status == .Code(0) && btf.stderr.is_empty()
+        let bj = std.json.Cursor.new(btf.stdout)
+        assert bj.field("count")?.as_u64()? == 2
+        assert btf.stdout.contains("\"kind\":\"STRUCT\"")
+        assert btf.stdout.contains("\"name\":\"P\"")
+        let ctf = run_rex(["ctf", dir.join("ctfelf")?])?
+        assert ctf.status == .Code(0) && ctf.stderr.is_empty()
+        let cj = std.json.Cursor.new(ctf.stdout)
+        assert cj.field("string_count")?.as_u64()? == 2
+        assert ctf.stdout.contains("\"foo\"") && ctf.stdout.contains("\"bar\"")
+        let ope = run_rex(["foreign", dir.join("pe.exe")?, "--format", "pe"])?
+        assert ope.status == .Code(0) && ope.stderr.is_empty()
+        let oma = run_rex(["foreign", dir.join("macho.bin")?, "--format", "macho"])?
+        assert oma.status == .Code(0) && oma.stderr.is_empty()
+        let oa6 = run_rex(["foreign", dir.join("a64.elf")?, "--format", "aarch64"])?
+        assert oa6.status == .Code(0) && oa6.stderr.is_empty()
+        let ora = run_rex(["foreign", dir.join("raw.bin")?, "--format", "raw"])?
+        assert ora.status == .Code(0) && ora.stderr.is_empty()
+        let pe = run_rex(["foreign", dir.join("pe.exe")?, "--format", "pe"])?
+        assert pe.stdout.contains("\"pe_type\":\"PE32+\"")
+        let raw = run_rex(["foreign", dir.join("raw.bin")?, "--format", "raw"])?
+        assert raw.stdout.contains("\"magic_hex\":\"deadbeef")
+        let core = run_rex(["core", dir.join("core-none.bin")?])?
+        assert core.status == .Code(1)
+    }
+}
+
+@tag("integration")
+test "P4 workflow diff patch emu debug annotations cache and query work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-p4")?
+        defer dir.close_quiet()
+        let src = dir.join("t.c")?
+        let bin = dir.join("t")?
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("int add2(int a,int b){return a+b;}\nint main(void){return add2(2,3);}\n")
+        std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move sb))?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O0", "-g", "-no-pie", "-o", bin.clone(), src.clone()]
+        cc.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(cc)?).status == .Code(0)
+        let fout = run_rex(["funcs", bin.clone(), "--name", "add2"])?
+        let addr = std.json.Cursor.new(fout.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let em = run_rex(["emu", bin.clone(), "--va", addr.clone(), "--arg", "2", "--arg", "3"])?
+        assert em.status == .Code(0) && em.stderr.is_empty()
+        let ej = std.json.Cursor.new(em.stdout)
+        assert ej.field("completed")?.as_bool()? == true
+        assert ej.field("return_value")?.as_str()? == "0x5"
+        let dbg = run_rex(["debug", bin.clone(), "--va", addr.clone(), "--steps", "1", "--timeout-ms", "2000"])?
+        assert dbg.status == .Code(0) && dbg.stderr.is_empty()
+        let dj = std.json.Cursor.new(dbg.stdout)
+        assert dj.field("hit")?.as_bool()? == true
+        assert dj.field("static_rip")?.as_str()?.starts_with("0x")
+        let df = run_rex(["diff", bin.clone(), bin.clone()])?
+        assert df.status == .Code(0) && df.stderr.is_empty()
+        let djf = std.json.Cursor.new(df.stdout)
+        assert djf.field("only_b")?.as_u64()? == 0
+        assert djf.field("equivalent")?.as_u64()? > 0
+        let pv = run_rex(["patch", "preview", bin.clone(), "--va", addr.clone(), "--bytes", "90"])?
+        assert pv.status == .Code(0) && pv.stderr.is_empty()
+        let pj = std.json.Cursor.new(pv.stdout)
+        let token = pj.field("token")?.as_str()?.clone()
+        let outbin = dir.join("patched")?
+        let ap = run_rex(["patch", "apply", bin.clone(), "--va", addr.clone(), "--bytes", "90", "--out", outbin.clone(), "--token", token.clone()])?
+        assert ap.status == .Code(0) && ap.stderr.is_empty()
+        assert ap.stdout.contains("\"applied\":true")
+        let ap2 = run_rex(["patch", "apply", bin.clone(), "--va", addr.clone(), "--bytes", "90", "--out", outbin, "--token", token.clone()])?
+        assert ap2.status == .Code(1)
+        assert std.json.Cursor.new(ap2.stderr).field("code")?.as_str()? == "destination_exists"
+        let ap3 = run_rex(["patch", "apply", bin.clone(), "--va", addr.clone(), "--bytes", "90", "--out", dir.join("badout")?, "--token", "0x0"])?
+        assert ap3.status == .Code(1)
+        assert std.json.Cursor.new(ap3.stderr).field("code")?.as_str()? == "stale_preview"
+        let an = run_rex(["annotate", bin.clone(), "--va", addr.clone(), "--kind", "comment", "--text", "adder"])?
+        assert an.status == .Code(0) && an.stderr.is_empty()
+        let ls = run_rex(["annotations", bin.clone()])?
+        assert ls.status == .Code(0) && ls.stdout.contains("\"text\":\"adder\"")
+        let un = run_rex(["unannotate", bin.clone(), "--va", addr.clone()])?
+        assert un.status == .Code(0) && un.stdout.contains("\"removed\":1")
+        let projdir = dir.join(".")?
+        let gc = run_rex(["cache", "gc", projdir, "--max-age", "10"])?
+        assert gc.status == .Code(0) && gc.stderr.is_empty()
+        let q = run_rex(["query", "summary", bin.clone()])?
+        assert q.status == .Code(0) && q.stdout.contains("\"format\":\"ELF64\"")
+        let badq = run_rex(["query", "patch-apply", bin])?
+        assert badq.status == .Code(2)
+    }
+}

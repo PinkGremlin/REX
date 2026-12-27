@@ -3,6 +3,7 @@
    src/native/analysis/ so cross-subsystem helpers stay inlinable without
    introducing cross-translation-unit call overhead on hot paths. */
 
+#include "analysis/00_compress.inc"
 #include "analysis/01_core.inc"
 #include "analysis/02_metadata.inc"
 #include "analysis/03_unwind_plt.inc"
@@ -21,4 +22,7 @@
 #include "analysis/14_libs.inc"
 #include "analysis/15_similar.inc"
 #include "analysis/16_graph.inc"
+#include "analysis/19_formats.inc"
+#include "analysis/20_features.inc"
+#include "analysis/21_runtime.inc"
 #include "analysis/13_dispatcher.inc"

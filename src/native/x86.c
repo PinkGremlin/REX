@@ -202,6 +202,76 @@ static ssize_t read_full_at(int fd, void *dst, size_t len, uint64_t off)
     return (ssize_t)got;
 }
 
+static int find_etrel_section_va(int fd, const uint8_t *h, uint64_t size,
+                                  uint64_t va, uint64_t *off_out,
+                                  uint64_t *span_out)
+{
+    uint64_t shoff = rex_rd64(h + 40);
+    uint64_t shentsize = rex_rd16(h + 58);
+    uint64_t shnum = rex_rd16(h + 60);
+    if (shnum == 0 || shentsize != 64 || shoff < 64 || shoff > size)
+        return 0;
+    uint64_t table_len = shnum * 64;
+    if (table_len > size - shoff)
+        return 0;
+    uint8_t stack[32 * 64];
+    uint8_t *table = stack;
+    if (table_len > sizeof stack) {
+        table = malloc((size_t)table_len);
+        if (!table)
+            return 0;
+    }
+    if (read_full_at(fd, table, (size_t)table_len, shoff) != (ssize_t)table_len) {
+        if (table != stack)
+            free(table);
+        return 0;
+    }
+    uint64_t cur = 0x10000000ull;
+    int found = 0;
+    uint64_t out_off = 0, out_span = 0;
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const uint8_t *sh = table + i * 64;
+        uint32_t type = rex_rd32(sh + 4);
+        uint64_t flags = rex_rd64(sh + 8);
+        uint64_t off = rex_rd64(sh + 24);
+        uint64_t len = rex_rd64(sh + 32);
+        uint64_t align = rex_rd64(sh + 48);
+        if (!(flags & 2) || type == 0)
+            continue;
+        if (align < 16) align = 16;
+        if (align > 0x100000) align = 0x100000;
+        cur = (cur + align - 1) & ~(align - 1);
+        if (cur >= 0x70000000ull)
+            break;
+        uint64_t addr = cur;
+        if (len <= 0x70000000ull - cur)
+            cur += len;
+        if (type == 8 || len == 0)
+            continue;
+        if (va < addr || va - addr >= len)
+            continue;
+        if (off > size || len > size - off)
+            continue;
+        uint64_t rel = va - addr;
+        if (off + rel > size || rel > len)
+            continue;
+        uint64_t avail = len - rel;
+        if (avail > size - (off + rel))
+            avail = size - (off + rel);
+        out_off = off + rel;
+        out_span = avail;
+        found = 1;
+        break;
+    }
+    if (table != stack)
+        free(table);
+    if (!found)
+        return 0;
+    *off_out = out_off;
+    *span_out = out_span;
+    return 1;
+}
+
 /* Error codes are shared with the Blood wrapper in image.blood:
    -1 open, -2 read, -3 not regular, -4 truncated ELF, -5 not ELF,
    -6 unsupported ELF, -7 invalid header, -8 unsupported type,
@@ -254,7 +324,7 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
         return -7;
     }
     uint16_t kind = rex_rd16(h + 16);
-    if (kind != 2 && kind != 3) {
+    if (kind != 1 && kind != 2 && kind != 3 && kind != 4) {
         close(fd);
         return -8;
     }
@@ -338,12 +408,23 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
             backing_off = next_off;
         }
     }
-    if (table != table_stack)
-        free(table);
     if (conflict) {
+        if (table != table_stack)
+            free(table);
         close(fd);
         return -22;
     }
+    if (!backing_set && kind == 1) {
+        uint64_t sec_off = 0, sec_span = 0;
+        if (find_etrel_section_va(fd, h, size, va, &sec_off, &sec_span)) {
+            backing_set = 1;
+            backing_file = 1;
+            backing_off = sec_off;
+            span = sec_span;
+        }
+    }
+    if (table != table_stack)
+        free(table);
     if (!backing_set) {
         close(fd);
         return -21;

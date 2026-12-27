@@ -94,6 +94,22 @@ static int lookup_va_kind(uint64_t va, uint64_t *off_out, uint64_t *span_out)
     }
     if (zero_found)
         return AN_ERR_ZERO_FILL;
+    load_sections();
+    if (G.sec_valid && G.secs) {
+        for (size_t i = 0; i < G.shnum; ++i) {
+            const RexSec *s = &G.secs[i];
+            if (!(s->flags & 2) || s->type == 8 || s->type == 0)
+                continue;
+            if (s->off > G.size || s->size > G.size - s->off)
+                continue;
+            if (va < s->addr || va - s->addr >= s->size)
+                continue;
+            uint64_t rel = va - s->addr;
+            if (off_out) *off_out = s->off + rel;
+            if (span_out) *span_out = s->size - rel;
+            return AN_OK;
+        }
+    }
     return AN_ERR_UNMAPPED;
 }
 

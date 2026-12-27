@@ -1130,6 +1130,7 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
                                &rows, &next_cursor, &has_next);
         graph_view_close(&gv);
     } else for (size_t fi = 0; fi < G.nfuncs && !has_next; ++fi) {
+        if (analysis_time_exceeded()) { cfg_limited = 1; break; }
         const RexFunc *f = &G.funcs[fi];
         if (!f->addr || f->end <= f->addr || f->end <= global_va_limit)
             continue;
@@ -1218,9 +1219,11 @@ static int emit_refs_query(Buf *out, uint64_t target, uint64_t cursor, uint64_t 
     emit_data_refs(out, target, 512);
     if (cfg_limited)
         buf_lit(out, ",\"cfg_scan_limited\":true");
+    if (g_timed_out)
+        buf_lit(out, ",\"timed_out\":true");
     buf_lit(out, ",\"stop_reason\":");
     buf_ch(out, '"');
-    buf_lit(out, has_next ? "page_limit" : "end");
+    buf_lit(out, g_timed_out ? "timeout" : has_next ? "page_limit" : "end");
     buf_ch(out, '"');
     if (has_next) {
         buf_lit(out, ",\"next_cursor\":\"");

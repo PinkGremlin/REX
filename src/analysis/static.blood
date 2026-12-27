@@ -22,6 +22,9 @@ priv fn analysis_error(rc: i32) -> Rejected {
     if rc == -12 { return Rejected { code: "unmapped", message: "address is not mapped by any PT_LOAD segment" } }
     if rc == -13 { return Rejected { code: "zero_fill", message: "address is in a zero-fill region" } }
     if rc == -14 { return Rejected { code: "ambiguous", message: "address has conflicting PT_LOAD mappings" } }
+    if rc == -15 { return Rejected { code: "stale_preview", message: "preview token does not match the current file image or bytes" } }
+    if rc == -16 { return Rejected { code: "destination_exists", message: "refusing to overwrite an existing output path" } }
+    if rc == -17 { return Rejected { code: "patch_failed", message: "copy-only patch could not be applied and verified" } }
     Rejected { code: "analysis_failed", message: "static analysis failed" }
 }
 

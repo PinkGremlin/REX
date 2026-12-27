@@ -113,7 +113,7 @@ pub fn browse_image(fd: std.os.Fd, h: [u8], size: u64, q: Browse) -> ElfAnswer
         }
         r
     }
-    sections_page(fd, headers, count, size, strings, q)?
+    sections_page(fd, headers, count, size, strings, q, std.bytes.load_u16_le(h, 16) == 1)?
 }
 
 priv fn linked_strings(headers: [u8], idx: u64, count: u64, size: u64) -> Option<Region> {
@@ -175,11 +175,26 @@ priv fn label(fd: std.os.Fd, r: Region, idx: u64, mut cache: Names, exact: str)
     }
 }
 
-priv fn sections_page(fd: std.os.Fd, headers: [u8], count: u64, size: u64, strings: Region, q: Browse)
+priv fn sections_page(fd: std.os.Fd, headers: [u8], count: u64, size: u64, strings: Region, q: Browse, etrel: bool)
     -> ElfAnswer needs { std.sys.Fs } fails { std.sys.IoError } {
     if q.cursor > count { return bad("invalid_cursor", "section index outside table") }
     let page = Page<SectionRow> { items: Vec.with_capacity<SectionRow>(q.limit) }
     let cache = Names { bytes: std.bytes.Bytes.new() }
+    let etrel_cur: u64 = 0x10000000
+    if etrel {
+        for pre in 0..q.cursor {
+            let sh = headers[pre * 64..pre * 64 + 64]
+            let pk = std.bytes.load_u32_le(sh, 4)
+            let pf = std.bytes.load_u64_le(sh, 8)
+            let pl = std.bytes.load_u64_le(sh, 32)
+            let pa = std.bytes.load_u64_le(sh, 48)
+            if (pf & 2) != 0 && pk != 0 && etrel_cur < 0x70000000 {
+                let al = if pa < 16 { 16 } else if pa > 0x100000 { 0x100000 } else { pa }
+                etrel_cur = (etrel_cur + al - 1) / al * al
+                if etrel_cur >= 0x70000000 { etrel_cur = 0x70000000 } else if pl <= 0x70000000 - etrel_cur { etrel_cur += pl }
+            }
+        }
+    }
     // SHT_NULL and SHT_NOBITS have no bytes at sh_offset; their offset/size
     // still describe memory layout, so do not reject a zero-size or virtual
     // table span for them as if it were an out-of-file slice.
@@ -190,6 +205,21 @@ priv fn sections_page(fd: std.os.Fd, headers: [u8], count: u64, size: u64, strin
         let flags = std.bytes.load_u64_le(sh, 8)
         let r = file_region(sh)
         if kind != 0 && kind != 8 && !fits(r, size) { return bad("invalid_section", "section outside file") }
+        let addr: u64 = if !etrel { std.bytes.load_u64_le(sh, 16) } else {
+            if (flags & 2) != 0 && kind != 0 && etrel_cur < 0x70000000 {
+                let al = std.bytes.load_u64_le(sh, 48)
+                let al2 = if al < 16 { 16 } else if al > 0x100000 { 0x100000 } else { al }
+                etrel_cur = (etrel_cur + al2 - 1) / al2 * al2
+                if etrel_cur < 0x70000000 {
+                    let out = etrel_cur
+                    if r.len <= 0x70000000 - etrel_cur { etrel_cur += r.len }
+                    out
+                } else {
+                    etrel_cur = 0x70000000
+                    0
+                }
+            } else { 0 }
+        }
         let name = match label(fd, strings, std.bytes.load_u32_le(sh, 0).to_u64(), mut cache, "")? {
             .Ok(.Some(s)) => move s,
             .Err(e) => return .Failed(move e),
@@ -199,7 +229,7 @@ priv fn sections_page(fd: std.os.Fd, headers: [u8], count: u64, size: u64, strin
             index: i, name: name.text.clone(), name_encoding: name.encoding.clone(), name_truncated: name.truncated,
             section_type: kind, flags, size: r.len,
             file_offset: if kind == 0 || kind == 8 { .None } else { .Some(r.off) },
-            va: if (flags & 2) == 0 { .None } else { .Some(std.bytes.load_u64_le(sh, 16)) },
+            va: if (flags & 2) == 0 { .None } else { .Some(addr) },
         })
     }
     if stop < count { page.next_cursor = .Some(stop); page.stop_reason = "page_limit" }
@@ -525,7 +555,7 @@ pub fn symbols_page_json(path: str, view: View, cursor: u64, limit: u64, name: s
             9 => "ELF magic bytes are missing",
             10 => "expected little-endian x86-64 ELF",
             11 => "unexpected ELF version or header size",
-            12 => "expected ET_EXEC or ET_DYN",
+            12 => "expected ET_REL, ET_EXEC, ET_DYN or ET_CORE",
             _ => "symbol output exceeded its bounded buffer",
         }
         return .Err(Rejected { code: code.clone(), message: message.clone() })
@@ -617,7 +647,7 @@ pub fn sections_page_json(path: str, cursor: u64, limit: u64, name: str)
             10 => "ELF magic bytes are missing",
             11 => "expected little-endian x86-64 ELF",
             12 => "unexpected ELF version or header size",
-            13 => "expected ET_EXEC or ET_DYN",
+            13 => "expected ET_REL, ET_EXEC, ET_DYN or ET_CORE",
             _ => "section output exceeded its bounded buffer",
         }
         return .Err(Rejected { code: code.clone(), message: message.clone() })
@@ -675,7 +705,7 @@ priv fn symbols_scan_error(err: u64) -> Rejected {
         9 => "ELF magic bytes are missing",
         10 => "expected little-endian x86-64 ELF",
         11 => "unexpected ELF version or header size",
-        12 => "expected ET_EXEC or ET_DYN",
+        12 => "expected ET_REL, ET_EXEC, ET_DYN or ET_CORE",
         _ => "symbol output exceeded its bounded buffer",
     }
     Rejected { code: code.clone(), message: message.clone() }
@@ -715,7 +745,7 @@ priv fn sections_scan_error(err: u64, detail: u64) -> Rejected {
         10 => "ELF magic bytes are missing",
         11 => "expected little-endian x86-64 ELF",
         12 => "unexpected ELF version or header size",
-        13 => "expected ET_EXEC or ET_DYN",
+        13 => "expected ET_REL, ET_EXEC, ET_DYN or ET_CORE",
         _ => "section output exceeded its bounded buffer",
     }
     Rejected { code: code.clone(), message: message.clone() }

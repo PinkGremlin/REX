@@ -1,7 +1,7 @@
 namespace rex
 
 priv const VERSION: str = "0.1.0"
-pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex mcp | rex --version"
+pub const USAGE: str = "usage: rex inspect FILE | rex {sections|symbols|functions|imports|strings} FILE [--name EXACT] [--limit 1..4096] [--cursor 0xOFFSET] | rex map FILE --va 0xADDRESS | rex map FILE --offset 0xOFFSET | rex disasm FILE --va 0xADDRESS [--count 1..128] | rex xrefs FILE --va 0xADDRESS [--limit 1..256] | rex {summary|dynamic|notes|segments|plt} FILE [--limit N] [--cursor 0xOFFSET] | rex ar FILE [--cursor 0xOFFSET] [--limit N] | rex wstrings FILE [--limit N] [--cursor 0xOFFSET] | rex dwarf FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex relocs FILE [--limit N] [--cursor 0xOFFSET] | rex bytes FILE {--va 0xADDRESS|--offset 0xOFFSET} [--length N] | rex search FILE {--string TEXT|--symbol TEXT|--bytes HEX} [--limit N] [--cursor 0xOFFSET] | rex funcs FILE [--limit N] [--cursor 0xOFFSET] [--name EXACT] [--discover] | rex {func|line|inline} FILE --va 0xADDRESS | rex cfg FILE --va 0xADDRESS [--cursor 0xBLOCK] [--limit N] | rex decompile FILE --va 0xADDRESS [--line-start N] [--line-limit N] | rex decompile-all FILE [--cursor 0xFUNC] [--limit N] [--line-limit N] | rex callgraph FILE --va 0xADDRESS [--depth N] [--limit N] | rex refs FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex callers FILE --va 0xADDRESS [--limit N] [--cursor 0xOFFSET] | rex analyze FILE | rex vtables FILE [--limit N] | rex sig {make FILE [--out DB] [--binary]|match FILE --db DB} | rex similar FILE --va 0xADDRESS [--limit N] [--min-score N] [--db DB] | rex bsim build FILE [--out DB] [--limit N] | rex deps FILE [--limit N] | rex resolve FILE [--name SUBSTR] [--limit N] [--cursor 0xOFFSET] | rex index FILE [--rebuild] | rex graph FILE [--va 0xADDRESS|--kind KIND] [--cursor 0xOFFSET] [--limit N] | rex {ir|dataflow} FILE --va 0xADDRESS [--limit N] | rex demangle NAME | rex mcp | rex --version"
 pub const BAD_ADDRESS: str = "expected 0x followed by one to sixteen hexadecimal digits"
 
 pub fn parse_view(word: str) -> Option<View> {
@@ -65,8 +65,63 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         return print_answer(read_elf(arg_at(1), .InspectNative))?
     }
     let end = if n > 0 && arg_at(n - 1) == "--json" { n - 1 } else { n }
-    if end == 2 && (first == "summary" || first == "dynamic" || first == "notes" || first == "segments" || first == "analyze") {
+    if end >= 2 && first == "analyze" {
+        let timeout_ms: u64 = 0
+        let threads: u64 = 0
+        let i: u64 = 2
+        while i < end {
+            if i + 1 < end && arg_at(i) == "--timeout-ms" {
+                timeout_ms = std.num.parse_u64(arg_at(i + 1)) ?? 0
+                i += 2
+                continue
+            }
+            if i + 1 < end && arg_at(i) == "--threads" {
+                threads = std.num.parse_u64(arg_at(i + 1)) ?? 0
+                i += 2
+                continue
+            }
+            std.sys.Stdio.eprintln(USAGE); return 2
+        }
+        return print_analysis("analyze", arg_at(1), timeout_ms, threads, 0, "")?
+    }
+    if end == 2 && (first == "summary" || first == "dynamic" || first == "notes" || first == "segments" || first == "ctf" || first == "core" || first == "debuginfo") {
         return print_analysis(first, arg_at(1), 0, 0, 0, "")?
+    }
+    if end >= 2 && first == "foreign" {
+        let fmt = "raw"
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            if arg_at(i) == "--format" { fmt = arg_at(i + 1) }
+            else { std.sys.Stdio.eprintln(USAGE); return 2 }
+            i += 2
+        }
+        let mode: u64 = if fmt == "pe" { 0 } else if fmt == "macho" { 1 } else if fmt == "aarch64" { 2 } else if fmt == "raw" { 3 } else {
+            std.sys.Stdio.eprintln(USAGE); return 2
+        }
+        return print_analysis("foreign", arg_at(1), mode, 0, 0, "")?
+    }
+    if end >= 2 && (first == "btf" || first == "go") {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let filter = ""
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                "--name" => { filter = value },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis(first, arg_at(1), cursor, limit, 0, filter)?
     }
     if end == 2 && first == "demangle" {
         return print_analysis("demangle", "", 0, 0, 0, arg_at(1))?
@@ -380,6 +435,224 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         let arg: u64 = if have_va { va } else { cursor }
         return print_analysis("graph", arg_at(1), mode, arg, limit, kind)?
     }
+    if end >= 2 && first == "debug" {
+        let va: u64 = 0
+        let steps: u64 = 0
+        let timeout_ms: u64 = 2000
+        let args = std.bytes.Bytes.new()
+        let have_arg = false
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal address"); return 2 }
+                    va = v
+                },
+                "--steps" => { steps = std.num.parse_u64(value) ?? 0 },
+                "--timeout-ms" => { timeout_ms = std.num.parse_u64(value) ?? 0 },
+                "--arg" => {
+                    if have_arg { args.push_byte('|') }
+                    args.push_str(value); have_arg = true
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        let argstr = std.bytes.Bytes.into_str(move args) ?? ""
+        return print_analysis("debug", arg_at(1), va, steps, timeout_ms, argstr)?
+    }
+    if end >= 2 && first == "emu" {
+        let va: u64 = 0
+        let have_va = false
+        let max_steps: u64 = 1024
+        let args = std.bytes.Bytes.new()
+        let have_arg = false
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal address"); return 2 }
+                    va = v; have_va = true
+                },
+                "--max-steps" => { max_steps = std.num.parse_u64(value) ?? 0 },
+                "--arg" => {
+                    if have_arg { args.push_byte(',') }
+                    args.push_str(value); have_arg = true
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if !have_va { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let argstr = std.bytes.Bytes.into_str(move args) ?? ""
+        return print_analysis("emu", arg_at(1), va, max_steps, 0, argstr)?
+    }
+    if end >= 3 && first == "diff" {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let i: u64 = 3
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("diff", arg_at(1), cursor, limit, 0, arg_at(2))?
+    }
+    if end >= 4 && first == "patch" && (arg_at(1) == "preview" || arg_at(1) == "apply") {
+        let is_apply = arg_at(1) == "apply"
+        let path = arg_at(2)
+        let va: u64 = 0
+        let have_va = false
+        let hex = ""
+        let out = ""
+        let token = ""
+        let i: u64 = 3
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_address", message: BAD_ADDRESS.clone() })); return 2 }
+                    va = v; have_va = true
+                },
+                "--bytes" => { hex = value },
+                "--out" => { out = value },
+                "--token" => { token = value },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if !have_va || hex.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if !is_apply { return print_analysis("patch-preview", path, va, 0, 0, hex)? }
+        if out.is_empty() || token.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let enc = std.bytes.Bytes.new()
+        enc.push_str(hex); enc.push_byte('|'); enc.push_str(out); enc.push_byte('|'); enc.push_str(token)
+        let encs = std.bytes.Bytes.into_str(move enc) ?? ""
+        return print_analysis("patch-apply", path, va, 0, 0, encs)?
+    }
+    if end >= 4 && first == "annotate" {
+        let va: u64 = 0
+        let have_va = false
+        let kind: u64 = 0
+        let text = ""
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal address"); return 2 }
+                    va = v; have_va = true
+                },
+                "--kind" => {
+                    kind = if value == "name" { 0 } else if value == "comment" { 1 } else if value == "type" { 2 } else if value == "bookmark" { 3 } else {
+                        std.sys.Stdio.eprintln(USAGE); return 2
+                    }
+                },
+                "--text" => { text = value },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if !have_va { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return print_analysis("annotate", arg_at(1), va, kind, 0, text)?
+    }
+    if end >= 2 && first == "annotations" {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            match arg_at(i) {
+                "--limit" => { limit = std.num.parse_u64(arg_at(i + 1)) ?? 0 },
+                "--cursor" => {
+                    let .Some(c) = parse_va(arg_at(i + 1)) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("annotations", arg_at(1), cursor, limit, 0, "")?
+    }
+    if end >= 4 && first == "unannotate" {
+        let va: u64 = 0
+        let have_va = false
+        let kind: u64 = 255
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let value = arg_at(i + 1)
+            match arg_at(i) {
+                "--va" => {
+                    let .Some(v) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal address"); return 2 }
+                    va = v; have_va = true
+                },
+                "--kind" => {
+                    kind = if value == "name" { 0 } else if value == "comment" { 1 } else if value == "type" { 2 } else if value == "bookmark" { 3 } else { 255 }
+                },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        if !have_va { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return print_analysis("unannotate", arg_at(1), va, kind, 0, "")?
+    }
+    if end >= 3 && first == "cache" && arg_at(1) == "gc" {
+        let dir = ""
+        let max_age: u64 = 0
+        let i: u64 = 2
+        if i < end && !arg_at(i).starts_with("--") { dir = arg_at(i); i += 1 }
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            if arg_at(i) == "--max-age" { max_age = std.num.parse_u64(arg_at(i + 1)) ?? 0 }
+            else { std.sys.Stdio.eprintln(USAGE); return 2 }
+            i += 2
+        }
+        return print_analysis("cachegc", dir, max_age, 0, 0, "")?
+    }
+    if end >= 3 && first == "query" {
+        let op = arg_at(1)
+        let path = arg_at(2)
+        let a: u64 = 0
+        let b: u64 = 0
+        let c: u64 = 0
+        let qname = ""
+        let i: u64 = 3
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--a" => { a = parse_va(value) ?? 0 },
+                "--b" => { b = parse_va(value) ?? 0 },
+                "--c" => { c = parse_va(value) ?? 0 },
+                "--name" => { qname = value },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        let allowed = op == "summary" || op == "funcs" || op == "func" || op == "cfg" || op == "callgraph" || op == "refs" || op == "bytes" || op == "search" || op == "line" || op == "decompile" || op == "dwarf" || op == "btf" || op == "ctf" || op == "go" || op == "core" || op == "debuginfo" || op == "ir" || op == "dataflow" || op == "similar" || op == "graph" || op == "deps" || op == "resolve" || op == "vtables" || op == "ar" || op == "wstrings" || op == "inline" || op == "decompile-all"
+        if !allowed { std.sys.Stdio.eprintln(encode_rejected(Rejected { code: "invalid_query", message: "operation is not in the read-only query capability set" })); return 2 }
+        return print_analysis(op, path, a, b, c, qname)?
+    }
     if end >= 4 && first == "bsim" && arg_at(1) == "build" {
         let path = arg_at(2)
         let out = ""
@@ -398,6 +671,26 @@ priv fn cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, X86Decoder, StaticAnalyze
         }
         if out.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
         return print_analysis("bsim", path, limit, 0, 0, out)?
+    }
+    if end >= 2 && first == "ar" {
+        let cursor: u64 = 0
+        let limit: u64 = 64
+        let i: u64 = 2
+        while i < end {
+            if i + 1 >= end { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let flag = arg_at(i)
+            let value = arg_at(i + 1)
+            match flag {
+                "--cursor" => {
+                    let .Some(c) = parse_va(value) else { std.sys.Stdio.eprintln("invalid hexadecimal cursor"); return 2 }
+                    cursor = c
+                },
+                "--limit" => { limit = std.num.parse_u64(value) ?? 0 },
+                _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+            }
+            i += 2
+        }
+        return print_analysis("ar", arg_at(1), cursor, limit, 0, "")?
     }
     if end >= 4 && (first == "similar" || first == "bsim") && arg_at(2) == "--va" {
         let .Some(va) = parse_va(arg_at(3)) else {

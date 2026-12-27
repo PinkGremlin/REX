@@ -194,6 +194,15 @@ static int parse_note_block(const uint8_t *p, uint64_t size, const char *section
             else if (type == 3) tn = "GNU_BUILD_ID";
             else if (type == 4) tn = "GNU_GOLD_VERSION";
             else if (type == 5) tn = "GNU_PROPERTY_TYPE_0";
+        } else if (owner_len == 4 && memcmp(owner, "CORE", 4) == 0) {
+            if (type == 1) tn = "NT_PRSTATUS";
+            else if (type == 2) tn = "NT_PRFPREG";
+            else if (type == 3) tn = "NT_PRPSINFO";
+            else if (type == 4) tn = "NT_TASKSTRUCT";
+            else if (type == 6) tn = "NT_AUXV";
+            else if (type == 0x46494c45u) tn = "NT_FILE";
+            else if (type == 0x53494749u) tn = "NT_SIGINFO";
+            else if (type == 0x202u) tn = "NT_X86_XSTATE";
         }
         if (tn) {
             buf_key(out, "type_name", &first);
@@ -278,6 +287,157 @@ static int parse_note_block(const uint8_t *p, uint64_t size, const char *section
             /* GNU owner with trailing NUL after trim? namesz includes NUL; owner_len
                becomes 3 above, this branch is for weird padding. */
             handled = 0;
+        }
+        if (!handled && owner_len == 4 && memcmp(owner, "CORE", 4) == 0) {
+            if (type == 1 && descsz >= 112) {
+                buf_key(out, "prstatus", &first);
+                buf_ch(out, '{');
+                int f2 = 1;
+                buf_dec_field(out, "cursig", (uint16_t)rex_rd16(desc + 12), &f2);
+                buf_i64_field(out, "pid", (int32_t)rex_rd32(desc + 32), &f2);
+                buf_i64_field(out, "ppid", (int32_t)rex_rd32(desc + 36), &f2);
+                buf_i64_field(out, "pgrp", (int32_t)rex_rd32(desc + 40), &f2);
+                buf_i64_field(out, "sid", (int32_t)rex_rd32(desc + 44), &f2);
+                if (descsz >= 112 + 27 * 8) {
+                    static const char *regnames[27] = {
+                        "r15","r14","r13","r12","rbp","rbx","r11","r10","r9","r8",
+                        "rax","rcx","rdx","rsi","rdi","orig_rax","rip","cs","eflags",
+                        "rsp","ss","fs_base","gs_base","ds","es","fs","gs"
+                    };
+                    buf_key(out, "regs", &f2);
+                    buf_ch(out, '{');
+                    int rf = 1;
+                    for (int ri = 0; ri < 27; ++ri)
+                        buf_hex_field(out, regnames[ri], rex_rd64(desc + 112 + (uint64_t)ri * 8), &rf);
+                    buf_ch(out, '}');
+                }
+                buf_i64_field(out, "fpvalid", descsz >= 332 ? (int32_t)rex_rd32(desc + 328) : 0, &f2);
+                buf_ch(out, '}');
+                handled = 1;
+            } else if (type == 3 && descsz >= 56) {
+                buf_key(out, "prpsinfo", &first);
+                buf_ch(out, '{');
+                int f2 = 1;
+                buf_dec_field(out, "state", desc[0], &f2);
+                buf_dec_field(out, "sname", desc[1], &f2);
+                buf_dec_field(out, "zomb", desc[2], &f2);
+                buf_i64_field(out, "nice", (int8_t)desc[3], &f2);
+                buf_hex_field(out, "flags", descsz >= 16 ? rex_rd64(desc + 8) : 0, &f2);
+                buf_dec_field(out, "uid", descsz >= 20 ? rex_rd32(desc + 16) : 0, &f2);
+                buf_dec_field(out, "gid", descsz >= 24 ? rex_rd32(desc + 20) : 0, &f2);
+                buf_i64_field(out, "pid", (int32_t)rex_rd32(desc + 24), &f2);
+                buf_i64_field(out, "ppid", (int32_t)rex_rd32(desc + 28), &f2);
+                buf_i64_field(out, "pgrp", (int32_t)rex_rd32(desc + 32), &f2);
+                buf_i64_field(out, "sid", (int32_t)rex_rd32(desc + 36), &f2);
+                buf_key(out, "fname", &f2);
+                size_t fn = descsz >= 56 ? 16 : 0;
+                const uint8_t *fp = desc + 40;
+                while (fn > 0 && fp[fn - 1] == 0) fn--;
+                buf_json_str(out, fp, fn);
+                buf_key(out, "args", &f2);
+                size_t an = descsz > 56 ? (descsz - 56 < 80 ? (size_t)(descsz - 56) : 80) : 0;
+                const uint8_t *ap = desc + 56;
+                while (an > 0 && ap[an - 1] == 0) an--;
+                buf_json_str(out, ap, an);
+                buf_ch(out, '}');
+                handled = 1;
+            } else if (type == 6 && descsz >= 16) {
+                buf_key(out, "auxv", &first);
+                buf_ch(out, '[');
+                int af = 1;
+                uint64_t n = descsz / 16;
+                if (n > 256) n = 256;
+                for (uint64_t ai = 0; ai < n; ++ai) {
+                    uint64_t atype = rex_rd64(desc + ai * 16);
+                    uint64_t aval = rex_rd64(desc + ai * 16 + 8);
+                    if (!af) buf_ch(out, ',');
+                    af = 0;
+                    buf_ch(out, '{');
+                    int f2 = 1;
+                    buf_dec_field(out, "type", atype, &f2);
+                    const char *an = NULL;
+                    switch (atype) {
+                    case 0: an = "AT_NULL"; break;
+                    case 2: an = "AT_EXECFD"; break;
+                    case 3: an = "AT_PHDR"; break;
+                    case 4: an = "AT_PHENT"; break;
+                    case 5: an = "AT_PHNUM"; break;
+                    case 6: an = "AT_PAGESZ"; break;
+                    case 7: an = "AT_BASE"; break;
+                    case 8: an = "AT_FLAGS"; break;
+                    case 9: an = "AT_ENTRY"; break;
+                    case 11: an = "AT_UID"; break;
+                    case 12: an = "AT_EUID"; break;
+                    case 13: an = "AT_GID"; break;
+                    case 14: an = "AT_EGID"; break;
+                    case 15: an = "AT_PLATFORM"; break;
+                    case 16: an = "AT_HWCAP"; break;
+                    case 17: an = "AT_CLKTCK"; break;
+                    case 23: an = "AT_SECURE"; break;
+                    case 24: an = "AT_BASE_PLATFORM"; break;
+                    case 25: an = "AT_RANDOM"; break;
+                    case 26: an = "AT_HWCAP2"; break;
+                    case 31: an = "AT_EXECFN"; break;
+                    case 33: an = "AT_SYSINFO_EHDR"; break;
+                    case 51: an = "AT_MINSIGSTKSZ"; break;
+                    default: break;
+                    }
+                    if (an) {
+                        buf_key(out, "name", &f2);
+                        buf_json_cstr(out, an, strlen(an));
+                    }
+                    buf_hex_field(out, "value", aval, &f2);
+                    buf_ch(out, '}');
+                    if (atype == 0) break;
+                }
+                buf_ch(out, ']');
+                handled = 1;
+            } else if (type == 0x46494c45u && descsz >= 8) {
+                uint64_t nfiles = rex_rd64(desc);
+                if (nfiles > 1024) nfiles = 1024;
+                uint64_t hdr = 8 + nfiles * 24;
+                if (hdr <= descsz) {
+                    buf_key(out, "files", &first);
+                    buf_ch(out, '[');
+                    uint64_t strpos = hdr;
+                    for (uint64_t fi = 0; fi < nfiles; ++fi) {
+                        const uint8_t *fe = desc + 8 + fi * 24;
+                        uint64_t start = rex_rd64(fe);
+                        uint64_t end = rex_rd64(fe + 8);
+                        uint64_t foff = rex_rd64(fe + 16);
+                        uint64_t p0 = strpos;
+                        while (strpos < descsz && desc[strpos] != 0) strpos++;
+                        if (strpos >= descsz) break;
+                        if (fi) buf_ch(out, ',');
+                        buf_ch(out, '{');
+                        int f2 = 1;
+                        buf_hex_field(out, "start", start, &f2);
+                        buf_hex_field(out, "end", end, &f2);
+                        buf_hex_field(out, "file_offset", foff, &f2);
+                        buf_key(out, "path", &f2);
+                        buf_json_str(out, desc + p0, (size_t)(strpos - p0));
+                        buf_ch(out, '}');
+                        strpos++;
+                    }
+                    buf_ch(out, ']');
+                    handled = 1;
+                }
+            } else if (type == 0x202u) {
+                buf_key(out, "xstate_size", &first);
+                buf_dec(out, descsz);
+                handled = 1;
+            } else if (type == 0x53494749u && descsz >= 12) {
+                buf_key(out, "siginfo", &first);
+                buf_ch(out, '{');
+                int f2 = 1;
+                buf_i64_field(out, "signo", (int32_t)rex_rd32(desc), &f2);
+                buf_i64_field(out, "code", (int32_t)rex_rd32(desc + 4), &f2);
+                buf_i64_field(out, "errno", (int32_t)rex_rd32(desc + 8), &f2);
+                if (descsz >= 16)
+                    buf_hex_field(out, "addr", rex_rd64(desc + 8), &f2);
+                buf_ch(out, '}');
+                handled = 1;
+            }
         }
         if (!handled) {
             buf_key(out, "desc_hex", &first);
@@ -564,6 +724,8 @@ static int emit_relocations(Buf *out, uint64_t cursor, uint64_t limit,
                 const uint8_t *p = G.map + rs->off + j * esz;
                 RexRel rel;
                 rel.off = rex_rd64(p);
+                if (G.e_type == 1 && targetsec && (targetsec->flags & 2))
+                    rel.off = targetsec->addr + rel.off;
                 rel.info = rex_rd64(p + 8);
                 rel.rela = rela;
                 rel.addend = rela ? (int64_t)rex_rd64(p + 16) : 0;
@@ -591,7 +753,10 @@ static int emit_relocations(Buf *out, uint64_t cursor, uint64_t limit,
                             buf_dec_field(out, "symbol_index", symidx, &f);
                             emit_symbol_name(strtab, strsz, sym.name_off, out, "symbol", &f);
                             if (sym.value) {
-                                buf_hex_field(out, "symbol_value", sym.value, &f);
+                                uint64_t sv = sym.value;
+                                if (G.e_type == 1 && sym.shndx > 0 && sym.shndx < G.shnum)
+                                    sv = G.secs[sym.shndx].addr + sym.value;
+                                buf_hex_field(out, "symbol_value", sv, &f);
                             }
                             if (symsec->type == 11) {
                                 int has = 0;
@@ -808,8 +973,11 @@ static void emit_summary(Buf *out)
     buf_key(out, "arch", &f);
     buf_json_cstr(out, "x86_64", 6);
     buf_key(out, "type", &f);
-    buf_json_cstr(out, G.e_type == 2 ? "ET_EXEC" : G.e_type == 3 ? "ET_DYN" : "ET_OTHER",
-                  strlen(G.e_type == 2 ? "ET_EXEC" : G.e_type == 3 ? "ET_DYN" : "ET_OTHER"));
+    {
+        const char *et = G.e_type == 1 ? "ET_REL" : G.e_type == 2 ? "ET_EXEC"
+            : G.e_type == 3 ? "ET_DYN" : G.e_type == 4 ? "ET_CORE" : "ET_OTHER";
+        buf_json_cstr(out, et, strlen(et));
+    }
     buf_hex_field(out, "entry", G.e_entry, &f);
     buf_hex_field(out, "size", G.size, &f);
 
@@ -992,8 +1160,20 @@ static void emit_summary_v2(Buf *out)
     buf_dec_field(out, "schema_version", 1, &f);
     buf_key(out, "format", &f); buf_json_cstr(out, "ELF64", 5);
     buf_key(out, "arch", &f); buf_json_cstr(out, "x86_64", 6);
-    const char *typ = G.e_type == 2 ? "ET_EXEC" : G.e_type == 3 ? "ET_DYN" : "ET_OTHER";
+    const char *typ = G.e_type == 1 ? "ET_REL" : G.e_type == 2 ? "ET_EXEC"
+        : G.e_type == 3 ? "ET_DYN" : G.e_type == 4 ? "ET_CORE" : "ET_OTHER";
     buf_key(out, "elf_type", &f); buf_json_cstr(out, typ, strlen(typ));
+    buf_bool_field(out, "relocatable", G.e_type == 1, &f);
+    buf_bool_field(out, "core", G.e_type == 4, &f);
+    if (G.e_type == 4) {
+        uint64_t nload = 0, nnote = 0;
+        for (uint32_t i = 0; G.ph_valid && i < G.phnum; ++i) {
+            if (G.phdrs[i].type == 1) nload++;
+            if (G.phdrs[i].type == 4) nnote++;
+        }
+        buf_dec_field(out, "core_load_segments", nload, &f);
+        buf_dec_field(out, "core_note_segments", nnote, &f);
+    }
     buf_hex_field(out, "entry", G.e_entry, &f);
     buf_hex_field(out, "file_size", G.size, &f);
     buf_dec_field(out, "phnum", G.ph_valid ? G.phnum : 0, &f);
@@ -1031,6 +1211,7 @@ static void emit_summary_v2(Buf *out)
         for (uint32_t i = 0; i < G.shnum; ++i) {
             const RexSec *s = &G.secs[i];
             if (s->name_len >= 6 && memcmp(s->name, ".debug", 6) == 0) has_debug = 1;
+            if (s->name_len >= 7 && memcmp(s->name, ".zdebug", 7) == 0) has_debug = 1;
             if (sec_name_eq(s, ".eh_frame")) has_eh = 1;
             if (sec_name_eq(s, ".note.gnu.build-id")) has_build_id = 1;
         }
@@ -1041,6 +1222,55 @@ static void emit_summary_v2(Buf *out)
     buf_bool_field(out, "full_relro", has_relro && G.dyn.bind_now, &f);
     buf_bool_field(out, "writable_executable", we, &f);
     buf_bool_field(out, "debug_info", has_debug, &f);
+    int debug_compressed = 0;
+    if (G.secs) {
+        for (uint32_t i = 0; i < G.shnum; ++i) {
+            const RexSec *s2 = &G.secs[i];
+            if ((s2->flags & 0x800u) && s2->name_len >= 6
+                && memcmp(s2->name, ".debug", 6) == 0)
+                debug_compressed = 1;
+            if (s2->name_len >= 7 && memcmp(s2->name, ".zdebug", 7) == 0)
+                debug_compressed = 1;
+        }
+    }
+    buf_bool_field(out, "debug_compressed", debug_compressed, &f);
+    if (debug_compressed) {
+        const char *comp = "unknown";
+        int kinds = 0;
+        if (G.secs) {
+            for (uint32_t i = 0; i < G.shnum; ++i) {
+                const RexSec *s2 = &G.secs[i];
+                if (s2->name_len >= 7 && memcmp(s2->name, ".zdebug", 7) == 0) {
+                    comp = "zdebug"; kinds |= 1;
+                } else if ((s2->flags & 0x800u) && s2->name_len >= 6
+                           && memcmp(s2->name, ".debug", 6) == 0) {
+                    if (s2->size >= 4 && s2->off <= G.size
+                        && s2->size <= G.size - s2->off) {
+                        uint32_t ct = rex_rd32(G.map + s2->off);
+                        if (ct == 1) { comp = "zlib"; kinds |= 2; }
+                        else if (ct == 2) { comp = "zstd"; kinds |= 4; }
+                        else { comp = "unknown"; kinds |= 8; }
+                    }
+                }
+            }
+        }
+        int nk = (kinds & 1) + ((kinds & 2) != 0) + ((kinds & 4) != 0) + ((kinds & 8) != 0);
+        if (nk > 1) comp = "mixed";
+        buf_key(out, "debug_compression", &f);
+        buf_json_cstr(out, comp, strlen(comp));
+        if (kinds & 4)
+            buf_bool_field(out, "debug_compression_unsupported", 1, &f);
+    }
+    const RexSec *altsec = find_section_name(".gnu_debugaltlink");
+    if (altsec) {
+        ensure_alt_debug_file();
+        buf_bool_field(out, "has_debugaltlink", 1, &f);
+        if (G.dbg_alt_name[0]) {
+            buf_key(out, "debug_altlink", &f);
+            buf_json_cstr(out, G.dbg_alt_name, strlen(G.dbg_alt_name));
+        }
+        buf_bool_field(out, "debug_alt_valid", G.dbg_alt_valid, &f);
+    }
     buf_bool_field(out, "eh_frame", has_eh, &f);
     buf_bool_field(out, "build_id", has_build_id, &f);
 

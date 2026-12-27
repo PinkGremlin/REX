@@ -64,10 +64,14 @@ static int wl_push(WorkList *w, uint64_t va)
         if (!wl_rehash(w, w->hcap * 2))
             return 0;
     }
+    if (w->count >= AN_MAX_CFG_BLOCKS + 1)
+        return 0;
     if (w->count == w->cap) {
         size_t nc = w->cap ? w->cap * 2 : 64;
         if (nc > AN_MAX_CFG_BLOCKS + 1)
             nc = AN_MAX_CFG_BLOCKS + 1;
+        if (nc <= w->cap)
+            return 0;
         uint64_t *next = realloc(w->items, nc * sizeof *next);
         if (!next)
             return 0;
@@ -267,6 +271,12 @@ static void cfg_add_edge(CFG *cfg, RBlock *b, uint64_t target, uint8_t kind);
    its interior. The prefix falls through to the new suffix block. */
 static int cfg_split_at(CFG *cfg, uint64_t target)
 {
+    size_t max_blocks = cfg->light ? 1024u : AN_MAX_CFG_BLOCKS;
+    if (cfg->nblocks >= max_blocks) {
+        cfg->stop = 1;
+        snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "block_limit");
+        return 0;
+    }
     if (cfg->nbsorted == 0)
         return 0;
     size_t lo = 0, hi = cfg->nbsorted;
@@ -325,7 +335,8 @@ static int cfg_split_at(CFG *cfg, uint64_t target)
 
 static RBlock *cfg_new_block(CFG *cfg, uint64_t start)
 {
-    if (cfg->nblocks == AN_MAX_CFG_BLOCKS) {
+    size_t max_blocks = cfg->light ? 1024u : AN_MAX_CFG_BLOCKS;
+    if (cfg->nblocks >= max_blocks) {
         cfg->stop = 1;
         snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "block_limit");
         return NULL;

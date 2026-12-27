@@ -32,8 +32,10 @@ static void emit_analyze_json(Buf *out, const AnalyzeStats *stp)
     buf_bool_field(out, "scan_limited", st->scan_limited, &first);
     buf_bool_field(out, "discovery_limited", st->discovery_limited, &first);
     buf_bool_field(out, "decoder_error", st->decoder_error, &first);
+    buf_bool_field(out, "timed_out", g_timed_out, &first);
+    if (g_timeout_ms) buf_dec_field(out, "timeout_ms", g_timeout_ms, &first);
     buf_key(out, "stop_reason", &first);
-    const char *reason = st->scan_limited ? "scan_limit" :
+    const char *reason = g_timed_out ? "timeout" : st->scan_limited ? "scan_limit" :
                          st->decoder_error ? "decoder_error" : "complete";
     buf_json_cstr(out, reason, strlen(reason));
     buf_ch(out, '}');
@@ -58,9 +60,9 @@ static int emit_analyze_query(Buf *out)
     discover_functions_recursive(&G.funcs, &G.nfuncs, &G.capfuncs, &st, NULL, 0);
     if (G.funcs && G.nfuncs)
         merge_functions(G.funcs, G.nfuncs);
-    expand_gap_functions(&st);
-    G.funcs_expanded = 1;
-    func_cache_save(&st);
+    if (!g_timed_out) expand_gap_functions(&st);
+    G.funcs_expanded = !g_timed_out;
+    if (!g_timed_out) func_cache_save(&st);
     emit_analyze_json(out, &st);
     return AN_OK;
 }
@@ -113,7 +115,32 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         int drc = finish_output(out, out_cap, &dres);
         return drc == AN_OK ? dres : drc;
     }
+    if (op_len == 7 && memcmp(op, "cachegc", 7) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_cache_gc_query(&g_out, path, path_len, a);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 5 && memcmp(op, "debug", 5) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_debug_query(&g_out, path, path_len, a, b, c, name, name_len);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 7 && memcmp(op, "foreign", 7) == 0) {
+        buf_reset(&g_out);
+        int rc = emit_foreign_query(&g_out, path, path_len, a);
+        if (rc != AN_OK) return rc;
+        int32_t result = 0;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
     int raw_ok = (op_len == 8 && memcmp(op, "wstrings", 8) == 0)
+        || (op_len == 2 && memcmp(op, "ar", 2) == 0)
         || (op_len == 6 && memcmp(op, "search", 6) == 0 && (a == 0 || a == 2));
     int rc = raw_ok ? analysis_open_mode(path, path_len, 0)
                     : analysis_open(path, path_len);
@@ -129,6 +156,13 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         return rc == AN_OK ? result : rc;
     }
     if (op_len == 7 && memcmp(op, "analyze", 7) == 0) {
+        uint64_t timeout_ms = a;
+        if (!timeout_ms) {
+            const char *envt = getenv("REX_TIMEOUT_MS");
+            if (envt && *envt) timeout_ms = strtoull(envt, NULL, 10);
+        }
+        analysis_set_timeout(timeout_ms);
+        analysis_set_threads(b);
         rc = emit_analyze_query(&g_out);
         if (rc != AN_OK)
             return rc;
@@ -139,6 +173,78 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = emit_vtables_query(&g_out, b ? b : 64);
         if (rc != AN_OK)
             return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 3 && memcmp(op, "btf", 3) == 0) {
+        rc = emit_btf_query(&g_out, a, b ? b : 64, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 3 && memcmp(op, "ctf", 3) == 0) {
+        rc = emit_ctf_query(&g_out);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 2 && memcmp(op, "go", 2) == 0) {
+        rc = emit_go_pcln_query(&g_out, a, b ? b : 64, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 4 && memcmp(op, "core", 4) == 0) {
+        rc = emit_core_query(&g_out);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 9 && memcmp(op, "debuginfo", 9) == 0) {
+        rc = emit_debuginfo_query(&g_out);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 4 && memcmp(op, "diff", 4) == 0) {
+        rc = emit_diff_query(&g_out, name, name_len, a, b ? b : 64);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 13 && memcmp(op, "patch-preview", 13) == 0) {
+        rc = emit_patch_preview(&g_out, a, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 11 && memcmp(op, "patch-apply", 11) == 0) {
+        rc = emit_patch_apply(&g_out, a, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 8 && memcmp(op, "annotate", 8) == 0) {
+        rc = emit_annotate_query(&g_out, 0, 64, a, b, name, name_len);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 11 && memcmp(op, "annotations", 11) == 0) {
+        rc = emit_annotations_list(&g_out, a, b ? b : 64);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 10 && memcmp(op, "unannotate", 10) == 0) {
+        rc = emit_unannotate_query(&g_out, a, b);
+        if (rc != AN_OK) return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 3 && memcmp(op, "emu", 3) == 0) {
+        rc = emit_emu_query(&g_out, a, b, name, name_len);
+        if (rc != AN_OK) return rc;
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
@@ -286,6 +392,13 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     }
     if (op_len == 3 && memcmp(op, "plt", 3) == 0) {
         rc = emit_plt_query(&g_out, a, b ? b : 64);
+        if (rc != AN_OK)
+            return rc;
+        rc = finish_output(out, out_cap, &result);
+        return rc == AN_OK ? result : rc;
+    }
+    if (op_len == 2 && memcmp(op, "ar", 2) == 0) {
+        rc = emit_ar_query(&g_out, a, b ? b : 64);
         if (rc != AN_OK)
             return rc;
         rc = finish_output(out, out_cap, &result);

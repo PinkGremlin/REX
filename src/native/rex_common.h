@@ -173,7 +173,7 @@ static inline int rex_validate_elf_header(const uint8_t *h, uint64_t size)
     if (h[6] != 1 || rex_rd32(h + 20) != 1 || rex_rd16(h + 52) != 64)
         return -7;
     uint16_t kind = rex_rd16(h + 16);
-    if (kind != 2 && kind != 3)
+    if (kind != 1 && kind != 2 && kind != 3 && kind != 4)
         return -8;
     return 0;
 }
