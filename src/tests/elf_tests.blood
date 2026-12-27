@@ -4301,6 +4301,248 @@ eocd=struct.pack('<IHHHHIIH',0x06054b50,0,0,65535,65535,len(central),0,0)
 }
 
 
+
+@tag("integration")
+test "Mach-O Objective-C metadata and chained fixups decode classes and members" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-objc")?
+        defer dir.close_quiet()
+        let script = r#"import struct, sys
+from pathlib import Path
+
+def build(outpath, chained=False):
+    data = bytearray(0x6000)
+    # strings in __TEXT,__cstring at VA 0x100001000 / file 0x1000
+    strs = {
+        'Base': 0x100001000, 'MyClass': 0x100001010, 'doThing:': 0x100001020,
+        'v24@0:8@16': 0x100001030, 'value': 0x100001040, 'i': 0x100001050,
+        'MyProto': 0x100001060, 'protoMethod:': 0x100001070, 'v16@0:8': 0x100001080,
+        'Ti,N': 0x100001090, 'Extra': 0x1000010a0, 'classMethod:': 0x1000010b0,
+        'extraMethod:': 0x1000010c0,
+    }
+    for s, va in strs.items():
+        off = 0x1000 + (va - 0x100001000)
+        data[off:off+len(s)] = s.encode()
+        data[off+len(s)] = 0
+    def put32(va, v): struct.pack_into('<I', data, 0x2000 + (va - 0x100002000), v & 0xffffffff)
+    def put64(va, v): struct.pack_into('<Q', data, 0x2000 + (va - 0x100002000), v & 0xffffffffffffffff)
+    ptr_slots = []
+    def putp(va, v, ptr=True):
+        put64(va, v)
+        if ptr: ptr_slots.append(va)
+    def ro(va, name, methods=0, protos=0, ivars=0, props=0, flags=1, istart=8, isize=24):
+        put32(va, flags); put32(va+4, istart); put32(va+8, isize); put32(va+12, 0)
+        putp(va+16, 0)                # ivarLayout
+        putp(va+24, name)             # name
+        putp(va+32, methods)
+        putp(va+40, protos)
+        putp(va+48, ivars)
+        putp(va+56, 0)                # weakIvarLayout
+        putp(va+64, props)
+    ro(0x100002100, strs['Base'], methods=0, protos=0, ivars=0, props=0, isize=16)
+    ro(0x100002150, strs['MyClass'], methods=0x100002300, protos=0x100002400,
+       ivars=0x100002500, props=0x100002600)
+    ro(0x1000021a0, strs['MyClass'], methods=0x100002380)
+    # big method list
+    put32(0x100002300, 24); put32(0x100002304, 1)
+    putp(0x100002308, strs['doThing:']); putp(0x100002310, strs['v24@0:8@16']); putp(0x100002318, 0x100001000)
+    # small relative class method list at 0x2380
+    put32(0x100002380, 0x8000000c); put32(0x100002384, 1)
+    e = 0x100002388
+    for i, tgt in enumerate([strs['classMethod:'], strs['v16@0:8'], 0x100001000]):
+        field_va = e + i*4
+        put32(field_va, (tgt - field_va) & 0xffffffff)
+    # protocol list
+    put64(0x100002400, 1, ) # count not ptr
+    putp(0x100002408, 0x100002440)
+    # protocol_t at 0x2440
+    for off in range(0, 64, 8): putp(0x100002440 + off, 0)
+    putp(0x100002440 + 72, 0); putp(0x100002440 + 80, 0); putp(0x100002440 + 88, 0)
+    putp(0x100002440 + 8, strs['MyProto'])
+    putp(0x100002440 + 24, 0x1000024c0)
+    putp(0x100002440 + 56, 0x100002600)
+    put32(0x100002440 + 64, 0x60); put32(0x100002440 + 68, 0)
+    # protocol method list at 0x24c0
+    put32(0x1000024c0, 24); put32(0x1000024c4, 1)
+    putp(0x1000024c8, strs['protoMethod:']); putp(0x1000024d0, strs['v16@0:8']); putp(0x1000024d8, 0x100001000)
+    # ivar list at 0x2500
+    put32(0x100002500, 32); put32(0x100002504, 1)
+    putp(0x100002508, 0x100002580)  # offset slot ptr
+    putp(0x100002510, strs['value'])
+    putp(0x100002518, strs['i'])
+    put32(0x100002520, 2); put32(0x100002524, 4)
+    put32(0x100002580, 8)
+    # property list at 0x2600
+    put32(0x100002600, 16); put32(0x100002604, 1)
+    putp(0x100002608, strs['value']); putp(0x100002610, strs['Ti,N'])
+    # category at 0x2680
+    putp(0x100002680, strs['Extra'])
+    putp(0x100002688, 0x100003040)
+    putp(0x100002690, 0x1000026c0)
+    putp(0x100002698, 0); putp(0x1000026a0, 0)
+    putp(0x1000026a8, 0); putp(0x1000026b0, 0)
+    # category method list at 0x26c0
+    put32(0x1000026c0, 24); put32(0x1000026c4, 1)
+    putp(0x1000026c8, strs['extraMethod:']); putp(0x1000026d0, strs['v16@0:8']); putp(0x1000026d8, 0x100001000)
+    # classlist at 0x2000
+    putp(0x100002000, 0x100003000)
+    putp(0x100002008, 0x100003040)
+    # class_t Base at 0x3000
+    for off in range(0, 40, 8): putp(0x100003000 + off, 0)
+    putp(0x100003000 + 32, 0x100002100)
+    # class_t MyClass at 0x3040
+    for off in range(0, 40, 8): putp(0x100003040 + off, 0)
+    putp(0x100003040 + 0, 0x100003080)
+    putp(0x100003040 + 8, 0x100003000)
+    putp(0x100003040 + 32, 0x100002150)
+    # class_t metaclass at 0x3080
+    for off in range(0, 40, 8): putp(0x100003080 + off, 0)
+    putp(0x100003080 + 32, 0x1000021a0)
+    # protolist, catlist, selrefs
+    putp(0x100003400, 0x100002440)
+    putp(0x100003420, 0x100002680)
+    putp(0x100003440, strs['doThing:'])
+    putp(0x100003448, strs['classMethod:'])
+
+    # load commands
+    def sect64(name, seg, addr, size, off, flags=0):
+        return struct.pack('<16s16sQQIIIIIIII', name, seg, addr, size, off, 0, 0, 0, flags, 0, 0, 0)
+    def seg64(name, vmaddr, vmsize, fileoff, filesize, sects):
+        cmdsz = 72 + 80 * len(sects)
+        hdr = struct.pack('<II16sQQQQIIII', 0x19, cmdsz, name, vmaddr, vmsize, fileoff, filesize, 7, 5, len(sects), 0)
+        return hdr + b''.join(sects)
+    text_sects = [sect64(b'__cstring', b'__TEXT', 0x100001000, 0x200, 0x1000, 2)]
+    data_sects = [
+        sect64(b'__objc_classlist', b'__DATA_CONST', 0x100002000, 0x10, 0x2000),
+        sect64(b'__objc_const', b'__DATA_CONST', 0x100002100, 0x800, 0x2100),
+        sect64(b'__objc_data', b'__DATA_CONST', 0x100003000, 0x400, 0x3000),
+        sect64(b'__objc_protolist', b'__DATA_CONST', 0x100003400, 0x8, 0x3400),
+        sect64(b'__objc_catlist', b'__DATA_CONST', 0x100003420, 0x8, 0x3420),
+        sect64(b'__objc_selrefs', b'__DATA_CONST', 0x100003440, 0x10, 0x3440),
+    ]
+    cmds = seg64(b'__TEXT', 0x100000000, 0x2000, 0, 0x2000, text_sects)
+    cmds += seg64(b'__DATA_CONST', 0x100002000, 0x2000, 0x2000, 0x2000, data_sects)
+    if chained:
+        # Build chains for pointer slots within __STATE fixed page size 0x1000 relative to __DATA_CONST.
+        bypage = {}
+        for va in sorted(set(ptr_slots)):
+            target = struct.unpack_from('<Q', data, 0x2000 + va - 0x100002000)[0]
+            if not target: continue
+            off_in_seg = va - 0x100002000
+            pg = off_in_seg // 0x1000
+            bypage.setdefault(pg, []).append((va, off_in_seg % 0x1000, target))
+        starts = []
+        for pg in range(2):
+            entries = bypage.get(pg, [])
+            if not entries:
+                starts.append((0xffff, []))
+            else:
+                first = entries[0][1]
+                chain = []
+                for idx, (va, off, target) in enumerate(entries):
+                    next_delta = 0
+                    if idx + 1 < len(entries):
+                        next_delta = entries[idx+1][1] - off
+                        assert next_delta % 4 == 0 and next_delta >= 4
+                    val = ((target - 0x100000000) & ((1<<36)-1)) | ((next_delta // 4) << 51)
+                    struct.pack_into('<Q', data, 0x2000 + va - 0x100002000, val)
+                    chain.append((va, target))
+                starts.append((first, chain))
+        # chained fixups payload at 0x5000
+        ch_off = 0x5000
+        # starts_in_image at offset 28: seg_count=2, offsets[0]=0, offsets[1]=12
+        seginfo = bytearray()
+        seginfo += struct.pack('<IHHQIH', 22 + 2*2, 0x1000, 6, 0x2000, 0, 2)
+        for first, _ in starts:
+            seginfo += struct.pack('<H', first)
+        starts_blob = struct.pack('<III', 2, 0, 12) + bytes(seginfo)
+        payload = struct.pack('<IIIIIII', 0, 28, 0, 0, 0, 1, 0) + starts_blob
+        chcmd = struct.pack('<IIII', 0x80000034, 16, ch_off, len(payload))
+        cmds += chcmd
+        data[ch_off:ch_off+len(payload)] = payload
+    ncmds = 3 if chained else 2
+    hdr = struct.pack('<IIIIIIII', 0xfeedfacf, 0x01000007, 3, 2, ncmds, len(cmds), 0, 0)
+    data[:32] = hdr
+    data[32:32+len(cmds)] = cmds
+    Path(outpath).write_bytes(bytes(data))
+
+d = Path(sys.argv[1])
+build(d / 'objc.macho', False)
+build(d / 'objc-chained.macho', True)
+(d / 'bad-objc.macho').write_bytes((d / 'objc.macho').read_bytes()[:16])
+"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = CHILD_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+
+        let raw = dir.join("objc.macho")?
+        let out = run_rex(["objc", raw.clone()])?
+        assert out.status == .Code(0) && out.stderr.is_empty()
+        assert out.stdout.contains("\"format\":\"Mach-O\"") && out.stdout.contains("\"classes_total\":2")
+        assert out.stdout.contains("\"classes_emitted\":2") && out.stdout.contains("\"name\":\"Base\"")
+        assert out.stdout.contains("\"name\":\"MyClass\"") && out.stdout.contains("\"superclass\":\"Base\"")
+        assert out.stdout.contains("\"name\":\"doThing:\"") && out.stdout.contains("\"types\":\"v24@0:8@16\"")
+        assert out.stdout.contains("\"name\":\"classMethod:\"") && out.stdout.contains("\"relative\":true")
+        assert out.stdout.contains("\"name\":\"value\"") && out.stdout.contains("\"type\":\"i\"")
+        assert out.stdout.contains("\"offset\":\"0x8\"") && out.stdout.contains("\"size\":\"0x4\"")
+        assert out.stdout.contains("\"attributes\":\"Ti,N\"") && out.stdout.contains("\"name\":\"MyProto\"")
+        assert out.stdout.contains("\"name\":\"Extra\"") && out.stdout.contains("\"class\":\"MyClass\"")
+        assert out.stdout.contains("\"selector_items\":[\"doThing:\",\"classMethod:\"]")
+        assert out.stdout.contains("\"selectors_truncated\":false")
+        assert out.stdout.contains("\"stop_reason\":\"end\"")
+
+        let page1 = run_rex(["objc", raw.clone(), "--limit", "1"])?
+        assert page1.status == .Code(0) && page1.stdout.contains("\"classes_emitted\":1")
+        assert page1.stdout.contains("\"next_cursor\":1") && page1.stdout.contains("\"stop_reason\":\"page_limit\"")
+        let page2 = run_rex(["objc", raw.clone(), "--cursor", "1", "--limit", "1"])?
+        assert page2.status == .Code(0) && page2.stdout.contains("\"classes_offset\":1")
+        assert page2.stdout.contains("\"classes_emitted\":1") && page2.stdout.contains("\"name\":\"MyClass\"")
+        assert page2.stdout.contains("\"stop_reason\":\"end\"") && !page2.stdout.contains("\"next_cursor\"")
+        let badcur = run_rex(["objc", raw.clone(), "--cursor", "3"])?
+        assert badcur.status == .Code(1) && badcur.stderr.contains("\"code\":\"invalid_cursor\"")
+
+        let chained = run_rex(["objc", dir.join("objc-chained.macho")?])?
+        assert chained.status == .Code(0) && chained.stderr.is_empty()
+        assert chained.stdout.contains("\"chained_fixups\":\"decoded\"")
+        assert chained.stdout.contains("\"fixup_count\":40")
+        assert chained.stdout.contains("\"name\":\"MyClass\"") && chained.stdout.contains("\"superclass\":\"Base\"")
+        assert chained.stdout.contains("\"name\":\"doThing:\"") && chained.stdout.contains("\"name\":\"MyProto\"")
+
+        let malformed = run_rex(["objc", dir.join("bad-objc.macho")?])?
+        assert malformed.status == .Code(1) && malformed.stderr.contains("\"code\":\"invalid_format\"")
+
+        let encoded = std.json.encode(raw)
+        let wire = frame(1, "server/discover", "", true)
+        wire.push(frame(2, "tools/list", "", true))
+        wire.push(frame(3, "tools/call", "\"name\":\"objc_info\",\"arguments\":{\"path\":$encoded,\"limit\":1}", true))
+        let mcp = mcp_exchange(wire)?
+        assert mcp.status == .Code(0) && mcp.stderr.is_empty()
+        let seen_list = false
+        let seen_call = false
+        for line in mcp.stdout.lines() {
+            if line.is_empty() { continue }
+            let reply = std.json.Cursor.new(line)
+            let id = reply.field("id")?.as_u64()?
+            if id == 2 {
+                let tools = reply.field("result")?.field("tools")?
+                let names = std.bytes.Bytes.new()
+                while tools.next_elem()? is .Some(tool) {
+                    names.push_str(tool.field("name")?.as_str()?)
+                    names.push_byte(' ')
+                }
+                assert (names.into_str() ?? "").contains("objc_info")
+                seen_list = true
+            } else if id == 3 {
+                let payload = std.text.from_utf8_slice(reply.field("result")?.field("structuredContent")?.raw())?
+                assert payload == page1.stdout.trim()
+                seen_call = true
+            }
+        }
+        assert seen_list && seen_call
+    }
+}
+
 @tag("integration")
 test "Windows PE deep metadata, COFF archives, CLR/IL and PDB analysis" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {

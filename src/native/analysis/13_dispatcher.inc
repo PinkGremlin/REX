@@ -191,6 +191,8 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
             fmt_rc = emit_pe_query(&g_out, path, path_len, a);
         else if (op_len == 5 && memcmp(op, "macho", 5) == 0)
             fmt_rc = emit_macho_query(&g_out, path, path_len, a, b);
+        else if (op_len == 4 && memcmp(op, "objc", 4) == 0)
+            fmt_rc = emit_objc_query(&g_out, path, path_len, a, b);
         else if (op_len == 5 && memcmp(op, "class", 5) == 0)
             fmt_rc = emit_class_query(&g_out, path, path_len, a);
         else if (op_len == 4 && memcmp(op, "wasm", 4) == 0)

@@ -19,9 +19,10 @@ metadata and CIL decoding, bounded standalone PDB symbols/types/source lines,
 an MSVC C++ demangler and PE32/PE32+ code analysis. Thin x86-64 Mach-O deep
 analysis covers segments/sections, symbols, dyld exports, bind/weak/lazy
 imports, chained fixups, relocations, function starts and build/security
-metadata. Java class files, DEX, WebAssembly and .NET IL support bounded
-bytecode listing, disassembly, CFG recovery and heuristic pseudocode through
-`bytecode`. Results are structured and bounded rather than dumping an entire
+metadata and Objective-C 2.0 classes/methods/ivars/properties/protocols/
+categories with chained-fixup pointer decoding. Java class files, DEX,
+WebAssembly and .NET IL support bounded bytecode listing, disassembly, CFG
+recovery and heuristic pseudocode through `bytecode`. Results are structured and bounded rather than dumping an entire
 binary into context.
 
 REX is written in [Blood](https://github.com/anomalyco/blood) with small native
@@ -60,7 +61,7 @@ never executes the input.
 | Debug info and types | DWARF line/range/location lists, `.debug_info` units/types/subprograms/variables/fields, inline call-site frames with in-scope variable locations, external `.gnu_debuglink` files, and standalone PDB 7.0 streams/modules/sections/symbols/aggregate fields/enumerators/C13 source lines |
 | Symbols and C++ data | Itanium C++, legacy Rust, Rust v0 and bounded MSVC C++ demangling, Go symbol normalization and build metadata, RTTI/vtable recovery (symbols or relocations), and exact masked FLIRT-style byte-pattern signatures |
 | Windows static formats | PE32/PE32+ deep metadata (Rich header, resources/version/manifest, delay imports, load config/CFG, debug/RSDS, TLS, `.pdata` unwind, certificates, forwarded/ordinal exports), COFF objects/import libraries/archives, .NET CLR metadata and CIL, standalone PDB symbols/types/lines, and Windows API prototypes in the decompiler |
-| Mach-O static analysis | Thin/fat headers, segments/sections, dylibs, symbols, GOT/PLT, function starts, build/source versions, header security flags, dyld export trie, bind/weak/lazy imports, chained-fixup imports, relocations, code signature/UUID and catalog views (`sections`/`symbols`/`imports`/`functions`) |
+| Mach-O static analysis | Thin/fat headers, segments/sections, dylibs, symbols, GOT/PLT, function starts, build/source versions, header security flags, dyld export trie, bind/weak/lazy imports, chained-fixup imports, relocations, code signature/UUID, catalog views (`sections`/`symbols`/`imports`/`functions`) and paginated Objective-C 2.0 metadata (`objc`/`objc_info`: classes, superclasses, methods including relative lists, metaclass class methods, ivars, properties, protocols, categories, selector refs and chained-fixup pointer decoding) |
 | Similarity and signatures | BSim-style structural + mnemonic MinHash similarity ranking (`similar`), persistent cross-binary BSim fingerprint DBs (`bsim build`/`bsim`, `similar --db`), and FLIRT-style signatures (`sig`) with 8192-byte full-length wildcard patterns, length ranges, CRC32/tail checks, arbitrary `??` patterns, and both REXSIG3 text and native REXSIGB1 binary databases |
 | IR and dataflow | Compact per-function IR (`ir`/`dataflow`) with register/flags defs/uses, SSA-style reaching definitions, live-out register/flag analysis, constant/origin/width/sign-extension propagation, stack-slot widths, struct field offsets, alias classes, pointer-argument and return-width inference (used by the decompiler), resolved constant/table indirect call targets, per-call `call_confidence`, and `receiver_origins`/`vtable_slot` virtual-dispatch evidence |
 | Exception edges | `.eh_frame` LSDA call-site/landing-pad parsing (`eh_call_site`, `eh_landing_pad`, `eh_cleanup`) surfaced in CFG blocks/top-level `eh_edges`, graph edges, and marked synthetic decompiler fallback annotations |
@@ -136,7 +137,7 @@ is reserved for MCP messages and diagnostics go to stderr.
 | MCP tool | Purpose |
 |---|---|
 | `inspect`, `map_address`, `map_file_offset`, `disassemble` | Header inspection, VA/file-offset mapping and bounded disassembly for supported x86-64 images |
-| `detect_format`, `pe_info`, `macho_info`, `coff_info`, `clr_info`, `pdb_info`, `archive_members`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, Windows/Mach-O/container metadata, PDB/CLR/COFF analysis, archive/package catalogs and bytecode listing/disassembly/CFG/pseudocode |
+| `detect_format`, `pe_info`, `macho_info`, `objc_info`, `coff_info`, `clr_info`, `pdb_info`, `archive_members`, `zip_entries`, `apk_info`, `dex_info`, `java_class`, `wasm_info`, `bytecode` | Format detection, Windows/Mach-O/container metadata, Objective-C metadata, PDB/CLR/COFF analysis, archive/package catalogs and bytecode listing/disassembly/CFG/pseudocode |
 | `browse_elf`, `find_xrefs` | Legacy catalog pages (sections, symbols, functions, imports, strings) and executable operand xrefs |
 | `summary`, `segments`, `relocations`, `dynamic`, `notes`, `plt` | Complete static ELF metadata model, including hardening, relocations and resolved PLT stubs |
 | `list_functions`, `function_info`, `function_cfg`, `callgraph`, `callers` | Discovered functions, per-function summaries, paged recovered CFGs, bounded direct call graph and reverse direct call/tail-jump sites |
@@ -161,6 +162,7 @@ and `search` for server-side string/byte/symbol lookup.
 ./build/rex detect ./program.exe
 ./build/rex pe ./program.exe
 ./build/rex macho ./program.o
+./build/rex objc ./program.macho --limit 16
 ./build/rex coff ./program.obj
 ./build/rex clr ./managed.exe --limit 16
 ./build/rex pdb ./program.pdb --name main
@@ -580,12 +582,14 @@ For PE and Mach-O, `inspect`, `map`, `disasm`, `funcs`, `cfg` and
 covers sections, not the full loader layout. ELF-specific metadata queries
 such as `dynamic`, `relocs` and `dwarf` do not apply. Standalone PDB line/type
 queries use PE RVAs (`address_space:"rva"`); PE files do not automatically
-load adjacent PDBs. Mach-O catalog views and deep metadata evaluate the first
-fat slice; Mach-O object section relocation tables, Objective-C runtime
-metadata, PDB local/scope/type-server tables and full source-level lifting
-for unsupported architectures remain out of scope. Pseudocode is heuristic:
-unresolved control flow, unsupported instructions and truncated or malformed
-bytecode remain explicitly marked rather than guessed.
+load adjacent PDBs. Mach-O catalog views, deep metadata and `objc` evaluate the
+first fat slice; `objc` decodes Objective-C 2.0 classes/methods/ivars/
+properties/protocols/categories/selectors with bounded output, relative method
+lists and chained-fixup pointers inside `__objc_*` sections. Mach-O object
+section relocation tables, PDB local/scope/type-server tables and full
+source-level lifting for unsupported architectures remain out of scope.
+Pseudocode is heuristic: unresolved control flow, unsupported instructions and
+truncated or malformed bytecode remain explicitly marked rather than guessed.
 
 ZIP and APK use `next_cursor` to resume the central-directory listing. A
 malformed directory or the 65,536-entry scan cap returns a partial page with
@@ -719,7 +723,10 @@ Go type/pclntab tables are not parsed.
 Not included in v0.2.0: live process attach, process-memory writes and broad
 runtime instrumentation (deferred to v0.3.0), zstd-compressed DWARF decoding
 (reported explicitly as unsupported), full PDB local/scope/type-server tables,
-Mach-O Objective-C metadata/section relocation tables, exhaustive multi-slice
-fat-binary analysis and compiler-exact C recovery. Signature patterns cover
-up to 8,192 bytes; uncommon DWARF location-expression opcodes fall back to hex
-text. PDB source-line lookup uses RVA addresses.
+Mach-O section relocation tables, exhaustive multi-slice fat-binary analysis,
+Swift runtime metadata and compiler-exact C recovery. Objective-C 2.0 metadata
+is exposed through `objc`/`objc_info` (first fat slice, bounded pages);
+Mach-O pointer fields are decoded through chained fixups for `__objc_*`
+sections. Signature patterns cover up to 8,192 bytes; uncommon DWARF
+location-expression opcodes fall back to hex text. PDB source-line lookup uses
+RVA addresses.

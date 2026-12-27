@@ -7,6 +7,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Mach-O Objective-C 2.0 metadata query (`rex objc` / MCP `objc_info`):
+  paginated classes with superclass resolution, instance and metaclass class
+  methods (including relative method lists), ivars with resolved offsets/types,
+  properties, protocol references, top-level protocols/categories and bounded
+  deduplicated selector references. Handles both raw pointers and
+  `LC_DYLD_CHAINED_FIXUPS` pointer decoding for `__objc_*` sections, with
+  bounded fixup tables, validators and pagination (`cursor`/`limit`).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
@@ -14,7 +24,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Windows static reverse-engineering suite: deep PE32/PE32+ metadata (Rich header, resource tree/version/translations/manifest, delay imports, load config/GuardFlags, debug directories RSDS/NB10, TLS callbacks, x64 `.pdata` unwind, certificate summary, forwarded/ordinal exports and overlay); COFF `.obj` objects, `.lib`/import libraries, archives and relocation-aware code analysis; .NET CLR metadata (COR20, streams, assembly identity/SHA1 token, assembly refs, module/MVID, P/Invoke ImplMap, paginated types with fields/methods/signatures/parameters/nesting) and CIL/IL opcode decoding through `bytecode`; standalone PDB 7.0 MSF reader with modules/sections/CodeView symbols/TPI aggregate types/field-list members/enumerators and C13 module source lines, plus PDB RVA line lookup through `line`; bounded native MSVC C++ demangling wired into `demangle` and symbol metadata; Windows API prototypes and PE IAT/thunk call resolution in the decompiler.
 - Mach-O depth: build/source versions, header security flags, bounded dyld export-trie walking, dyld bind/weak/lazy opcode decoding with dylib/segment addresses, chained-fixup import summaries, LC_FUNCTION_STARTS, LC_DYSYMTAB relocations, encryption metadata, and generic `sections`/`symbols`/`imports`/`functions` catalog support for thin/fat first slices.
 - Decompiler loop-carried register recovery with bounded promoted-register declarations/assignments and improved stack local discovery for LEA/indexed slots; liveness ignores nop operands and callee-saved prologue pushes/pops; undefined return registers no longer synthesize bogus `rax` returns.
-- Regression coverage expanded to 60 native tests, including Windows PE/COFF/CLR/PDB fixtures, PDB line lookup, Mach-O deep metadata/catalog queries and CLI/MCP parity.
+- Regression coverage expanded to 61 native tests, including Windows PE/COFF/CLR/PDB fixtures, PDB line lookup, Mach-O deep metadata/catalog/Objective-C queries and CLI/MCP parity.
 
 - Multi-architecture ELF and PE code analysis in v0.2.0: generic ELF32/ELF64 parsing (x86, x86-64, ARM, AArch64), Thumb/AArch64/x86-32 Capstone decoding, ARM mapping symbols, `.ARM.exidx` seeds, generalized ET_REL relocations for ELF32/64, CFG/refs/callgraph/graph/similarity support, architecture-aware IR/dataflow, and a bounded heuristic decompiler for ARM, Thumb, AArch64 and x86-32. PE32 i386 images now support section mapping, disassembly, function/CFG recovery, IR and decompilation alongside PE32+.
 - Unified bytecode static analysis for Java class files, DEX and WebAssembly via `rex bytecode` and MCP `bytecode`: paginated method/function inventory with descriptors/signatures, bounded instruction decoding with operands/resolved constant-pool references, CFG blocks/successor edges/exception handlers, switch payload recovery, and bounded heuristic pseudocode. Malformed/truncated and oversize inputs fail with structured errors and explicit limits.

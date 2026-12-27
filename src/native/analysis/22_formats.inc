@@ -2137,6 +2137,1137 @@ static int emit_macho_query(Buf *out, const uint8_t *path, size_t path_len,
     return AN_OK;
 }
 
+/* ------------------------------------------------------- Mach-O Objective-C */
+
+#define MO_MAX_SECS 512u
+#define MO_MAX_FIXUPS 262144u
+#define MO_MAX_CLASSES 1000000u
+#define MO_METHOD_CAP 64u
+#define MO_IVAR_CAP 64u
+#define MO_PROP_CAP 64u
+#define MO_PROTO_CAP 64u
+#define MO_PROTO_REF_CAP 32u
+#define MO_CAT_CAP 64u
+#define MO_SEL_CAP 128u
+#define MO_STR_MAX 512u
+
+typedef struct {
+    char seg[17];
+    char sect[17];
+    uint64_t addr, size;
+    uint64_t offset;
+    uint32_t flags, reloff, nreloc;
+} MachObjcSec;
+
+typedef struct {
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    uint32_t nsects;
+} MachObjcSeg;
+
+typedef struct {
+    uint64_t va;
+    uint64_t val;
+    uint8_t bind;
+} MachObjcFixup;
+
+typedef struct {
+    const uint8_t *map;
+    size_t map_sz;
+    size_t slice_off, slice_len;
+    MachHdr h;
+    int psize;
+    uint64_t image_base;
+    MachObjcSeg segs[64];
+    size_t nsegs;
+    MachObjcSec secs[MO_MAX_SECS];
+    size_t nsecs;
+    uint64_t chained_off, chained_size;
+    MachObjcFixup *fixups;
+    size_t nfixups, capfixups;
+    int fixups_loaded;
+    int chained_unsupported;
+    int fixup_truncated;
+} MachObjc;
+
+static inline uint16_t mo_rd16(const MachHdr *h, const uint8_t *p)
+{
+    return h->be ? fmt_rd16be(p) : rex_rd16(p);
+}
+
+static inline uint32_t mo_rd32(const MachHdr *h, const uint8_t *p)
+{
+    return h->be ? fmt_rd32be(p) : rex_rd32(p);
+}
+
+static inline uint64_t mo_rd64(const MachHdr *h, const uint8_t *p)
+{
+    return h->be ? fmt_rd64be(p) : rex_rd64(p);
+}
+
+static int mo_is_zerofill(uint32_t flags)
+{
+    uint8_t t = (uint8_t)(flags & 0xffu);
+    return t == 1 || t == 12 || t == 18;
+}
+
+static int mo_is_objc_section(const MachObjcSec *s)
+{
+    return strncmp(s->sect, "__objc_", 7) == 0;
+}
+
+static void mo_free(MachObjc *o)
+{
+    free(o->fixups);
+    o->fixups = NULL;
+    o->nfixups = o->capfixups = 0;
+}
+
+static int mo_init(MachObjc *o, const uint8_t *map, size_t map_sz,
+                   size_t slice_off, size_t slice_len)
+{
+    memset(o, 0, sizeof *o);
+    o->map = map;
+    o->map_sz = map_sz;
+    o->slice_off = slice_off;
+    o->slice_len = slice_len;
+    if (slice_off > map_sz || slice_len > map_sz - slice_off
+        || slice_len < 28 || !mach_parse_hdr(map + slice_off, slice_len, &o->h))
+        return 0;
+    o->psize = o->h.is64 ? 8 : 4;
+    uint64_t hdrsz = o->h.is64 ? 32 : 28;
+    uint64_t cmd_end = hdrsz + o->h.sizeofcmds;
+    if (cmd_end > slice_len || cmd_end < hdrsz)
+        cmd_end = slice_len;
+    uint64_t pos = hdrsz;
+    int have_image = 0;
+    const uint8_t *base = map + slice_off;
+    if (o->h.ncmds > 65536) return 0;
+    for (uint32_t ci = 0; ci < o->h.ncmds && pos + 8 <= cmd_end; ++ci) {
+        const uint8_t *cp = base + pos;
+        uint32_t cmd = mo_rd32(&o->h, cp);
+        uint32_t cmdsz = mo_rd32(&o->h, cp + 4);
+        if (cmdsz < 8 || pos + cmdsz > cmd_end)
+            break;
+        if ((cmd == 0x19 && o->h.is64 && cmdsz >= 72)
+            || (cmd == 0x01 && !o->h.is64 && cmdsz >= 56)) {
+            char segname[17];
+            size_t sl = 0;
+            while (sl < 16 && cp[8 + sl]) sl++;
+            memcpy(segname, cp + 8, sl);
+            segname[sl] = 0;
+            uint64_t vmaddr, vmsize, fileoff, filesize;
+            uint32_t nsects;
+            size_t secoff;
+            if (o->h.is64) {
+                vmaddr = mo_rd64(&o->h, cp + 24);
+                vmsize = mo_rd64(&o->h, cp + 32);
+                fileoff = mo_rd64(&o->h, cp + 40);
+                filesize = mo_rd64(&o->h, cp + 48);
+                nsects = mo_rd32(&o->h, cp + 64);
+                secoff = 72;
+            } else {
+                vmaddr = mo_rd32(&o->h, cp + 24);
+                vmsize = mo_rd32(&o->h, cp + 28);
+                fileoff = mo_rd32(&o->h, cp + 32);
+                filesize = mo_rd32(&o->h, cp + 36);
+                nsects = mo_rd32(&o->h, cp + 48);
+                secoff = 56;
+            }
+            if (o->nsegs < 64) {
+                MachObjcSeg *sg = &o->segs[o->nsegs++];
+                sg->vmaddr = vmaddr;
+                sg->vmsize = vmsize;
+                sg->fileoff = fileoff;
+                sg->filesize = filesize;
+                sg->nsects = nsects;
+            }
+            if (fileoff == 0 && filesize && (!have_image || strcmp(segname, "__TEXT") == 0)) {
+                o->image_base = vmaddr;
+                have_image = 1;
+            }
+            size_t ssz = o->h.is64 ? 80 : 68;
+            for (uint32_t si = 0; si < nsects && o->nsecs < MO_MAX_SECS; ++si) {
+                size_t so = secoff + (size_t)si * ssz;
+                if (so + ssz > cmdsz)
+                    break;
+                const uint8_t *sp = cp + so;
+                MachObjcSec *x = &o->secs[o->nsecs++];
+                memset(x, 0, sizeof *x);
+                size_t nl = 0, gl = 0;
+                while (nl < 16 && sp[nl]) nl++;
+                while (gl < 16 && sp[16 + gl]) gl++;
+                memcpy(x->sect, sp, nl); x->sect[nl] = 0;
+                memcpy(x->seg, sp + 16, gl); x->seg[gl] = 0;
+                if (o->h.is64) {
+                    x->addr = mo_rd64(&o->h, sp + 32);
+                    x->size = mo_rd64(&o->h, sp + 40);
+                    x->offset = mo_rd32(&o->h, sp + 48);
+                    x->reloff = mo_rd32(&o->h, sp + 56);
+                    x->nreloc = mo_rd32(&o->h, sp + 60);
+                    x->flags = mo_rd32(&o->h, sp + 64);
+                } else {
+                    x->addr = mo_rd32(&o->h, sp + 32);
+                    x->size = mo_rd32(&o->h, sp + 36);
+                    x->offset = mo_rd32(&o->h, sp + 40);
+                    x->reloff = mo_rd32(&o->h, sp + 48);
+                    x->nreloc = mo_rd32(&o->h, sp + 52);
+                    x->flags = mo_rd32(&o->h, sp + 56);
+                }
+            }
+        } else if (cmd == 0x80000034u && cmdsz >= 16) { /* LC_DYLD_CHAINED_FIXUPS */
+            o->chained_off = mo_rd32(&o->h, cp + 8);
+            o->chained_size = mo_rd32(&o->h, cp + 12);
+        }
+        pos += cmdsz;
+    }
+    return 1;
+}
+
+static const MachObjcSec *mo_find_section(const MachObjc *o, const char *name)
+{
+    for (size_t i = 0; i < o->nsecs; ++i) {
+        if (strcmp(o->secs[i].sect, name) == 0)
+            return &o->secs[i];
+    }
+    return NULL;
+}
+
+static int mo_map_span(const MachObjc *o, uint64_t va, uint64_t *abs_off,
+                       uint64_t *avail)
+{
+    for (size_t i = 0; i < o->nsecs; ++i) {
+        const MachObjcSec *s = &o->secs[i];
+        if (!s->size || mo_is_zerofill(s->flags))
+            continue;
+        if (va < s->addr || va - s->addr >= s->size)
+            continue;
+        uint64_t delta = va - s->addr;
+        if (s->offset > o->slice_len || delta > o->slice_len - s->offset)
+            continue;
+        uint64_t rem_slice = o->slice_len - s->offset - delta;
+        uint64_t rem_sec = s->size - delta;
+        uint64_t rem = rem_slice < rem_sec ? rem_slice : rem_sec;
+        uint64_t fo = o->slice_off + s->offset + delta;
+        if (fo > o->map_sz || rem > o->map_sz - fo)
+            rem = o->map_sz - fo;
+        if (!rem)
+            continue;
+        *abs_off = fo;
+        *avail = rem;
+        return 1;
+    }
+    for (size_t i = 0; i < o->nsegs; ++i) {
+        const MachObjcSeg *s = &o->segs[i];
+        if (!s->filesize || va < s->vmaddr || va - s->vmaddr >= s->filesize)
+            continue;
+        uint64_t delta = va - s->vmaddr;
+        if (s->fileoff > o->slice_len || delta > o->slice_len - s->fileoff)
+            continue;
+        uint64_t rem_slice = o->slice_len - s->fileoff - delta;
+        uint64_t rem_seg = s->filesize - delta;
+        uint64_t rem = rem_slice < rem_seg ? rem_slice : rem_seg;
+        uint64_t fo = o->slice_off + s->fileoff + delta;
+        if (fo > o->map_sz || rem > o->map_sz - fo)
+            rem = o->map_sz - fo;
+        if (!rem)
+            continue;
+        *abs_off = fo;
+        *avail = rem;
+        return 1;
+    }
+    return 0;
+}
+
+static int mo_read_bytes(const MachObjc *o, uint64_t va, void *dst, size_t n)
+{
+    if (!n) return 1;
+    uint64_t off = 0, avail = 0;
+    if (!mo_map_span(o, va, &off, &avail) || avail < n)
+        return 0;
+    memcpy(dst, o->map + off, n);
+    return 1;
+}
+
+static int mo_read_u32(const MachObjc *o, uint64_t va, uint32_t *out)
+{
+    uint8_t b[4];
+    if (!mo_read_bytes(o, va, b, 4)) return 0;
+    *out = mo_rd32(&o->h, b);
+    return 1;
+}
+
+static int mo_read_u64(const MachObjc *o, uint64_t va, uint64_t *out)
+{
+    uint8_t b[8];
+    if (!mo_read_bytes(o, va, b, 8)) return 0;
+    *out = mo_rd64(&o->h, b);
+    return 1;
+}
+
+static int mo_read_ptr_raw(const MachObjc *o, uint64_t va, uint64_t *out)
+{
+    if (o->psize == 8)
+        return mo_read_u64(o, va, out);
+    uint32_t v = 0;
+    if (!mo_read_u32(o, va, &v)) return 0;
+    *out = v;
+    return 1;
+}
+
+static int mo_fixup_cmp(const void *a, const void *b)
+{
+    const MachObjcFixup *x = a, *y = b;
+    if (x->va < y->va) return -1;
+    if (x->va > y->va) return 1;
+    return 0;
+}
+
+static void mo_fixup_add(MachObjc *o, uint64_t va, uint64_t val, int bind)
+{
+    if (o->nfixups >= MO_MAX_FIXUPS) {
+        o->fixup_truncated = 1;
+        return;
+    }
+    if (o->nfixups == o->capfixups) {
+        size_t ncap = o->capfixups ? o->capfixups * 2 : 256;
+        if (ncap > MO_MAX_FIXUPS) ncap = MO_MAX_FIXUPS;
+        MachObjcFixup *nf = realloc(o->fixups, ncap * sizeof *nf);
+        if (!nf) { o->fixup_truncated = 1; return; }
+        o->fixups = nf;
+        o->capfixups = ncap;
+    }
+    MachObjcFixup *f = &o->fixups[o->nfixups++];
+    f->va = va;
+    f->val = val;
+    f->bind = (uint8_t)(bind != 0);
+}
+
+static int mo_fixup_find(const MachObjc *o, uint64_t va, uint64_t *val, uint8_t *bind)
+{
+    size_t lo = 0, hi = o->nfixups;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (o->fixups[mid].va < va) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < o->nfixups && o->fixups[lo].va == va) {
+        if (val) *val = o->fixups[lo].val;
+        if (bind) *bind = o->fixups[lo].bind;
+        return 1;
+    }
+    return 0;
+}
+
+static int mo_addr_in_objc(const MachObjc *o, uint64_t va, uint64_t len)
+{
+    for (size_t i = 0; i < o->nsecs; ++i) {
+        const MachObjcSec *s = &o->secs[i];
+        if (!mo_is_objc_section(s) || !s->size) continue;
+        if (va >= s->addr && va - s->addr <= s->size
+            && len <= s->size - (va - s->addr))
+            return 1;
+    }
+    return 0;
+}
+
+static void mo_walk_chain(MachObjc *o, size_t segidx, uint16_t fmt,
+                          uint64_t page_size, uint64_t page_off, uint64_t start)
+{
+    if (segidx >= o->nsegs) return;
+    const MachObjcSeg *sg = &o->segs[segidx];
+    uint64_t delta = start;
+    const uint64_t psz = (uint64_t)o->psize;
+    for (unsigned steps = 0; steps < 8192 && delta < page_size; ++steps) {
+        if (delta > sg->filesize || psz > sg->filesize - delta)
+            break;
+        if (page_off > sg->filesize || psz > sg->filesize - page_off
+            || delta > sg->filesize - page_off - psz)
+            break;
+        if (sg->fileoff > UINT64_MAX - page_off
+            || sg->fileoff + page_off > UINT64_MAX - delta)
+            break;
+        uint64_t rel = sg->fileoff + page_off + delta;
+        if (rel > o->slice_len || psz > o->slice_len - rel)
+            break;
+        uint64_t abs = o->slice_off + rel;
+        if (abs > o->map_sz || psz > o->map_sz - abs)
+            break;
+        const uint8_t *p = o->map + abs;
+        uint64_t raw = fmt == 6 || fmt == 2 ? mo_rd64(&o->h, p)
+                                            : (uint64_t)mo_rd32(&o->h, p);
+        uint64_t next = 0;
+        int bind = 0;
+        uint64_t val = 0;
+        if (fmt == 2 || fmt == 6) {
+            bind = (int)(raw >> 63);
+            next = (raw >> 51) & 0xfffu;
+            if (!bind) {
+                uint64_t target = raw & ((1ull << 36) - 1);
+                uint64_t high8 = (raw >> 36) & 0xffu;
+                val = (fmt == 6 ? o->image_base + target : target)
+                    | (high8 << 56);
+            }
+        } else if (fmt == 3) {
+            bind = (int)(raw >> 31);
+            next = (raw >> 26) & 0x1fu;
+            if (!bind)
+                val = raw & 0x3ffffffu;
+        } else {
+            break;
+        }
+        uint64_t va = sg->vmaddr + page_off + delta;
+        if (mo_addr_in_objc(o, va, psz)) {
+            if (bind)
+                mo_fixup_add(o, va, 0, 1);
+            else
+                mo_fixup_add(o, va, val, 0);
+        }
+        if (!next)
+            break;
+        const uint64_t stride = (fmt == 3) ? 4 : 4;
+        uint64_t adv = next * stride;
+        if (adv > page_size || delta > page_size - adv)
+            break;
+        delta += adv;
+    }
+}
+
+static void mo_load_fixups(MachObjc *o)
+{
+    if (o->fixups_loaded) return;
+    o->fixups_loaded = 1;
+    if (!o->chained_off || !o->chained_size
+        || o->chained_off > o->slice_len
+        || o->chained_size > o->slice_len - o->chained_off
+        || o->chained_size < 28)
+        return;
+    int have_objc = 0;
+    for (size_t i = 0; i < o->nsecs; ++i)
+        if (mo_is_objc_section(&o->secs[i])) { have_objc = 1; break; }
+    if (!have_objc) return;
+    const uint8_t *d = o->map + o->slice_off + o->chained_off;
+    size_t clen = (size_t)o->chained_size;
+    uint32_t starts_off = mo_rd32(&o->h, d + 4);
+    if (starts_off < 28 || starts_off > clen || clen - starts_off < 4) {
+        o->chained_unsupported = 1;
+        return;
+    }
+    const uint8_t *si = d + starts_off;
+    size_t silen = clen - starts_off;
+    uint32_t seg_count = mo_rd32(&o->h, si);
+    if (seg_count > o->nsegs || 4ull + (uint64_t)seg_count * 4ull > silen) {
+        o->chained_unsupported = 1;
+        return;
+    }
+    for (uint32_t segidx = 0; segidx < seg_count; ++segidx) {
+        uint32_t soff = mo_rd32(&o->h, si + 4 + (size_t)segidx * 4);
+        if (!soff) continue;
+        if (soff >= silen || silen - soff < 22) {
+            o->chained_unsupported = 1;
+            continue;
+        }
+        const uint8_t *sh = si + soff;
+        uint32_t ssize = mo_rd32(&o->h, sh);
+        if (ssize < 22 || ssize > silen - soff) {
+            o->chained_unsupported = 1;
+            continue;
+        }
+        uint64_t page_size = mo_rd16(&o->h, sh + 4);
+        uint16_t fmt = mo_rd16(&o->h, sh + 6);
+        uint32_t page_count = mo_rd16(&o->h, sh + 20);
+        if (page_size < 16 || page_size > (1u << 20)
+            || (uint64_t)page_count * 2 + 22 > ssize
+            || page_count > 65535) {
+            o->chained_unsupported = 1;
+            continue;
+        }
+        if (!((fmt == 2 || fmt == 6) ? o->psize == 8
+              : (fmt == 3 && o->psize == 4))) {
+            o->chained_unsupported = 1;
+            continue;
+        }
+        const uint8_t *starts = sh + 22;
+        size_t extra_off = 22 + (size_t)page_count * 2;
+        for (uint32_t pg = 0; pg < page_count; ++pg) {
+            uint16_t st = mo_rd16(&o->h, starts + (size_t)pg * 2);
+            if (st == 0xffffu)
+                continue;
+            uint64_t page_off = (uint64_t)pg * page_size;
+            if (!(st & 0x8000u)) {
+                mo_walk_chain(o, segidx, fmt, page_size, page_off, st);
+            } else {
+                uint32_t idx = st & 0x7fffu;
+                for (unsigned k = 0; k < 64; ++k) {
+                    size_t epos = extra_off + (size_t)idx * 2;
+                    if (epos + 2 > ssize) {
+                        o->chained_unsupported = 1;
+                        break;
+                    }
+                    uint16_t e = mo_rd16(&o->h, sh + epos);
+                    mo_walk_chain(o, segidx, fmt, page_size, page_off,
+                                  e & 0x7fffu);
+                    if (e & 0x8000u)
+                        break;
+                    idx++;
+                }
+            }
+        }
+    }
+    if (o->nfixups > 1)
+        qsort(o->fixups, o->nfixups, sizeof *o->fixups, mo_fixup_cmp);
+}
+
+static int mo_ptr_at(MachObjc *o, uint64_t field_va, uint64_t *val, int *bind_out)
+{
+    uint64_t raw = 0;
+    if (bind_out) *bind_out = 0;
+    if (!mo_read_ptr_raw(o, field_va, &raw))
+        return 0;
+    mo_load_fixups(o);
+    uint64_t fv = 0;
+    uint8_t fb = 0;
+    if (mo_fixup_find(o, field_va, &fv, &fb)) {
+        *val = fb ? 0 : fv;
+        if (bind_out) *bind_out = fb;
+        return 1;
+    }
+    *val = raw;
+    return 1;
+}
+
+static size_t mo_read_string(const MachObjc *o, uint64_t va, char *out, size_t cap)
+{
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    if (!va) return 0;
+    uint64_t off = 0, avail = 0;
+    if (!mo_map_span(o, va, &off, &avail)) return 0;
+    size_t maxl = avail < cap - 1 ? (size_t)avail : cap - 1;
+    const uint8_t *p = o->map + off;
+    size_t n = 0;
+    while (n < maxl && p[n]) n++;
+    if (n >= maxl) return 0;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return n;
+}
+
+static void mo_emit_method_list(MachObjc *o, uint64_t list_va, Buf *out,
+                                uint64_t cap, uint64_t *total_out, int *trunc)
+{
+    if (total_out) *total_out = 0;
+    buf_ch(out, '[');
+    if (!list_va) { buf_ch(out, ']'); return; }
+    uint32_t hdr[2];
+    if (!mo_read_bytes(o, list_va, hdr, 8)) {
+        buf_ch(out, ']');
+        if (trunc) *trunc = 1;
+        return;
+    }
+    uint32_t raw = mo_rd32(&o->h, (const uint8_t *)hdr);
+    uint32_t count = mo_rd32(&o->h, (const uint8_t *)hdr + 4);
+    if (total_out) *total_out = count;
+    int small = (raw & 0x80000000u) != 0;
+    uint32_t entsize = raw & 0xfffffffcu;
+    uint64_t esz = small ? 12u : (uint64_t)o->psize * 3u;
+    if (!small && entsize >= esz && entsize <= 64u)
+        esz = entsize;
+    if (esz < 12u) esz = 12u;
+    uint64_t lim = count < cap ? count : cap;
+    if (count > cap && trunc) *trunc = 1;
+    uint64_t emitted = 0;
+    for (uint64_t i = 0; i < lim; ++i) {
+        uint64_t eva = list_va + 8 + i * esz;
+        if (eva < list_va) { if (trunc) *trunc = 1; break; }
+        uint64_t nva = 0, tva = 0, iva = 0;
+        int ipbind = 0;
+        if (small) {
+            uint8_t eb[12];
+            if (!mo_read_bytes(o, eva, eb, 12)) { if (trunc) *trunc = 1; break; }
+            int32_t nr = (int32_t)mo_rd32(&o->h, eb);
+            int32_t tr = (int32_t)mo_rd32(&o->h, eb + 4);
+            int32_t ir = (int32_t)mo_rd32(&o->h, eb + 8);
+            nva = eva + (int64_t)nr;
+            tva = eva + 4 + (int64_t)tr;
+            iva = eva + 8 + (int64_t)ir;
+        } else {
+            if (!mo_ptr_at(o, eva, &nva, NULL)
+                || !mo_ptr_at(o, eva + o->psize, &tva, NULL)
+                || !mo_ptr_at(o, eva + (uint64_t)o->psize * 2, &iva, &ipbind))
+                { if (trunc) *trunc = 1; break; }
+        }
+        char nm[MO_STR_MAX], ty[MO_STR_MAX];
+        size_t nl = mo_read_string(o, nva, nm, sizeof nm);
+        size_t tl = mo_read_string(o, tva, ty, sizeof ty);
+        if (!nl && !tl && !iva) {
+            if (trunc) *trunc = 1;
+            continue;
+        }
+        if (emitted) buf_ch(out, ',');
+        emitted++;
+        buf_ch(out, '{');
+        int mf = 1;
+        buf_str_field(out, "name", (const uint8_t *)nm, nl, &mf);
+        if (tl) buf_str_field(out, "types", (const uint8_t *)ty, tl, &mf);
+        if (iva) buf_hex_field(out, "imp", iva, &mf);
+        if (ipbind) buf_bool_field(out, "imp_external", 1, &mf);
+        if (small) buf_bool_field(out, "relative", 1, &mf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+}
+
+static void mo_emit_property_list(MachObjc *o, uint64_t list_va, Buf *out,
+                                  uint64_t cap, uint64_t *total_out, int *trunc)
+{
+    if (total_out) *total_out = 0;
+    buf_ch(out, '[');
+    if (!list_va) { buf_ch(out, ']'); return; }
+    uint8_t hdr[8];
+    if (!mo_read_bytes(o, list_va, hdr, 8)) {
+        buf_ch(out, ']');
+        if (trunc) *trunc = 1;
+        return;
+    }
+    uint32_t entsize = mo_rd32(&o->h, hdr) & 0xfffffffcU;
+    uint32_t count = mo_rd32(&o->h, hdr + 4);
+    if (total_out) *total_out = count;
+    uint64_t need = (uint64_t)o->psize * 2;
+    uint64_t esz = entsize >= need && entsize <= 64u ? entsize : need;
+    uint64_t lim = count < cap ? count : cap;
+    if (count > cap && trunc) *trunc = 1;
+    uint64_t emitted = 0;
+    for (uint64_t i = 0; i < lim; ++i) {
+        uint64_t eva = list_va + 8 + i * esz;
+        if (eva < list_va) { if (trunc) *trunc = 1; break; }
+        uint64_t nva = 0, ava = 0;
+        if (!mo_ptr_at(o, eva, &nva, NULL)
+            || !mo_ptr_at(o, eva + o->psize, &ava, NULL))
+            { if (trunc) *trunc = 1; break; }
+        char nm[MO_STR_MAX], at[MO_STR_MAX];
+        size_t nl = mo_read_string(o, nva, nm, sizeof nm);
+        size_t al = mo_read_string(o, ava, at, sizeof at);
+        if (emitted) buf_ch(out, ',');
+        emitted++;
+        buf_ch(out, '{');
+        int pf = 1;
+        buf_str_field(out, "name", (const uint8_t *)nm, nl, &pf);
+        if (al) buf_str_field(out, "attributes", (const uint8_t *)at, al, &pf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+}
+
+static void mo_emit_ivar_list(MachObjc *o, uint64_t list_va, Buf *out,
+                              uint64_t cap, uint64_t *total_out, int *trunc)
+{
+    if (total_out) *total_out = 0;
+    buf_ch(out, '[');
+    if (!list_va) { buf_ch(out, ']'); return; }
+    uint8_t hdr[8];
+    if (!mo_read_bytes(o, list_va, hdr, 8)) {
+        buf_ch(out, ']');
+        if (trunc) *trunc = 1;
+        return;
+    }
+    uint32_t entsize = mo_rd32(&o->h, hdr) & 0xfffffffcU;
+    uint32_t count = mo_rd32(&o->h, hdr + 4);
+    if (total_out) *total_out = count;
+    uint64_t need = (uint64_t)o->psize * 3 + 8;
+    uint64_t esz = entsize >= need && entsize <= 128u ? entsize : need;
+    uint64_t lim = count < cap ? count : cap;
+    if (count > cap && trunc) *trunc = 1;
+    uint64_t emitted = 0;
+    for (uint64_t i = 0; i < lim; ++i) {
+        uint64_t eva = list_va + 8 + i * esz;
+        if (eva < list_va) { if (trunc) *trunc = 1; break; }
+        uint64_t optr = 0, nva = 0, tva = 0;
+        if (!mo_ptr_at(o, eva, &optr, NULL)
+            || !mo_ptr_at(o, eva + o->psize, &nva, NULL)
+            || !mo_ptr_at(o, eva + (uint64_t)o->psize * 2, &tva, NULL))
+            { if (trunc) *trunc = 1; break; }
+        uint32_t align = 0, size = 0;
+        mo_read_u32(o, eva + (uint64_t)o->psize * 3, &align);
+        mo_read_u32(o, eva + (uint64_t)o->psize * 3 + 4, &size);
+        uint32_t offval = 0;
+        int have_off = optr && mo_read_u32(o, optr, &offval);
+        char nm[MO_STR_MAX], ty[MO_STR_MAX];
+        size_t nl = mo_read_string(o, nva, nm, sizeof nm);
+        size_t tl = mo_read_string(o, tva, ty, sizeof ty);
+        if (emitted) buf_ch(out, ',');
+        emitted++;
+        buf_ch(out, '{');
+        int xf = 1;
+        buf_str_field(out, "name", (const uint8_t *)nm, nl, &xf);
+        if (tl) buf_str_field(out, "type", (const uint8_t *)ty, tl, &xf);
+        if (have_off) buf_hex_field(out, "offset", offval, &xf);
+        else if (optr) buf_hex_field(out, "offset_ptr", optr, &xf);
+        buf_hex_field(out, "size", size, &xf);
+        buf_dec_field(out, "alignment_raw", align, &xf);
+        if (align < 63) buf_hex_field(out, "alignment", 1ull << align, &xf);
+        buf_ch(out, '}');
+    }
+    buf_ch(out, ']');
+}
+
+static int mo_read_class_ro(MachObjc *o, uint64_t cls_va,
+                            uint32_t *flags, uint32_t *istart, uint32_t *isize,
+                            uint64_t *name_va, uint64_t *methods_va,
+                            uint64_t *protocols_va, uint64_t *ivars_va,
+                            uint64_t *props_va)
+{
+    uint64_t data = 0;
+    if (!mo_ptr_at(o, cls_va + (uint64_t)o->psize * 4, &data, NULL) || !data)
+        return 0;
+    uint64_t mask = o->psize == 8 ? ~7ull : ~3ull;
+    uint64_t ro = data & mask;
+    if (!ro) return 0;
+    uint8_t rb[16];
+    if (!mo_read_bytes(o, ro, rb, 16)) return 0;
+    if (flags) *flags = mo_rd32(&o->h, rb);
+    if (istart) *istart = mo_rd32(&o->h, rb + 4);
+    if (isize) *isize = mo_rd32(&o->h, rb + 8);
+    uint64_t base = ro + 16;
+    uint64_t v = 0;
+    if (name_va) { if (!mo_ptr_at(o, base + o->psize, &v, NULL)) return 0; *name_va = v; }
+    if (methods_va) { if (!mo_ptr_at(o, base + (uint64_t)o->psize * 2, &v, NULL)) return 0; *methods_va = v; }
+    if (protocols_va) { if (!mo_ptr_at(o, base + (uint64_t)o->psize * 3, &v, NULL)) return 0; *protocols_va = v; }
+    if (ivars_va) { if (!mo_ptr_at(o, base + (uint64_t)o->psize * 4, &v, NULL)) return 0; *ivars_va = v; }
+    if (props_va) { if (!mo_ptr_at(o, base + (uint64_t)o->psize * 6, &v, NULL)) return 0; *props_va = v; }
+    return 1;
+}
+
+static int mo_class_name(MachObjc *o, uint64_t cls_va, char *out, size_t cap)
+{
+    uint64_t nva = 0;
+    if (!mo_read_class_ro(o, cls_va, NULL, NULL, NULL, &nva, NULL, NULL, NULL, NULL))
+        return 0;
+    return mo_read_string(o, nva, out, cap) > 0;
+}
+
+static int mo_protocol_name(MachObjc *o, uint64_t proto_va, char *out, size_t cap)
+{
+    uint64_t nva = 0;
+    if (!proto_va || !mo_ptr_at(o, proto_va + o->psize, &nva, NULL) || !nva)
+        return 0;
+    if (mo_read_string(o, nva, out, cap) > 0)
+        return 1;
+    /* Newer runtimes can leave mangledName empty and use demangledName. */
+    uint64_t ext_off = (uint64_t)o->psize * 8 + 8;
+    uint64_t d_va = 0;
+    if (mo_ptr_at(o, proto_va + ext_off + o->psize, &d_va, NULL))
+        return mo_read_string(o, d_va, out, cap) > 0;
+    return 0;
+}
+
+static void mo_emit_protocol_names(MachObjc *o, uint64_t list_va, Buf *out,
+                                   uint64_t cap, uint64_t *total_out, int *trunc)
+{
+    if (total_out) *total_out = 0;
+    buf_ch(out, '[');
+    if (!list_va) { buf_ch(out, ']'); return; }
+    uint64_t count = 0;
+    if (!mo_read_ptr_raw(o, list_va, &count)) {
+        buf_ch(out, ']');
+        if (trunc) *trunc = 1;
+        return;
+    }
+    if (total_out) *total_out = count;
+    if (count > 4096) { count = 4096; if (trunc) *trunc = 1; }
+    uint64_t lim = count < cap ? count : cap;
+    if (count > cap && trunc) *trunc = 1;
+    uint64_t emitted = 0;
+    for (uint64_t i = 0; i < lim; ++i) {
+        uint64_t eva = list_va + o->psize + i * o->psize;
+        uint64_t pva = 0;
+        int bind = 0;
+        if (eva < list_va || !mo_ptr_at(o, eva, &pva, &bind) || bind || !pva) {
+            if (trunc) *trunc = 1;
+            continue;
+        }
+        char nm[MO_STR_MAX];
+        size_t nl = 0;
+        if (!mo_protocol_name(o, pva, nm, sizeof nm)
+            || !(nl = strlen(nm))) {
+            if (trunc) *trunc = 1;
+            continue;
+        }
+        if (emitted) buf_ch(out, ',');
+        buf_json_str(out, (const uint8_t *)nm, nl);
+        emitted++;
+    }
+    buf_ch(out, ']');
+}
+
+static void mo_emit_protocol_detail(MachObjc *o, uint64_t pva, Buf *out, int *trunc)
+{
+    buf_ch(out, '{');
+    int pf = 1;
+    buf_hex_field(out, "addr", pva, &pf);
+    char nm[MO_STR_MAX];
+    size_t nl = mo_protocol_name(o, pva, nm, sizeof nm) ? strlen(nm) : 0;
+    buf_str_field(out, "name", (const uint8_t *)nm, nl, &pf);
+    uint64_t ext_off = (uint64_t)o->psize * 8 + 8;
+    uint64_t plist = 0, im = 0, cm = 0, oim = 0, ocm = 0, ip = 0, cp = 0;
+    mo_ptr_at(o, pva + (uint64_t)o->psize * 2, &plist, NULL);
+    mo_ptr_at(o, pva + (uint64_t)o->psize * 3, &im, NULL);
+    mo_ptr_at(o, pva + (uint64_t)o->psize * 4, &cm, NULL);
+    mo_ptr_at(o, pva + (uint64_t)o->psize * 5, &oim, NULL);
+    mo_ptr_at(o, pva + (uint64_t)o->psize * 6, &ocm, NULL);
+    mo_ptr_at(o, pva + (uint64_t)o->psize * 7, &ip, NULL);
+    mo_ptr_at(o, pva + ext_off + (uint64_t)o->psize * 2, &cp, NULL);
+    buf_key(out, "protocols", &pf);
+    mo_emit_protocol_names(o, plist, out, MO_PROTO_REF_CAP, NULL, trunc);
+    uint64_t tot = 0;
+    int mt = 0;
+    buf_key(out, "methods", &pf);
+    mo_emit_method_list(o, im, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "methods_total", tot, &pf);
+    if (mt) *trunc = 1;
+    buf_key(out, "class_methods", &pf);
+    mo_emit_method_list(o, cm, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "class_methods_total", tot, &pf);
+    if (mt) *trunc = 1;
+    buf_key(out, "optional_methods", &pf);
+    mo_emit_method_list(o, oim, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "optional_methods_total", tot, &pf);
+    if (mt) *trunc = 1;
+    buf_key(out, "optional_class_methods", &pf);
+    mo_emit_method_list(o, ocm, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "optional_class_methods_total", tot, &pf);
+    if (mt) *trunc = 1;
+    buf_key(out, "instance_properties", &pf);
+    mo_emit_property_list(o, ip, out, MO_PROP_CAP, &tot, &mt);
+    buf_dec_field(out, "instance_properties_total", tot, &pf);
+    if (mt) *trunc = 1;
+    buf_key(out, "class_properties", &pf);
+    mo_emit_property_list(o, cp, out, MO_PROP_CAP, &tot, &mt);
+    buf_dec_field(out, "class_properties_total", tot, &pf);
+    if (mt) *trunc = 1;
+    buf_ch(out, '}');
+}
+
+static void mo_emit_category(MachObjc *o, uint64_t cva, Buf *out, int *trunc)
+{
+    buf_ch(out, '{');
+    int cf = 1;
+    buf_hex_field(out, "addr", cva, &cf);
+    uint64_t nva = 0, clsva = 0, im = 0, cm = 0, plist = 0, ip = 0, cp = 0;
+    int clsbind = 0;
+    mo_ptr_at(o, cva, &nva, NULL);
+    mo_ptr_at(o, cva + o->psize, &clsva, &clsbind);
+    mo_ptr_at(o, cva + (uint64_t)o->psize * 2, &im, NULL);
+    mo_ptr_at(o, cva + (uint64_t)o->psize * 3, &cm, NULL);
+    mo_ptr_at(o, cva + (uint64_t)o->psize * 4, &plist, NULL);
+    mo_ptr_at(o, cva + (uint64_t)o->psize * 5, &ip, NULL);
+    mo_ptr_at(o, cva + (uint64_t)o->psize * 6, &cp, NULL);
+    char nm[MO_STR_MAX], cn[MO_STR_MAX];
+    size_t nl = mo_read_string(o, nva, nm, sizeof nm);
+    size_t cnl = 0;
+    if (clsva && !clsbind && mo_class_name(o, clsva, cn, sizeof cn))
+        cnl = strlen(cn);
+    buf_str_field(out, "name", (const uint8_t *)nm, nl, &cf);
+    if (cnl) buf_str_field(out, "class", (const uint8_t *)cn, cnl, &cf);
+    if (clsva) buf_hex_field(out, "class_addr", clsva, &cf);
+    if (clsbind) buf_bool_field(out, "class_external", 1, &cf);
+    uint64_t tot = 0;
+    int mt = 0;
+    buf_key(out, "methods", &cf);
+    mo_emit_method_list(o, im, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "methods_total", tot, &cf);
+    if (mt) *trunc = 1;
+    buf_key(out, "class_methods", &cf);
+    mo_emit_method_list(o, cm, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "class_methods_total", tot, &cf);
+    if (mt) *trunc = 1;
+    buf_key(out, "protocols", &cf);
+    mo_emit_protocol_names(o, plist, out, MO_PROTO_REF_CAP, NULL, trunc);
+    buf_key(out, "instance_properties", &cf);
+    mo_emit_property_list(o, ip, out, MO_PROP_CAP, &tot, &mt);
+    buf_dec_field(out, "instance_properties_total", tot, &cf);
+    if (mt) *trunc = 1;
+    buf_key(out, "class_properties", &cf);
+    mo_emit_property_list(o, cp, out, MO_PROP_CAP, &tot, &mt);
+    buf_dec_field(out, "class_properties_total", tot, &cf);
+    if (mt) *trunc = 1;
+    buf_ch(out, '}');
+}
+
+static void mo_emit_class(MachObjc *o, uint64_t cls_va, Buf *out, int *trunc)
+{
+    buf_ch(out, '{');
+    int cf = 1;
+    buf_hex_field(out, "addr", cls_va, &cf);
+    uint32_t flags = 0, istart = 0, isize = 0;
+    uint64_t nva = 0, mva = 0, pva = 0, iva = 0, prva = 0;
+    int have_ro = mo_read_class_ro(o, cls_va, &flags, &istart, &isize,
+                                   &nva, &mva, &pva, &iva, &prva);
+    if (!have_ro) {
+        buf_bool_field(out, "invalid", 1, &cf);
+        buf_ch(out, '}');
+        if (trunc) *trunc = 1;
+        return;
+    }
+    char nm[MO_STR_MAX];
+    size_t nl = mo_read_string(o, nva, nm, sizeof nm);
+    buf_str_field(out, "name", (const uint8_t *)nm, nl, &cf);
+    buf_hex_field(out, "flags", flags, &cf);
+    buf_hex_field(out, "instance_start", istart, &cf);
+    buf_hex_field(out, "instance_size", isize, &cf);
+    uint64_t supva = 0;
+    int supa_bind = 0;
+    if (mo_ptr_at(o, cls_va + o->psize, &supva, &supa_bind) && supva) {
+        char sn[MO_STR_MAX];
+        if (!supa_bind && mo_class_name(o, supva, sn, sizeof sn) && sn[0]) {
+            buf_str_field(out, "superclass", (const uint8_t *)sn, strlen(sn), &cf);
+            buf_hex_field(out, "superclass_addr", supva, &cf);
+        } else {
+            if (supa_bind) buf_bool_field(out, "superclass_external", 1, &cf);
+            buf_hex_field(out, "superclass_addr", supva, &cf);
+        }
+    }
+    uint64_t tot = 0;
+    int mt = 0;
+    buf_key(out, "methods", &cf);
+    mo_emit_method_list(o, mva, out, MO_METHOD_CAP, &tot, &mt);
+    buf_dec_field(out, "methods_total", tot, &cf);
+    if (mt) *trunc = 1;
+    /* Class methods live on the metaclass's class_ro_t. */
+    uint64_t isa = 0, meta_mva = 0;
+    if (mo_ptr_at(o, cls_va, &isa, NULL) && isa
+        && mo_read_class_ro(o, isa, NULL, NULL, NULL, NULL, &meta_mva,
+                            NULL, NULL, NULL)) {
+        buf_key(out, "class_methods", &cf);
+        mo_emit_method_list(o, meta_mva, out, MO_METHOD_CAP, &tot, &mt);
+        buf_dec_field(out, "class_methods_total", tot, &cf);
+        if (mt) *trunc = 1;
+    } else {
+        buf_key(out, "class_methods", &cf);
+        buf_lit(out, "[]");
+    }
+    buf_key(out, "protocols", &cf);
+    mo_emit_protocol_names(o, pva, out, MO_PROTO_REF_CAP, NULL, trunc);
+    buf_key(out, "ivars", &cf);
+    mo_emit_ivar_list(o, iva, out, MO_IVAR_CAP, &tot, &mt);
+    buf_dec_field(out, "ivars_total", tot, &cf);
+    if (mt) *trunc = 1;
+    buf_key(out, "properties", &cf);
+    mo_emit_property_list(o, prva, out, MO_PROP_CAP, &tot, &mt);
+    buf_dec_field(out, "properties_total", tot, &cf);
+    if (mt) *trunc = 1;
+    buf_ch(out, '}');
+}
+
+static int emit_objc_query(Buf *out, const uint8_t *path, size_t path_len,
+                           uint64_t cursor, uint64_t limit)
+{
+    if (limit == 0) limit = 64;
+    if (limit > 256) limit = 256;
+    const uint8_t *map = NULL;
+    size_t sz = 0;
+    int rc = fmt_open_map(path, path_len, &map, &sz);
+    if (rc != AN_OK)
+        return rc;
+    size_t slice_off = 0, slice_len = sz;
+    int is_fat = 0;
+    uint32_t nfat = 0;
+    if (macho_is_fat(map, sz)) {
+        int be = map[0] == 0xca && map[1] == 0xfe;
+        int is64 = map[3] == 0xbf || map[0] == 0xbf;
+        nfat = be ? fmt_rd32be(map + 4) : rex_rd32(map + 4);
+        if (!nfat || nfat > 32 || (uint64_t)nfat * (is64 ? 32 : 20) + 8 > sz) {
+            fmt_close_map(map, sz);
+            return AN_ERR_FORMAT;
+        }
+        const uint8_t *ae = map + 8;
+        uint64_t off = is64 ? (be ? fmt_rd64be(ae + 8) : rex_rd64(ae + 8))
+                            : (be ? fmt_rd32be(ae + 8) : rex_rd32(ae + 8));
+        uint64_t len = is64 ? (be ? fmt_rd64be(ae + 16) : rex_rd64(ae + 16))
+                            : (be ? fmt_rd32be(ae + 12) : rex_rd32(ae + 12));
+        if (off > sz || len > sz - off || len > SIZE_MAX) {
+            fmt_close_map(map, sz);
+            return AN_ERR_FORMAT;
+        }
+        slice_off = (size_t)off;
+        slice_len = (size_t)len;
+        is_fat = 1;
+    }
+    MachObjc o;
+    if (!mo_init(&o, map, sz, slice_off, slice_len)) {
+        fmt_close_map(map, sz);
+        return AN_ERR_FORMAT;
+    }
+    mo_load_fixups(&o);
+    buf_ch(out, '{');
+    int f = 1;
+    buf_dec_field(out, "schema_version", 1, &f);
+    buf_key(out, "format", &f);
+    buf_json_cstr(out, is_fat ? "Mach-O Fat slice" : "Mach-O",
+                  is_fat ? 16 : 6);
+    buf_bool_field(out, "fat", is_fat, &f);
+    if (is_fat) buf_dec_field(out, "slices_total", nfat, &f);
+    buf_key(out, "cpu", &f);
+    const char *cn = macho_cpu_name(o.h.cputype);
+    buf_json_cstr(out, cn, strlen(cn));
+    buf_hex_field(out, "cputype", o.h.cputype, &f);
+    buf_bool_field(out, "is64", o.h.is64, &f);
+    if (o.chained_off && o.chained_size) {
+        buf_key(out, "chained_fixups", &f);
+        buf_json_cstr(out, o.chained_unsupported ? "unsupported" : "decoded",
+                      o.chained_unsupported ? 11 : 7);
+        buf_dec_field(out, "fixup_count", o.nfixups, &f);
+        if (o.fixup_truncated) buf_bool_field(out, "fixups_truncated", 1, &f);
+    }
+    const MachObjcSec *cls_sec = mo_find_section(&o, "__objc_classlist");
+    uint64_t total = 0;
+    int list_truncated = 0;
+    if (cls_sec) {
+        total = cls_sec->size / (uint64_t)o.psize;
+        if (total > MO_MAX_CLASSES) { total = MO_MAX_CLASSES; list_truncated = 1; }
+    }
+    if (cursor > total) {
+        mo_free(&o);
+        buf_reset(out);
+        fmt_close_map(map, sz);
+        return AN_ERR_CURSOR;
+    }
+    uint64_t emitted = 0;
+    int more = 0, next_cursor = 0;
+    uint64_t read_idx = cursor;
+    /* Emit classes with a bounded look-ahead so classes_emitted is exact. */
+    Buf cls_buf = {0};
+    if (cls_sec && cursor < total) {
+        buf_ch(&cls_buf, '[');
+        for (; read_idx < total; ++read_idx) {
+            if (emitted >= limit) {
+                more = 1;
+                next_cursor = (int)read_idx;
+                break;
+            }
+            uint64_t pva = cls_sec->addr + read_idx * (uint64_t)o.psize;
+            uint64_t cva = 0;
+            int bind = 0;
+            int ok = mo_ptr_at(&o, pva, &cva, &bind);
+            if (emitted) buf_ch(&cls_buf, ',');
+            if (!ok || !cva || bind) {
+                buf_ch(&cls_buf, '{');
+                int cf = 1;
+                buf_hex_field(&cls_buf, "addr", 0, &cf);
+                if (bind) buf_bool_field(&cls_buf, "external", 1, &cf);
+                buf_bool_field(&cls_buf, "invalid", 1, &cf);
+                buf_ch(&cls_buf, '}');
+            } else {
+                mo_emit_class(&o, cva, &cls_buf, &list_truncated);
+            }
+            emitted++;
+        }
+        buf_ch(&cls_buf, ']');
+    } else {
+        buf_lit(&cls_buf, "[]");
+    }
+    buf_hex_field(out, "classlist_addr", cls_sec ? cls_sec->addr : 0, &f);
+    buf_dec_field(out, "classes_total", total, &f);
+    buf_dec_field(out, "classes_offset", cursor, &f);
+    buf_dec_field(out, "classes_emitted", emitted, &f);
+    buf_key(out, "classes", &f);
+    buf_put(out, cls_buf.data, cls_buf.len);
+    free(cls_buf.data);
+    buf_bool_field(out, "classes_truncated", list_truncated, &f);
+
+    /* Top-level protocols (bounded independent of class pagination). */
+    const MachObjcSec *pl_sec = mo_find_section(&o, "__objc_protolist");
+    uint64_t prot_total = pl_sec ? pl_sec->size / (uint64_t)o.psize : 0;
+    uint64_t prot_lim = prot_total < MO_PROTO_CAP ? prot_total : MO_PROTO_CAP;
+    int prot_trunc = prot_total > prot_lim;
+    buf_key(out, "protocol_items", &f);
+    buf_ch(out, '[');
+    uint64_t prot_emitted = 0;
+    for (uint64_t i = 0; i < prot_lim; ++i) {
+        uint64_t pva = 0;
+        int bind = 0;
+        if (!pl_sec) break;
+        uint64_t pslot = pl_sec->addr + i * o.psize;
+        if (!mo_ptr_at(&o, pslot, &pva, &bind) || !pva || bind) {
+            prot_trunc = 1;
+            continue;
+        }
+        if (prot_emitted) buf_ch(out, ',');
+        prot_emitted++;
+        mo_emit_protocol_detail(&o, pva, out, &prot_trunc);
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "protocols_total", prot_total, &f);
+    buf_bool_field(out, "protocols_truncated", prot_trunc, &f);
+
+    /* Categories. */
+    const MachObjcSec *cat_sec = mo_find_section(&o, "__objc_catlist");
+    uint64_t cat_total = cat_sec ? cat_sec->size / (uint64_t)o.psize : 0;
+    uint64_t cat_lim = cat_total < MO_CAT_CAP ? cat_total : MO_CAT_CAP;
+    int cat_trunc = cat_total > cat_lim;
+    buf_key(out, "category_items", &f);
+    buf_ch(out, '[');
+    uint64_t cat_emitted = 0;
+    for (uint64_t i = 0; i < cat_lim; ++i) {
+        uint64_t cva = 0;
+        int bind = 0;
+        uint64_t slot = cat_sec->addr + i * o.psize;
+        if (!mo_ptr_at(&o, slot, &cva, &bind) || !cva || bind) {
+            cat_trunc = 1;
+            continue;
+        }
+        if (cat_emitted) buf_ch(out, ',');
+        cat_emitted++;
+        mo_emit_category(&o, cva, out, &cat_trunc);
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "categories_total", cat_total, &f);
+    buf_bool_field(out, "categories_truncated", cat_trunc, &f);
+
+    /* Selector references, deduplicated within a bounded output window. */
+    const MachObjcSec *sel_sec = mo_find_section(&o, "__objc_selrefs");
+    uint64_t sel_total = sel_sec ? sel_sec->size / (uint64_t)o.psize : 0;
+    int sel_trunc = 0;
+    buf_key(out, "selector_items", &f);
+    buf_ch(out, '[');
+    char seen[MO_SEL_CAP][MO_STR_MAX];
+    size_t nseen = 0, sel_emitted = 0;
+    if (sel_sec) {
+        uint64_t scan = sel_total < 2048 ? sel_total : 2048;
+        if (sel_total > scan) sel_trunc = 1;
+        for (uint64_t i = 0; i < scan; ++i) {
+            if (nseen >= MO_SEL_CAP) { sel_trunc = 1; break; }
+            uint64_t va = 0;
+            int bind = 0;
+            uint64_t slot = sel_sec->addr + i * o.psize;
+            if (!mo_ptr_at(&o, slot, &va, &bind) || !va || bind) continue;
+            char nm[MO_STR_MAX];
+            size_t nl = mo_read_string(&o, va, nm, sizeof nm);
+            if (!nl) continue;
+            int dup = 0;
+            for (size_t k = 0; k < nseen; ++k)
+                if (strcmp(seen[k], nm) == 0) { dup = 1; break; }
+            if (dup) continue;
+            memcpy(seen[nseen], nm, nl + 1);
+            nseen++;
+            if (sel_emitted) buf_ch(out, ',');
+            buf_json_str(out, (const uint8_t *)nm, nl);
+            sel_emitted++;
+        }
+    }
+    buf_ch(out, ']');
+    buf_dec_field(out, "selectors_total", sel_total, &f);
+    buf_dec_field(out, "selectors_emitted", sel_emitted, &f);
+    buf_bool_field(out, "selectors_truncated", sel_trunc, &f);
+
+    buf_key(out, "stop_reason", &f);
+    buf_json_cstr(out, more ? "page_limit" : "end", more ? 10 : 3);
+    if (more) buf_dec_field(out, "next_cursor", (uint64_t)next_cursor, &f);
+    buf_ch(out, '}');
+    mo_free(&o);
+    fmt_close_map(map, sz);
+    return AN_OK;
+}
+
 /* ----------------------------------------------------------- Java class */
 
 static void jclass_cp_type(Buf *out, uint8_t tag)
