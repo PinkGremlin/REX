@@ -162,20 +162,121 @@ static inline uint64_t rex_rd64(const uint8_t *p)
     return v;
 }
 
-static inline int rex_validate_elf_header(const uint8_t *h, uint64_t size)
+enum {
+    REX_ARCH_UNKNOWN = 0,
+    REX_ARCH_X86_64 = 1,
+    REX_ARCH_X86_32 = 2,
+    REX_ARCH_ARM = 3,
+    REX_ARCH_AARCH64 = 4,
+};
+
+typedef struct {
+    int elf_class;
+    int arch;
+    uint16_t type;
+    uint16_t machine;
+    uint32_t flags;
+    uint64_t entry;
+    uint64_t phoff;
+    uint64_t shoff;
+    uint16_t ehsize;
+    uint16_t phentsize;
+    uint16_t phnum;
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+} RexElfHdr;
+
+static inline const char *rex_arch_name(int arch)
 {
-    if (size < 64)
+    switch (arch) {
+    case REX_ARCH_X86_64: return "x86_64";
+    case REX_ARCH_X86_32: return "x86";
+    case REX_ARCH_ARM: return "arm";
+    case REX_ARCH_AARCH64: return "aarch64";
+    default: return "unknown";
+    }
+}
+
+static inline int rex_arch_ptr_size(int arch)
+{
+    return arch == REX_ARCH_X86_64 || arch == REX_ARCH_AARCH64 ? 8 : 4;
+}
+
+static inline int rex_arch_from_machine(uint16_t machine)
+{
+    switch (machine) {
+    case 62: return REX_ARCH_X86_64;
+    case 3: return REX_ARCH_X86_32;
+    case 40: return REX_ARCH_ARM;
+    case 183: return REX_ARCH_AARCH64;
+    default: return REX_ARCH_UNKNOWN;
+    }
+}
+
+static inline int rex_parse_elf_header(const uint8_t *h, uint64_t size, RexElfHdr *o)
+{
+    if (!h || !o)
+        return -4;
+    memset(o, 0, sizeof *o);
+    if (size < 16)
         return -4;
     if (h[0] != 0x7f || h[1] != 0x45 || h[2] != 0x4c || h[3] != 0x46)
         return -5;
-    if (h[4] != 2 || h[5] != 1 || rex_rd16(h + 18) != 62)
+    int cls = h[4];
+    if ((cls != 1 && cls != 2) || h[5] != 1)
         return -6;
-    if (h[6] != 1 || rex_rd32(h + 20) != 1 || rex_rd16(h + 52) != 64)
+    uint64_t need = cls == 2 ? 64 : 52;
+    if (size < need)
+        return -4;
+    uint16_t machine = rex_rd16(h + 18);
+    int arch = rex_arch_from_machine(machine);
+    if (!arch)
+        return -6;
+    if ((cls == 2) != (arch == REX_ARCH_X86_64 || arch == REX_ARCH_AARCH64))
+        return -6;
+    uint16_t ehsize = cls == 2 ? rex_rd16(h + 52) : rex_rd16(h + 40);
+    if (h[6] != 1 || rex_rd32(h + 20) != 1 || ehsize != need)
+        return -7;
+    uint16_t phentsize = cls == 2 ? rex_rd16(h + 54) : rex_rd16(h + 42);
+    uint16_t shentsize = cls == 2 ? rex_rd16(h + 58) : rex_rd16(h + 46);
+    if ((phentsize && phentsize != (cls == 2 ? 56 : 32))
+        || (shentsize && shentsize != (cls == 2 ? 64 : 40)))
         return -7;
     uint16_t kind = rex_rd16(h + 16);
     if (kind != 1 && kind != 2 && kind != 3 && kind != 4)
         return -8;
+    o->elf_class = cls;
+    o->arch = arch;
+    o->type = kind;
+    o->machine = machine;
+    o->ehsize = ehsize;
+    o->phentsize = phentsize;
+    o->shentsize = shentsize;
+    if (cls == 2) {
+        o->entry = rex_rd64(h + 24);
+        o->phoff = rex_rd64(h + 32);
+        o->shoff = rex_rd64(h + 40);
+        o->flags = rex_rd32(h + 48);
+        o->phnum = rex_rd16(h + 56);
+        o->shnum = rex_rd16(h + 60);
+        o->shstrndx = rex_rd16(h + 62);
+    } else {
+        o->entry = rex_rd32(h + 24);
+        o->phoff = rex_rd32(h + 28);
+        o->shoff = rex_rd32(h + 32);
+        o->flags = rex_rd32(h + 36);
+        o->phnum = rex_rd16(h + 44);
+        o->shnum = rex_rd16(h + 48);
+        o->shstrndx = rex_rd16(h + 50);
+    }
     return 0;
+}
+
+static inline int rex_validate_elf_header(const uint8_t *h, uint64_t size)
+{
+    RexElfHdr eh;
+    return rex_parse_elf_header(h, size, &eh);
 }
 
 static inline char *rex_put_lit(char *p, const char *s)

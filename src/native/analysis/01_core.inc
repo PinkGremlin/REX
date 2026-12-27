@@ -546,6 +546,9 @@ typedef struct {
     char path[4096];
     size_t path_len;
     int image_format;
+    int elf_class;
+    int arch;
+    int thumb_entry;
     uint64_t pe_image_base;
     uint64_t pe_image_size;
     uint32_t pe_data_dir[16][2];
@@ -628,9 +631,15 @@ typedef struct {
     csh cfg_handle;
     cs_insn *cfg_insn;
     int cfg_ready;
+    int cfg_want_thumb;
+    int cfg_loaded_arch;
+    int cfg_loaded_thumb;
     csh scan_handle;
     cs_insn *scan_insn;
     int scan_ready;
+    int scan_want_thumb;
+    int scan_loaded_arch;
+    int scan_loaded_thumb;
     void *fn_cache_map;
     size_t fn_cache_size;
     int fn_cache_fd;
@@ -660,6 +669,44 @@ typedef struct {
 
 static Analysis G;
 static uint64_t g_deadline_ms;
+
+/* ELF symbol-table layout helpers: ELF32 uses 16-byte entries, ELF64 uses
+   24-byte entries. Values remain 64-bit internally so shared analysis code
+   does not need architecture-specific copies. */
+static inline uint32_t elf_sym_entsize(void)
+{
+    return G.elf_class == 1 ? 16u : 24u;
+}
+
+static inline uint32_t elf_sym_name(const uint8_t *p)
+{
+    return rex_rd32(p);
+}
+
+static inline uint64_t elf_sym_value(const uint8_t *p)
+{
+    return G.elf_class == 1 ? rex_rd32(p + 4) : rex_rd64(p + 8);
+}
+
+static inline uint64_t elf_sym_size(const uint8_t *p)
+{
+    return G.elf_class == 1 ? rex_rd32(p + 8) : rex_rd64(p + 16);
+}
+
+static inline uint8_t elf_sym_info(const uint8_t *p)
+{
+    return G.elf_class == 1 ? p[12] : p[4];
+}
+
+static inline uint8_t elf_sym_other(const uint8_t *p)
+{
+    return G.elf_class == 1 ? p[13] : p[5];
+}
+
+static inline uint16_t elf_sym_shndx(const uint8_t *p)
+{
+    return G.elf_class == 1 ? rex_rd16(p + 14) : rex_rd16(p + 6);
+}
 static uint64_t g_timeout_ms;
 static int g_timed_out;
 static int g_threads = 1;
@@ -697,6 +744,7 @@ static void analysis_set_threads(uint64_t n)
 }
 
 static void funcs_reset_seen(void);
+static void arm_map_reset(void);
 
 static void debug_file_cleanup(void);
 
@@ -704,6 +752,7 @@ static void analysis_indirect_cache_reset(void);
 
 static void analysis_reset_indexes(void)
 {
+    arm_map_reset();
     analysis_indirect_cache_reset();
     funcs_reset_seen();
     if (G.fn_cache_map) {
@@ -800,6 +849,13 @@ static void analysis_reset_indexes(void)
     G.sec_valid = 0;
     G.exec_range_count = 0;
     G.image_format = IMAGE_FMT_NONE;
+    G.elf_class = 0;
+    G.arch = REX_ARCH_UNKNOWN;
+    G.thumb_entry = 0;
+    G.cfg_want_thumb = 0;
+    G.scan_want_thumb = 0;
+    G.cfg_loaded_arch = 0;
+    G.scan_loaded_arch = 0;
     free(G.pe_exports);
     G.pe_exports = NULL;
     G.npe_exports = 0;
@@ -918,20 +974,37 @@ static int analysis_open_mode(const uint8_t *path, size_t path_len, int require_
                        header == -7 ? AN_ERR_HEADER : AN_ERR_UNSUPPORTED;
             }
             const uint8_t *h = map;
+            RexElfHdr eh;
+            int ehp = rex_parse_elf_header(h, size, &eh);
+            if (ehp != 0) {
+                analysis_reset_indexes();
+                G.mapped = 0;
+                return ehp == -4 ? AN_ERR_TRUNCATED :
+                       ehp == -5 ? AN_ERR_NOT_ELF :
+                       ehp == -6 ? AN_ERR_UNSUPPORTED :
+                       ehp == -7 ? AN_ERR_HEADER : AN_ERR_UNSUPPORTED;
+            }
             G.image_format = IMAGE_FMT_ELF;
-            G.e_type = rex_rd16(h + 16);
-            G.e_machine = rex_rd16(h + 18);
-            G.e_entry = rex_rd64(h + 24);
-            G.e_phoff = rex_rd64(h + 32);
-            G.e_shoff = rex_rd64(h + 40);
-            G.e_phentsize = rex_rd16(h + 54);
-            G.e_phnum = rex_rd16(h + 56);
-            G.e_shentsize = rex_rd16(h + 58);
-            G.e_shnum = rex_rd16(h + 60);
-            G.e_shstrndx = rex_rd16(h + 62);
+            G.elf_class = eh.elf_class;
+            G.arch = eh.arch;
+            G.e_type = eh.type;
+            G.e_machine = eh.machine;
+            G.e_entry = eh.entry;
+            if (eh.arch == REX_ARCH_ARM && (eh.entry & 1))
+                G.e_entry &= ~1ull;
+            G.e_phoff = eh.phoff;
+            G.e_shoff = eh.shoff;
+            G.e_phentsize = eh.phentsize;
+            G.e_phnum = eh.phnum;
+            G.e_shentsize = eh.shentsize;
+            G.e_shnum = eh.shnum;
+            G.e_shstrndx = eh.shstrndx;
             G.phnum = G.e_phnum;
             G.shnum = G.e_shnum;
             G.shstrndx = G.e_shstrndx;
+            G.thumb_entry = G.arch == REX_ARCH_ARM && (eh.entry & 1);
+            G.cfg_want_thumb = G.thumb_entry;
+            G.scan_want_thumb = G.thumb_entry;
             G.mapped = 1;
         } else {
             G.mapped = 0;
@@ -951,21 +1024,27 @@ static int parse_sections_blob(const uint8_t *map, uint64_t size,
                                uint64_t shnum_in, uint64_t shstrndx_in,
                                RexSec **secs_out, uint32_t *shnum_out)
 {
-    if (shoff == 0 || shentsize != 64 || shoff > size)
+    int cls = (map && size >= 16 && map[0] == 0x7f && map[1] == 'E'
+               && map[2] == 'L' && map[3] == 'F') ? map[4] : 2;
+    if (cls != 1 && cls != 2)
+        return 0;
+    size_t eh_ent = cls == 2 ? 64 : 40;
+    if (shoff == 0 || shentsize != eh_ent || shoff > size)
         return 0;
     uint64_t shnum = shnum_in;
     if (shnum == 0) {
-        if (shoff + 64 > size)
+        if (shoff + eh_ent > size)
             return 0;
-        shnum = rex_rd64(map + shoff + 32);
+        shnum = cls == 2 ? rex_rd64(map + shoff + 32) : rex_rd32(map + shoff + 20);
     }
-    if (shnum == 0 || shnum > 0x100000u || shnum * 64 > size - shoff)
+    if (shnum == 0 || shnum > 0x100000u || shnum * eh_ent > size - shoff)
         return 0;
     uint64_t shstrndx = shstrndx_in;
     if (shstrndx == 0xffff) {
-        if (shoff + 64 > size)
+        if (shoff + eh_ent > size)
             return 0;
-        shstrndx = rex_rd32(map + shoff + 40);
+        shstrndx = cls == 2 ? rex_rd32(map + shoff + 40)
+                            : rex_rd32(map + shoff + 24);
     }
     if (shstrndx >= shnum)
         shstrndx = 0;
@@ -973,9 +1052,9 @@ static int parse_sections_blob(const uint8_t *map, uint64_t size,
     const uint8_t *shstr = NULL;
     uint64_t shstr_len = 0;
     if (shstrndx != 0) {
-        const uint8_t *ss = headers + shstrndx * 64;
-        uint64_t so = rex_rd64(ss + 24);
-        uint64_t sl = rex_rd64(ss + 32);
+        const uint8_t *ss = headers + shstrndx * eh_ent;
+        uint64_t so = cls == 2 ? rex_rd64(ss + 24) : rex_rd32(ss + 16);
+        uint64_t sl = cls == 2 ? rex_rd64(ss + 32) : rex_rd32(ss + 20);
         if (rex_rd32(ss + 4) == 3 && so <= size && sl <= size - so) {
             shstr = map + so;
             shstr_len = sl;
@@ -985,18 +1064,29 @@ static int parse_sections_blob(const uint8_t *map, uint64_t size,
     if (!secs)
         return 0;
     for (uint64_t i = 0; i < shnum; ++i) {
-        const uint8_t *sh = headers + i * 64;
+        const uint8_t *sh = headers + i * eh_ent;
         RexSec *sec = &secs[i];
         sec->name_off = rex_rd32(sh);
         sec->type = rex_rd32(sh + 4);
-        sec->flags = rex_rd64(sh + 8);
-        sec->addr = rex_rd64(sh + 16);
-        sec->off = rex_rd64(sh + 24);
-        sec->size = rex_rd64(sh + 32);
-        sec->link = rex_rd32(sh + 40);
-        sec->info = rex_rd32(sh + 44);
-        sec->addralign = rex_rd64(sh + 48);
-        sec->entsize = rex_rd64(sh + 56);
+        if (cls == 2) {
+            sec->flags = rex_rd64(sh + 8);
+            sec->addr = rex_rd64(sh + 16);
+            sec->off = rex_rd64(sh + 24);
+            sec->size = rex_rd64(sh + 32);
+            sec->link = rex_rd32(sh + 40);
+            sec->info = rex_rd32(sh + 44);
+            sec->addralign = rex_rd64(sh + 48);
+            sec->entsize = rex_rd64(sh + 56);
+        } else {
+            sec->flags = rex_rd32(sh + 8);
+            sec->addr = rex_rd32(sh + 12);
+            sec->off = rex_rd32(sh + 16);
+            sec->size = rex_rd32(sh + 20);
+            sec->link = rex_rd32(sh + 24);
+            sec->info = rex_rd32(sh + 28);
+            sec->addralign = rex_rd32(sh + 32);
+            sec->entsize = rex_rd32(sh + 36);
+        }
         sec->name = (const uint8_t *)"";
         sec->name_len = 0;
         if (shstr && sec->name_off < shstr_len) {
@@ -1395,15 +1485,16 @@ static int etrel_sym_value(const uint8_t *map, size_t map_size,
                             const RexSec *symsec, uint32_t sym_idx,
                             uint64_t *out)
 {
-    if (!symsec || symsec->entsize != 24 || symsec->off > map_size
+    uint32_t syment = elf_sym_entsize();
+    if (!symsec || symsec->entsize != syment || symsec->off > map_size
         || symsec->size > map_size - symsec->off)
         return 0;
-    uint64_t n = symsec->size / 24;
+    uint64_t n = symsec->size / syment;
     if (sym_idx >= n)
         return 0;
-    const uint8_t *sp = map + symsec->off + (uint64_t)sym_idx * 24;
-    uint16_t shndx = rex_rd16(sp + 6);
-    uint64_t stval = rex_rd64(sp + 8);
+    const uint8_t *sp = map + symsec->off + (uint64_t)sym_idx * syment;
+    uint16_t shndx = elf_sym_shndx(sp);
+    uint64_t stval = elf_sym_value(sp);
     if (shndx == 0) {
         /* Undefined symbols have no final address in an object file. */
         *out = 0;
@@ -1476,7 +1567,8 @@ static int etrel_relocate_section_copy(const uint8_t *map, size_t map_size,
         const RexSec *rs = &secs[si];
         if ((rs->type != 4 && rs->type != 9) || rs->info != target_idx)
             continue;
-        unsigned esz = rs->type == 4 ? 24 : 16;
+        unsigned esz = G.elf_class == 1 ? (rs->type == 4 ? 12u : 8u)
+                                        : (rs->type == 4 ? 24u : 16u);
         if (rs->entsize && rs->entsize != esz)
             continue;
         if (rs->off > map_size || rs->size > map_size - rs->off)
@@ -1485,7 +1577,7 @@ static int etrel_relocate_section_copy(const uint8_t *map, size_t map_size,
         if (count > 1000000)
             count = 1000000;
         const RexSec *symsec = rs->link < shnum ? &secs[rs->link] : NULL;
-        if (!symsec || symsec->entsize != 24)
+        if (!symsec || symsec->entsize != elf_sym_entsize())
             continue;
         for (uint64_t k = 0; k < count; ++k) {
             const uint8_t *ep = map + rs->off + k * esz;
@@ -1567,7 +1659,8 @@ static int etrel_rip_target(uint64_t insn_va, uint64_t field_va,
         const RexSec *rs = &G.secs[ri];
         if ((rs->type != 4 && rs->type != 9) || (int)rs->info != target_idx)
             continue;
-        unsigned esz = rs->type == 4 ? 24 : 16;
+        unsigned esz = G.elf_class == 1 ? (rs->type == 4 ? 12u : 8u)
+                                      : (rs->type == 4 ? 24u : 16u);
         if ((rs->entsize && rs->entsize != esz) || rs->off > G.size
             || rs->size > G.size - rs->off)
             continue;
@@ -1631,7 +1724,7 @@ static int etrel_resolve_field_value(uint64_t va, uint64_t *out)
             uint64_t count = rs->size / esz;
             if (count > 1000000) count = 1000000;
             const RexSec *symsec = rs->link < G.shnum ? &G.secs[rs->link] : NULL;
-            if (!symsec || symsec->entsize != 24)
+            if (!symsec || symsec->entsize != elf_sym_entsize())
                 continue;
             for (uint64_t k = 0; k < count; ++k) {
                 const uint8_t *ep = G.map + rs->off + k * esz;
@@ -2025,30 +2118,45 @@ static void load_phdrs(void)
         G.ph_valid = 1;
         return;
     }
+    int cls = G.elf_class == 1 ? 1 : 2;
     uint64_t phnum = G.e_phnum;
+    size_t phent = cls == 2 ? 56 : 32;
     if (phnum == 0xffff) {
         load_sections();
         if (G.sec_valid && G.shnum > 0)
-            phnum = rex_rd32(G.map + G.e_shoff + 44);
+            phnum = cls == 2 ? rex_rd32(G.map + G.e_shoff + 44)
+                             : rex_rd32(G.map + G.e_shoff + 28);
         else
             return;
     }
-    if (G.e_phentsize != 56 || G.e_phoff < 64 || G.e_phoff > G.size
-        || phnum > 0x100000u || phnum * 56 > G.size - G.e_phoff)
+    uint64_t hdr_min = cls == 2 ? 64 : 52;
+    if (G.e_phentsize != phent || G.e_phoff < hdr_min || G.e_phoff > G.size
+        || phnum > 0x100000u || phnum * phent > G.size - G.e_phoff)
         return;
     RexPhdr *ph = calloc((size_t)phnum, sizeof *ph);
     if (!ph)
         return;
     for (uint64_t i = 0; i < phnum; ++i) {
-        const uint8_t *p = G.map + G.e_phoff + i * 56;
-        ph[i].type = rex_rd32(p);
-        ph[i].flags = rex_rd32(p + 4);
-        ph[i].off = rex_rd64(p + 8);
-        ph[i].vaddr = rex_rd64(p + 16);
-        ph[i].paddr = rex_rd64(p + 24);
-        ph[i].filesz = rex_rd64(p + 32);
-        ph[i].memsz = rex_rd64(p + 40);
-        ph[i].align = rex_rd64(p + 48);
+        const uint8_t *p = G.map + G.e_phoff + i * phent;
+        if (cls == 2) {
+            ph[i].type = rex_rd32(p);
+            ph[i].flags = rex_rd32(p + 4);
+            ph[i].off = rex_rd64(p + 8);
+            ph[i].vaddr = rex_rd64(p + 16);
+            ph[i].paddr = rex_rd64(p + 24);
+            ph[i].filesz = rex_rd64(p + 32);
+            ph[i].memsz = rex_rd64(p + 40);
+            ph[i].align = rex_rd64(p + 48);
+        } else {
+            ph[i].type = rex_rd32(p);
+            ph[i].off = rex_rd32(p + 4);
+            ph[i].vaddr = rex_rd32(p + 8);
+            ph[i].paddr = rex_rd32(p + 12);
+            ph[i].filesz = rex_rd32(p + 16);
+            ph[i].memsz = rex_rd32(p + 20);
+            ph[i].flags = rex_rd32(p + 24);
+            ph[i].align = rex_rd32(p + 28);
+        }
     }
     G.phdrs = ph;
     G.phnum = (uint32_t)phnum;

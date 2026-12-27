@@ -142,7 +142,8 @@ static void emit_image_mapping(Buf *out, uint64_t address, int by_offset)
     if (!by_offset) {
         rc = lookup_va_kind(address, &mapped, &span);
     } else {
-        for (size_t i = 0; i < G.shnum; ++i) {
+        load_sections();
+        for (size_t i = 0; G.secs && i < G.shnum; ++i) {
             const RexSec *s = &G.secs[i];
             if (s->type != 1 || address < s->off || address - s->off >= s->size)
                 continue;
@@ -553,24 +554,25 @@ static int emit_search_query(Buf *out, uint64_t mode, uint64_t cursor, uint64_t 
         int more = 0;
         uint64_t next = 0;
         if (G.sec_valid && G.secs) {
+            uint32_t syment = elf_sym_entsize();
             for (size_t si = 0; si < G.shnum && !more; ++si) {
                 const RexSec *ss = &G.secs[si];
                 if (ss->type != 2 && ss->type != 11)
                     continue;
-                if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+                if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
                     continue;
                 const RexSec *strsec = section_by_index(ss->link);
                 if (!strsec || strsec->type != 3 || strsec->off > G.size
                     || strsec->size > G.size - strsec->off)
                     continue;
-                uint64_t count = ss->size / 24;
+                uint64_t count = ss->size / syment;
                 const uint8_t *tab = G.map + ss->off;
                 const char *table = ss->type == 11 ? "dynsym" : "symtab";
                 for (uint64_t i = 0; i < count; ++i, ++global) {
                     if (global < cursor)
                         continue;
-                    const uint8_t *p = tab + i * 24;
-                    uint32_t noff = rex_rd32(p);
+                    const uint8_t *p = tab + i * syment;
+                    uint32_t noff = elf_sym_name(p);
                     if (noff == 0)
                         continue;
                     const uint8_t *nm = NULL;
@@ -612,11 +614,11 @@ static int emit_search_query(Buf *out, uint64_t mode, uint64_t cursor, uint64_t 
                     }
                     buf_key(out, "table", &f);
                     buf_json_cstr(out, table, strlen(table));
-                    buf_hex_field(out, "value", rex_rd64(p + 8), &f);
-                    buf_hex_field(out, "size", rex_rd64(p + 16), &f);
-                    buf_dec_field(out, "binding", p[4] >> 4, &f);
-                    buf_dec_field(out, "symbol_type", p[4] & 15, &f);
-                    buf_dec_field(out, "section", rex_rd16(p + 6), &f);
+                    buf_hex_field(out, "value", elf_sym_value(p), &f);
+                    buf_hex_field(out, "size", elf_sym_size(p), &f);
+                    buf_dec_field(out, "binding", elf_sym_info(p) >> 4, &f);
+                    buf_dec_field(out, "symbol_type", elf_sym_info(p) & 15, &f);
+                    buf_dec_field(out, "section", elf_sym_shndx(p), &f);
                     buf_ch(out, '}');
                     rows++;
                 }

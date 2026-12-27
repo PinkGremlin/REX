@@ -837,11 +837,20 @@ static int lsda_parse_for_fde(const RexFde *fde, LsdaInfo *out)
 
 /* Capstone analysis decoder                                                 */
 
+static void cfg_reset_handle(void);
+static void scan_reset_handle(void);
+
 static int cfg_ensure_handle(void)
 {
-    if (G.cfg_ready)
+    if (G.cfg_ready && G.cfg_loaded_arch == G.arch
+        && G.cfg_loaded_thumb == G.cfg_want_thumb)
         return 1;
-    if (cs_open(CS_ARCH_X86, CS_MODE_64, &G.cfg_handle) != CS_ERR_OK)
+    if (G.cfg_ready)
+        cfg_reset_handle();
+    int ca = 0, mode = 0;
+    if (!capstone_mode_for_arch(G.arch, G.cfg_want_thumb, &ca, &mode))
+        return 0;
+    if (cs_open(ca, mode, &G.cfg_handle) != CS_ERR_OK)
         return 0;
     cs_option(G.cfg_handle, CS_OPT_DETAIL, CS_OPT_ON);
     G.cfg_insn = cs_malloc(G.cfg_handle);
@@ -849,6 +858,8 @@ static int cfg_ensure_handle(void)
         cs_close(&G.cfg_handle);
         return 0;
     }
+    G.cfg_loaded_arch = G.arch;
+    G.cfg_loaded_thumb = G.cfg_want_thumb;
     G.cfg_ready = 1;
     return 1;
 }
@@ -862,22 +873,35 @@ static void cfg_reset_handle(void)
     cs_close(&G.cfg_handle);
     G.cfg_insn = NULL;
     G.cfg_ready = 0;
+    G.cfg_loaded_arch = 0;
+    G.cfg_loaded_thumb = 0;
 }
 
 /* Detail-free decoder used by the linear executable sweep, which only needs
    instruction id/bytes to classify calls. */
 static int scan_ensure_handle(void)
 {
-    if (G.scan_ready)
+    if (G.scan_ready && G.scan_loaded_arch == G.arch
+        && G.scan_loaded_thumb == G.scan_want_thumb)
         return 1;
-    if (cs_open(CS_ARCH_X86, CS_MODE_64, &G.scan_handle) != CS_ERR_OK)
+    if (G.scan_ready)
+        scan_reset_handle();
+    int ca = 0, mode = 0;
+    if (!capstone_mode_for_arch(G.arch, G.scan_want_thumb, &ca, &mode))
         return 0;
-    cs_option(G.scan_handle, CS_OPT_DETAIL, CS_OPT_OFF);
+    if (cs_open(ca, mode, &G.scan_handle) != CS_ERR_OK)
+        return 0;
+    /* ARM/AArch64 call targets come from decoded immediate operands; x86
+       direct calls are recognized from raw E8 bytes and keep the faster
+       detail-free sweep path. */
+    cs_option(G.scan_handle, CS_OPT_DETAIL, arch_is_x86() ? CS_OPT_OFF : CS_OPT_ON);
     G.scan_insn = cs_malloc(G.scan_handle);
     if (!G.scan_insn) {
         cs_close(&G.scan_handle);
         return 0;
     }
+    G.scan_loaded_arch = G.arch;
+    G.scan_loaded_thumb = G.scan_want_thumb;
     G.scan_ready = 1;
     return 1;
 }
@@ -891,6 +915,8 @@ static void scan_reset_handle(void)
     cs_close(&G.scan_handle);
     G.scan_insn = NULL;
     G.scan_ready = 0;
+    G.scan_loaded_arch = 0;
+    G.scan_loaded_thumb = 0;
 }
 
 /* PLT stubs resolved through relocation sections                            */

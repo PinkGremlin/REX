@@ -59,7 +59,8 @@ pub fn read_code_image(path: str, query: ElfQuery) -> ElfAnswer needs { std.sys.
     }
     let answer = read_elf(path, query)
     if answer is .Failed { error } {
-        if error.code == "not_elf" || error.code == "truncated_header" {
+        if error.code == "not_elf" || error.code == "truncated_header"
+            || (error.code == "unsupported_elf" && op == "image-map") {
             return match analysis_native_len(op, path, a, b, 0, "") {
                 .Ok(len) => .NativeJson { len },
                 .Err(err) => {

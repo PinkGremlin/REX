@@ -1222,10 +1222,11 @@ static int main_dynsym_view(const RexSec **symsec_out, const uint8_t **tab_out,
                             uint64_t *strsz_out)
 {
     load_sections();
+    uint32_t syment = elf_sym_entsize();
     if (G.sec_valid && G.secs) {
         for (size_t si = 0; si < G.shnum; ++si) {
             const RexSec *ss = &G.secs[si];
-            if (ss->type != 11 || ss->entsize != 24
+            if (ss->type != 11 || ss->entsize != syment
                 || ss->off > G.size || ss->size > G.size - ss->off)
                 continue;
             const RexSec *strsec = section_by_index(ss->link);
@@ -1234,17 +1235,17 @@ static int main_dynsym_view(const RexSec **symsec_out, const uint8_t **tab_out,
                 continue;
             *symsec_out = ss;
             *tab_out = G.map + ss->off;
-            *count_out = ss->size / 24;
+            *count_out = ss->size / syment;
             *strtab_out = G.map + strsec->off;
             *strsz_out = strsec->size;
             return 1;
         }
     }
     load_dynamic();
-    if (G.dyn.symtab_va && G.dyn.strtab && G.dyn.syment == 24) {
+    if (G.dyn.symtab_va && G.dyn.strtab && G.dyn.syment == syment) {
         uint64_t off = 0, avail = 0;
-        if (va_to_file(G.dyn.symtab_va, &off, &avail) && avail >= 24) {
-            uint64_t count = avail / 24;
+        if (va_to_file(G.dyn.symtab_va, &off, &avail) && avail >= syment) {
+            uint64_t count = avail / syment;
             /* Bound dynamic fallback using DT_HASH nchain when present. */
             for (size_t i = 0; i < G.dyn.count; ++i) {
                 if (G.dyn.entries[i].tag == 4) {

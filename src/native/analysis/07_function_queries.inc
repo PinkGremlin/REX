@@ -777,8 +777,8 @@ static int emit_funcs_query(Buf *out, uint64_t cursor, uint64_t limit, const uin
 {
     if (limit == 0 || limit > AN_MAX_PAGE)
         return AN_ERR_ARGS;
-    if (!discover && G.image_format == IMAGE_FMT_ELF && G.e_type != 1
-        && emit_funcs_query_fast(out, cursor, limit, name, name_len))
+    if (!discover && G.image_format == IMAGE_FMT_ELF && G.arch == REX_ARCH_X86_64
+        && G.e_type != 1 && emit_funcs_query_fast(out, cursor, limit, name, name_len))
         return AN_OK;
     ensure_funcs_loaded();
     if (discover && !G.funcs_expanded)

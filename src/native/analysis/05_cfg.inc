@@ -1046,7 +1046,11 @@ static int cfg_try_jumptable(CFG *cfg, const cs_insn *ci, RBlock *b,
 
 static int insn_imm_target(const cs_insn *insn, uint64_t *target)
 {
-    if (!insn->detail || insn->detail->x86.op_count == 0)
+    if (!insn || !insn->detail)
+        return 0;
+    if (!arch_is_x86())
+        return arch_insn_imm_target(insn, target);
+    if (insn->detail->x86.op_count == 0)
         return 0;
     const cs_x86_op *op = &insn->detail->x86.operands[0];
     if (op->type != X86_OP_IMM)
@@ -1064,7 +1068,9 @@ static int insn_imm_target(const cs_insn *insn, uint64_t *target)
 
 static int insn_rip_mem_target(const cs_insn *insn, uint64_t *target)
 {
-    if (!insn->detail || insn->detail->x86.op_count == 0)
+    if (!insn || !insn->detail || !arch_is_x86())
+        return 0;
+    if (insn->detail->x86.op_count == 0)
         return 0;
     const cs_x86_op *op = &insn->detail->x86.operands[0];
     if (op->type != X86_OP_MEM || op->mem.base != X86_REG_RIP)
@@ -1082,6 +1088,8 @@ static int insn_rip_mem_target(const cs_insn *insn, uint64_t *target)
 
 static int insn_is_call(const cs_insn *insn)
 {
+    if (!arch_is_x86())
+        return arch_insn_is_call(insn);
     return insn->id == X86_INS_CALL || insn_has_group(insn, CS_GRP_CALL);
 }
 
@@ -1129,6 +1137,8 @@ static int cfg_target_is_noreturn(uint64_t target)
 
 static int insn_is_ret(const cs_insn *insn)
 {
+    if (!arch_is_x86())
+        return arch_insn_is_ret(insn);
     return insn->id == X86_INS_RET || insn->id == X86_INS_RETF
         || insn->id == X86_INS_IRET || insn->id == X86_INS_IRETD
         || insn->id == X86_INS_IRETQ || insn_has_group(insn, CS_GRP_RET);
@@ -1136,16 +1146,22 @@ static int insn_is_ret(const cs_insn *insn)
 
 static int insn_is_unconditional_jmp(const cs_insn *insn)
 {
+    if (!arch_is_x86())
+        return arch_insn_is_uncond_jmp(insn);
     return insn->id == X86_INS_JMP;
 }
 
 static int insn_is_jump(const cs_insn *insn)
 {
+    if (!arch_is_x86())
+        return arch_insn_is_jump(insn);
     return insn_has_group(insn, CS_GRP_JUMP);
 }
 
 static int insn_is_terminal(const cs_insn *insn)
 {
+    if (!arch_is_x86())
+        return arch_insn_is_terminal(insn);
     return insn->id == X86_INS_UD2 || insn->id == X86_INS_HLT
         || insn->id == X86_INS_INT3 || insn->id == X86_INS_RET
         || insn->id == X86_INS_IRET || insn->id == X86_INS_IRETQ;
@@ -1488,6 +1504,8 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
     snprintf(cfg->stop_reason, sizeof cfg->stop_reason, "%s", "complete");
     if (!is_exec_va(start))
         return 0;
+    if (G.arch == REX_ARCH_ARM)
+        G.cfg_want_thumb = arm_thumb_at(start);
     if (!cfg_ensure_handle())
         return 0;
     uint64_t hard_end = end;
@@ -1587,13 +1605,10 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                     else if (g == CS_GRP_RET) gflags |= 4;
                 }
             }
-            int ci_call = ci->id == X86_INS_CALL || (gflags & 1);
-            int ci_jump = (gflags & 2) != 0;
-            int ci_ret = ci->id == X86_INS_RET || ci->id == X86_INS_RETF
-                || ci->id == X86_INS_IRET || ci->id == X86_INS_IRETD
-                || ci->id == X86_INS_IRETQ || (gflags & 4);
-            int ci_term = ci_ret || ci->id == X86_INS_UD2 || ci->id == X86_INS_HLT
-                || ci->id == X86_INS_INT3;
+            int ci_call = (gflags & 1) != 0 || insn_is_call(ci);
+            int ci_jump = (gflags & 2) != 0 || insn_is_jump(ci);
+            int ci_ret = (gflags & 4) != 0 || insn_is_ret(ci);
+            int ci_term = ci_ret || insn_is_terminal(ci);
             RInsn *ri = cfg_add_insn(cfg);
             if (!ri)
                 break;
@@ -1605,7 +1620,7 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                 memcpy(ri->bytes, G.map + foff, ci->size);
             }
             uint64_t insn_va = va;
-            if (light && ci->detail && !ci_call && !ci_jump) {
+            if (light && ci->detail && !ci_call && !ci_jump && arch_is_x86()) {
                 const cs_x86 *ix = &ci->detail->x86;
                 for (uint8_t oi = 0; oi < ix->op_count && ri->code_target_count < 2; ++oi) {
                     const cs_x86_op *op = &ix->operands[oi];
@@ -1649,9 +1664,14 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
             if (va > cfg->computed_end)
                 cfg->computed_end = va;
 
-            RJtOp jo_local;
-            jt_classify(ci, &jo_local);
-            jt_step(&jo_local, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
+            if (arch_is_x86()) {
+                RJtOp jo_local;
+                memset(&jo_local, 0, sizeof jo_local);
+                jt_classify(ci, &jo_local);
+                jt_step(&jo_local, jtregs, reg_bound, &lastcmp_reg, &lastcmp_val);
+            }
+            /* ARM conditional non-branch instructions continue in this block;
+               a conditionally executed call/return still falls through. */
             if (ci_call) {
                 uint64_t target = 0;
                 int has_target = insn_imm_target(ci, &target);
@@ -1685,7 +1705,7 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
             if (ci_jump) {
                 uint64_t target = 0;
                 int has_target = insn_imm_target(ci, &target);
-                if (ci->id == X86_INS_JMP) {
+                if (arch_insn_is_uncond_jmp(ci) || ci->id == X86_INS_JMP) {
                     if (has_target) {
                         uint8_t kind = cfg_target_in_function(start, hard_end, target) ? 3 : 4;
                         cfg_add_edge(cfg, b, target, kind);
@@ -1699,9 +1719,10 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
                             cfg_add_call(cfg, insn_va, target, 1);
                             if (cfg->ncalls) cfg->calls[cfg->ncalls - 1].tail = 1;
                         }
-                    } else if (!cfg_try_jumptable(cfg, ci, b, jtregs, reg_bound,
-                                                   lastcmp_reg, lastcmp_val,
-                                                   &wl, start, hard_end)) {
+                    } else if (!arch_is_x86()
+                               || !cfg_try_jumptable(cfg, ci, b, jtregs, reg_bound,
+                                                     lastcmp_reg, lastcmp_val,
+                                                     &wl, start, hard_end)) {
                         uint64_t got = 0;
                         const GotRel *gr = NULL;
                         if (insn_rip_mem_target(ci, &got))
@@ -1774,7 +1795,7 @@ static int cfg_parse_mode(uint64_t start, uint64_t end, CFG *cfg, int light)
             }
         }
     }
-    if (cfg->stop || !cfg->has_unresolved_jump || jt_rounds >= 8)
+    if (!arch_is_x86() || cfg->stop || !cfg->has_unresolved_jump || jt_rounds >= 8)
         break;
     size_t before_tables = cfg->njtables;
     size_t before_wl = wl.count;

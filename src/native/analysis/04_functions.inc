@@ -159,13 +159,14 @@ static void collect_symbol_functions(RexFunc **arr, size_t *n, size_t *cap)
         const RexSec *ss = &G.secs[si];
         if (ss->type != 2 && ss->type != 11)
             continue;
-        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+        uint32_t syment = elf_sym_entsize();
+        if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
             continue;
         const RexSec *strsec = section_by_index(ss->link);
         if (!strsec || strsec->type != 3 || strsec->off > G.size
             || strsec->size > G.size - strsec->off)
             continue;
-        uint64_t count = ss->size / 24;
+        uint64_t count = ss->size / syment;
         const uint8_t *strtab = G.map + strsec->off;
         for (uint64_t i = 0; i < count; ++i) {
             RexSym sym;
@@ -177,8 +178,14 @@ static void collect_symbol_functions(RexFunc **arr, size_t *n, size_t *cap)
             if (sym.shndx == 0 || (sym.value == 0 && G.e_type != 1))
                 continue;
             uint64_t eff = symbol_value_va(sym.shndx, sym.value);
-            if (!eff)
+            if (G.arch == REX_ARCH_ARM) {
+                /* Thumb function symbols carry the mode in bit 0. */
+                eff &= ~1ull;
+                if (!eff || (eff & 1))
+                    continue;
+            } else if (!eff && G.e_type != 1) {
                 continue;
+            }
             const uint8_t *nm = NULL;
             size_t nl = 0;
             str_at(strtab, (size_t)strsec->size, sym.name_off, &nm, &nl);
@@ -824,31 +831,34 @@ static int symbol_name_for_va(uint64_t va, const uint8_t **name, size_t *len,
         return 0;
     int found = 0;
     uint8_t best_binding = 0;
+    uint32_t syment = elf_sym_entsize();
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *ss = &G.secs[si];
         if (ss->type != 2 && ss->type != 11)
             continue;
-        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+        if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
             continue;
         const RexSec *strsec = section_by_index(ss->link);
         if (!strsec || strsec->type != 3 || strsec->off > G.size
             || strsec->size > G.size - strsec->off)
             continue;
-        uint64_t count = ss->size / 24;
+        uint64_t count = ss->size / syment;
         const uint8_t *tab = G.map + ss->off;
         for (uint64_t i = 0; i < count; ++i) {
-            const uint8_t *p = tab + i * 24;
-            uint16_t shndx = rex_rd16(p + 6);
-            uint64_t eff = symbol_value_va(shndx, rex_rd64(p + 8));
+            const uint8_t *p = tab + i * syment;
+            uint16_t shndx = elf_sym_shndx(p);
+            uint64_t eff = symbol_value_va(shndx, elf_sym_value(p));
+            if (G.arch == REX_ARCH_ARM)
+                eff &= ~1ull;
             if (eff != va)
                 continue;
-            uint8_t info = p[4];
+            uint8_t info = elf_sym_info(p);
             uint8_t ty = info & 15;
             if (ty != 2 && ty != 10)
                 continue;
             if (shndx == 0)
                 continue;
-            uint32_t name_off = rex_rd32(p);
+            uint32_t name_off = elf_sym_name(p);
             const uint8_t *nm = NULL;
             size_t nl = 0;
             str_at(G.map + strsec->off, (size_t)strsec->size, name_off, &nm, &nl);
@@ -917,34 +927,37 @@ static int symbol_containing_va(uint64_t va, uint64_t *start, uint64_t *end,
         return 0;
     int found = 0;
     uint8_t best = 0;
+    uint32_t syment = elf_sym_entsize();
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *ss = &G.secs[si];
         if (ss->type != 2 && ss->type != 11)
             continue;
-        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+        if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
             continue;
         const RexSec *strsec = section_by_index(ss->link);
         if (!strsec || strsec->type != 3 || strsec->off > G.size
             || strsec->size > G.size - strsec->off)
             continue;
-        uint64_t count = ss->size / 24;
+        uint64_t count = ss->size / syment;
         const uint8_t *tab = G.map + ss->off;
         for (uint64_t i = 0; i < count; ++i) {
-            const uint8_t *p = tab + i * 24;
-            uint8_t info = p[4];
+            const uint8_t *p = tab + i * syment;
+            uint8_t info = elf_sym_info(p);
             uint8_t ty = info & 15;
             if (ty != 2 && ty != 10)
                 continue;
-            uint16_t shndx = rex_rd16(p + 6);
+            uint16_t shndx = elf_sym_shndx(p);
             if (shndx == 0)
                 continue;
-            uint64_t val = symbol_value_va(shndx, rex_rd64(p + 8));
-            uint64_t sz = rex_rd64(p + 16);
+            uint64_t val = symbol_value_va(shndx, elf_sym_value(p));
+            if (G.arch == REX_ARCH_ARM)
+                val &= ~1ull;
+            uint64_t sz = elf_sym_size(p);
             if (!val || sz == 0 || va < val || va - val >= sz)
                 continue;
             const uint8_t *nm = NULL;
             size_t nl = 0;
-            str_at(G.map + strsec->off, (size_t)strsec->size, rex_rd32(p), &nm, &nl);
+            str_at(G.map + strsec->off, (size_t)strsec->size, elf_sym_name(p), &nm, &nl);
             uint8_t b = info >> 4;
             if (!found || b > best) {
                 *start = val;
@@ -1486,6 +1499,8 @@ static void ensure_call_starts(void)
 
 static int x86_direct_call_target(const cs_insn *ci, uint64_t *target)
 {
+    if (!arch_is_x86())
+        return arch_insn_direct_call_target(ci, target);
     if (ci->id != X86_INS_CALL || ci->size < 5)
         return 0;
     const uint8_t *b = ci->bytes;
@@ -1603,7 +1618,7 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
     if (collect_starts)
         G.call_starts_loaded = 1;
     const uint64_t budget = 16ull * 1024 * 1024;
-    if (g_threads > 1 && G.shnum > 1) {
+    if (g_threads > 1 && G.shnum > 1 && arch_is_x86()) {
         LinearTask tasks[16];
         size_t ntasks = 0;
         uint64_t assigned = 0;
@@ -1686,9 +1701,49 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
         const uint8_t *ptr = G.map + sec->off;
         size_t left = (size_t)avail;
         uint64_t addr = sec->addr;
+        if (G.arch == REX_ARCH_ARM) {
+            G.scan_want_thumb = arm_thumb_at(sec->addr);
+            if (scan_ensure_handle()) {
+                ptr = G.map + sec->off;
+                left = (size_t)avail;
+                addr = sec->addr;
+            }
+        }
         while (left > 0) {
             uint64_t before_left = left;
+            uint64_t before_addr = addr;
+            if (G.arch == REX_ARCH_ARM && g_narm_map > 0) {
+                int want = arm_thumb_at(addr);
+                if (want != G.scan_want_thumb) {
+                    G.scan_want_thumb = want;
+                    if (!scan_ensure_handle()) { stats->decoder_error = 1; break; }
+                }
+            }
             if (!cs_disasm_iter(G.scan_handle, &ptr, &left, &addr, G.scan_insn)) {
+                if (arch_is_arm()) {
+                    /* ARM literal pools/alignment data can appear inside an
+                       executable section; resynchronize on the next
+                       instruction-sized boundary instead of failing the scan.
+                       Reset the decoder after an invalid encoding so Capstone
+                       does not keep a sticky error state. */
+                    if (cs_errno(G.scan_handle) != CS_ERR_OK) {
+                        scan_reset_handle();
+                        if (!scan_ensure_handle()) { stats->decoder_error = 1; break; }
+                    }
+                    unsigned step = (G.arch == REX_ARCH_ARM
+                                     && (G.scan_want_thumb || G.thumb_entry)) ? 2u : 4u;
+                    if (left <= step) break;
+                    /* Re-fetch pointer/address in case the decoder state failed
+                       before consuming this instruction. */
+                    ptr = G.map + sec->off + (addr - sec->addr);
+                    left = (size_t)(avail - (addr - sec->addr));
+                    if (left <= step) break;
+                    ptr += step;
+                    left -= step;
+                    addr += step;
+                    stats->scanned_bytes += step;
+                    continue;
+                }
                 if (cs_errno(G.scan_handle) != CS_ERR_OK) {
                     stats->decoder_error = 1;
                     scan_reset_handle();
@@ -1698,12 +1753,13 @@ static void discover_call_functions_linear(RexFunc **arr, size_t *n, size_t *cap
                 break;
             }
             uint64_t used = before_left - left;
+            (void)before_addr;
             stats->scanned_bytes += used;
             stats->decoded_bytes += used;
             stats->instructions++;
             const cs_insn *ci = G.scan_insn;
             uint64_t target = 0;
-            if (ci->id == X86_INS_CALL) {
+            if (arch_insn_is_call(ci)) {
                 if (x86_direct_call_target(ci, &target)) {
                     stats->direct_calls++;
                     if (analyze_is_code_va(target)) {

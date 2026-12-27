@@ -3773,6 +3773,9 @@ struct.pack_into('<I',buf,sec+36,0x60000020); buf[0x200:0x206]=bytes([0xb8,7,0,0
 (d/'minpe.exe').write_bytes(buf)
 pe32=bytearray(buf)
 struct.pack_into('<H',pe32,0x84,0x14c); struct.pack_into('<H',pe32,opt,0x10b)
+struct.pack_into('<I',pe32,opt+28,0x400000); struct.pack_into('<I',pe32,opt+72,0x100000)
+struct.pack_into('<I',pe32,opt+76,0x1000); struct.pack_into('<I',pe32,opt+80,0x100000)
+struct.pack_into('<I',pe32,opt+84,0x1000); struct.pack_into('<I',pe32,opt+92,16)
 (d/'minpe32.exe').write_bytes(pe32)
 (d/'shortpe.exe').write_bytes(buf[:0x205])
 (d/'thin.macho').write_bytes(struct.pack('<IIIIIIII',0xfeedfacf,0x01000007,3,2,0,0,0,0))
@@ -3908,9 +3911,12 @@ eocd=struct.pack('<IHHHHIIH',0x06054b50,0,0,65535,65535,len(central),0,0)
         assert nope.status == .Code(1) && nope.stderr.contains("\"code\":\"unsupported_format\"")
         let pe32 = run_rex(["detect", dir.join("minpe32.exe")?])?
         assert pe32.status == .Code(0) && pe32.stdout.contains("\"format\":\"PE32\"")
-        assert pe32.stdout.contains("\"engine_supported\":false")
+        assert pe32.stdout.contains("\"engine_supported\":true")
         let no32 = run_rex(["decompile", dir.join("minpe32.exe")?, "--va", "0x401000"])?
-        assert no32.status == .Code(1) && no32.stderr.contains("\"code\":\"unsupported_format\"")
+        assert no32.status == .Code(0) && no32.stderr.is_empty()
+        assert no32.stdout.contains("return 0x7;")
+        let dis32 = run_rex(["disasm", dir.join("minpe32.exe")?, "--va", "0x401000", "--count", "2"])?
+        assert dis32.status == .Code(0) && dis32.stdout.contains("\"bytes\":\"b807000000\"")
         let shortpe = run_rex(["detect", dir.join("shortpe.exe")?])?
         assert shortpe.status == .Code(0) && shortpe.stdout.contains("\"engine_supported\":false")
 

@@ -1651,20 +1651,20 @@ static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
     buf_dec_field(out, "schema_version", 1, &f);
     buf_hex_field(out, "size", sz, &f);
     int matched = 0;
-    if (sz >= 64 && map[0] == 0x7f && map[1] == 'E' && map[2] == 'L' && map[3] == 'F') {
+    if (sz >= 16 && map[0] == 0x7f && map[1] == 'E' && map[2] == 'L' && map[3] == 'F') {
         matched = 1;
+        RexElfHdr eh;
+        int hp = rex_parse_elf_header(map, sz, &eh);
         uint8_t cls = map[4], data = map[5];
-        uint16_t etype_img = cls == 2 && data == 1 ? rex_rd16(map + 16)
-                            : data == 1 ? rex_rd16(map + 16) : 0;
-        uint16_t mach = cls == 2 && data == 1 ? rex_rd16(map + 18)
-                      : data == 1 ? rex_rd16(map + 18) : 0;
-        uint64_t entry = cls == 2 && data == 1 ? rex_rd64(map + 24) : 0;
+        uint16_t etype_img = sz >= 18 && data == 1 ? rex_rd16(map + 16) : 0;
+        uint16_t mach = sz >= 20 && data == 1 ? rex_rd16(map + 18) : 0;
+        uint64_t entry = hp == 0 ? eh.entry : 0;
         buf_key(out, "format", &f);
         buf_json_cstr(out, cls == 2 ? "ELF64" : "ELF32", 5);
         buf_key(out, "kind", &f);
         buf_json_cstr(out, "elf", 3);
         buf_key(out, "arch", &f);
-        const char *an = fmt_elf_machine_name(mach);
+        const char *an = hp == 0 ? rex_arch_name(eh.arch) : fmt_elf_machine_name(mach);
         buf_json_cstr(out, an, strlen(an));
         buf_dec_field(out, "bits", cls == 2 ? 64 : 32, &f);
         buf_key(out, "endian", &f);
@@ -1674,11 +1674,12 @@ static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
                        : etype_img == 3 ? "shared" : etype_img == 4 ? "core" : "other";
         buf_json_cstr(out, tn, strlen(tn));
         buf_hex_field(out, "entry", entry, &f);
-        buf_bool_field(out, "engine_supported",
-                       rex_validate_elf_header(map, sz) >= 0, &f);
-        if (cls == 2 && data == 1) {
-            buf_dec_field(out, "phnum", rex_rd16(map + 56), &f);
-            buf_dec_field(out, "shnum", rex_rd16(map + 60), &f);
+        buf_bool_field(out, "engine_supported", hp == 0, &f);
+        if (hp == 0) {
+            buf_dec_field(out, "phnum", eh.phnum, &f);
+            buf_dec_field(out, "shnum", eh.shnum, &f);
+            if (eh.arch == REX_ARCH_ARM)
+                buf_bool_field(out, "thumb", (eh.entry & 1) != 0, &f);
         }
     } else if (sz >= 64 && map[0] == 'M' && map[1] == 'Z') {
         PeMeta pm;
@@ -1692,7 +1693,9 @@ static int emit_detect_query(Buf *out, const uint8_t *path, size_t path_len)
             buf_dec_field(out, "bits", pm.plus ? 64 : 32, &f);
             buf_key(out, "endian", &f);
             buf_json_cstr(out, "little", 6);
-            buf_bool_field(out, "engine_supported", pm.plus && pm.machine == 0x8664
+            buf_bool_field(out, "engine_supported",
+                           ((pm.plus && pm.machine == 0x8664)
+                            || (!pm.plus && pm.machine == 0x14c))
                            && pe_code_layout(map, sz, pm.secoff, pm.nsecs, pm.image_base), &f);
             pe_emit_summary_fields(out, &pm, &f);
         }

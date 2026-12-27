@@ -26,14 +26,16 @@ static void load_dynamic(void)
                 }
             }
         }
-        if (!pd || pd->filesz < 16 || pd->off > G.size || pd->filesz > G.size - pd->off)
+        if (!pd || pd->filesz < (G.elf_class == 1 ? 8u : 16u)
+            || pd->off > G.size || pd->filesz > G.size - pd->off)
             return;
         off = pd->off;
         size = pd->filesz;
     }
     if (off > G.size || size > G.size - off)
         return;
-    uint64_t count = size / 16;
+    uint32_t dent = G.elf_class == 1 ? 8u : 16u;
+    uint64_t count = size / dent;
     if (count == 0)
         return;
     RexDynEntry *entries = calloc((size_t)count, sizeof *entries);
@@ -42,13 +44,14 @@ static void load_dynamic(void)
     const uint8_t *base = G.map + off;
     size_t n = 0;
     for (uint64_t i = 0; i < count; ++i) {
-        uint64_t tag = rex_rd64(base + i * 16);
-        uint64_t val = rex_rd64(base + i * 16 + 8);
+        const uint8_t *de = base + i * dent;
+        uint64_t tag = G.elf_class == 1 ? rex_rd32(de) : rex_rd64(de);
+        uint64_t val = G.elf_class == 1 ? rex_rd32(de + 4) : rex_rd64(de + 8);
         if (tag == 0) {
-            entries[n++] = (RexDynEntry){ tag, val, off + i * 16 };
+            entries[n++] = (RexDynEntry){ tag, val, off + i * dent };
             break;
         }
-        entries[n++] = (RexDynEntry){ tag, val, off + i * 16 };
+        entries[n++] = (RexDynEntry){ tag, val, off + i * dent };
         switch (tag) {
         case 1: /* DT_NEEDED */
         case 14: /* DT_SONAME */
@@ -540,13 +543,14 @@ static int symbol_at(const uint8_t *tab, uint64_t count, uint64_t idx, RexSym *o
 {
     if (idx >= count)
         return 0;
-    const uint8_t *p = tab + idx * 24;
-    out->name_off = rex_rd32(p);
-    out->info = p[4];
-    out->other = p[5];
-    out->shndx = rex_rd16(p + 6);
-    out->value = rex_rd64(p + 8);
-    out->size = rex_rd64(p + 16);
+    uint32_t ent = elf_sym_entsize();
+    const uint8_t *p = tab + idx * ent;
+    out->name_off = elf_sym_name(p);
+    out->info = elf_sym_info(p);
+    out->other = elf_sym_other(p);
+    out->shndx = elf_sym_shndx(p);
+    out->value = elf_sym_value(p);
+    out->size = elf_sym_size(p);
     return 1;
 }
 
@@ -568,7 +572,8 @@ static int symtab_for_reloc(const RexSec *relsec, const RexSec **symsec_out,
                             uint64_t *nsyms_out)
 {
     const RexSec *symsec = section_by_index(relsec->link);
-    if (!symsec || (symsec->type != 2 && symsec->type != 11) || symsec->entsize != 24)
+    uint32_t syment = elf_sym_entsize();
+    if (!symsec || (symsec->type != 2 && symsec->type != 11) || symsec->entsize != syment)
         return 0;
     const RexSec *strsec = section_by_index(symsec->link);
     if (!strsec || strsec->type != 3)
@@ -581,7 +586,7 @@ static int symtab_for_reloc(const RexSec *relsec, const RexSec **symsec_out,
     if (symsec_out) *symsec_out = symsec;
     if (strtab_out) *strtab_out = G.map + strsec->off;
     if (strsz_out) *strsz_out = strsec->size;
-    if (nsyms_out) *nsyms_out = symsec->size / 24;
+    if (nsyms_out) *nsyms_out = symsec->size / syment;
     return 1;
 }
 
@@ -969,9 +974,11 @@ static void emit_summary(Buf *out)
     int f = 1;
     buf_dec_field(out, "schema_version", 1, &f);
     buf_key(out, "format", &f);
-    buf_json_cstr(out, "ELF64", 5);
+    const char *fmt_s = G.elf_class == 1 ? "ELF32" : "ELF64";
+    buf_json_cstr(out, fmt_s, 5);
     buf_key(out, "arch", &f);
-    buf_json_cstr(out, "x86_64", 6);
+    const char *arch_s = rex_arch_name(G.arch);
+    buf_json_cstr(out, arch_s, strlen(arch_s));
     buf_key(out, "type", &f);
     {
         const char *et = G.e_type == 1 ? "ET_REL" : G.e_type == 2 ? "ET_EXEC"
@@ -1158,8 +1165,10 @@ static void emit_summary_v2(Buf *out)
     buf_ch(out, '{');
     int f = 1;
     buf_dec_field(out, "schema_version", 1, &f);
-    buf_key(out, "format", &f); buf_json_cstr(out, "ELF64", 5);
-    buf_key(out, "arch", &f); buf_json_cstr(out, "x86_64", 6);
+    buf_key(out, "format", &f);
+    { const char *fs = G.elf_class == 1 ? "ELF32" : "ELF64"; buf_json_cstr(out, fs, 5); }
+    buf_key(out, "arch", &f);
+    { const char *as = rex_arch_name(G.arch); buf_json_cstr(out, as, strlen(as)); }
     const char *typ = G.e_type == 1 ? "ET_REL" : G.e_type == 2 ? "ET_EXEC"
         : G.e_type == 3 ? "ET_DYN" : G.e_type == 4 ? "ET_CORE" : "ET_OTHER";
     buf_key(out, "elf_type", &f); buf_json_cstr(out, typ, strlen(typ));
@@ -1278,10 +1287,11 @@ static void emit_summary_v2(Buf *out)
     int canary = 0, fortify = 0;
     const RexSec *dynsym = find_section_type(11, 0);
     const RexSec *dynstrsec = section_by_index(dynsym ? dynsym->link : 0);
-    if (dynsym && dynstrsec && dynsym->entsize == 24
+    uint32_t syment = elf_sym_entsize();
+    if (dynsym && dynstrsec && dynsym->entsize == syment
         && dynsym->off <= G.size && dynsym->size <= G.size - dynsym->off
         && dynstrsec->off <= G.size && dynstrsec->size <= G.size - dynstrsec->off) {
-        uint64_t n = dynsym->size / 24;
+        uint64_t n = dynsym->size / syment;
         for (uint64_t i = 0; i < n; ++i) {
             RexSym sym;
             if (!symbol_at(G.map + dynsym->off, n, i, &sym))
@@ -1293,7 +1303,8 @@ static void emit_summary_v2(Buf *out)
             if (l > 4 && l >= 4 && memcmp(s + l - 4, "_chk", 4) == 0) fortify++;
         }
     }
-    if (!canary && G.sec_valid && G.secs && !find_section_type(2, 0)) {
+    if (!canary && arch_is_x86() && G.arch == REX_ARCH_X86_64
+        && G.sec_valid && G.secs && !find_section_type(2, 0)) {
         /* Stripped static binaries lose the __stack_chk_fail symbol; detect
            the fs:0x28 canary load/subtract instruction sequence instead. */
         uint64_t budget = 2ull * 1024 * 1024;

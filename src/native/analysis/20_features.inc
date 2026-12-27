@@ -769,24 +769,40 @@ static int diff_parse_funcs(const uint8_t *map, size_t sz, const char *filter_pa
     }
     int etrel = rex_rd16(map + 16) == 1;
     if (etrel) etrel_assign_section_addrs(secs, shnum);
+    int cls = map[4];
+    size_t syment_ext = cls == 1 ? 16 : 24;
     for (uint32_t si = 0; si < shnum && n < 1024; ++si) {
         const RexSec *ss = &secs[si];
-        if ((ss->type != 2 && ss->type != 11) || ss->entsize != 24
+        if ((ss->type != 2 && ss->type != 11) || ss->entsize != syment_ext
             || ss->off > sz || ss->size > sz - ss->off) continue;
         const RexSec *str = ss->link < shnum ? &secs[ss->link] : NULL;
         if (!str || str->type != 3 || str->off > sz || str->size > sz - str->off) continue;
-        uint64_t cnt = ss->size / 24;
+        uint64_t cnt = ss->size / syment_ext;
         if (cnt > 100000) cnt = 100000;
         for (uint64_t i = 0; i < cnt && n < 1024; ++i) {
-            const uint8_t *sp = map + ss->off + i * 24;
-            uint8_t info = sp[4], ty = info & 15;
+            const uint8_t *sp = map + ss->off + i * syment_ext;
+            uint8_t info, ty;
+            uint16_t shndx;
+            uint64_t val, siz;
+            uint32_t no;
+            if (cls == 1) {
+                no = rex_rd32(sp);
+                val = rex_rd32(sp + 4);
+                siz = rex_rd32(sp + 8);
+                info = sp[12];
+                shndx = rex_rd16(sp + 14);
+            } else {
+                no = rex_rd32(sp);
+                info = sp[4];
+                shndx = rex_rd16(sp + 6);
+                val = rex_rd64(sp + 8);
+                siz = rex_rd64(sp + 16);
+            }
+            ty = info & 15;
             if (ty != 2 && ty != 10) continue;
-            uint16_t shndx = rex_rd16(sp + 6);
             if (!shndx || shndx >= shnum) continue;
-            uint64_t val = rex_rd64(sp + 8), siz = rex_rd64(sp + 16);
             uint64_t addr = (etrel && (secs[shndx].flags & 2)) ? secs[shndx].addr + val : val;
             if (!addr) continue;
-            uint32_t no = rex_rd32(sp);
             const uint8_t *nm = NULL; size_t nl = 0;
             if (no < str->size) {
                 const uint8_t *q = map + str->off + no;

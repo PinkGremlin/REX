@@ -5,6 +5,7 @@
 
 #include "analysis/00_compress.inc"
 #include "analysis/01_core.inc"
+#include "analysis/01b_arch.inc"
 #include "analysis/02_metadata.inc"
 #include "analysis/02b_pe.inc"
 #include "analysis/02c_macho.inc"

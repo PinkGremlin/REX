@@ -112,7 +112,7 @@ static int graph_mkdir_p(const char *path)
 static uint64_t graph_align8(uint64_t v);
 static int graph_write_all(int fd, const void *data, size_t n);
 
-#define FUNC_CACHE_VERSION 4
+#define FUNC_CACHE_VERSION 5
 
 typedef struct {
     char magic[8];
@@ -436,16 +436,17 @@ static void graph_collect_syms(RefGraphBuilder *b)
     if (!G.sec_valid || !G.secs)
         return;
     size_t cap = 0;
+    uint32_t syment = elf_sym_entsize();
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *ss = &G.secs[si];
         if (ss->type != 2 && ss->type != 11) continue;
-        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+        if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
             continue;
         const RexSec *strsec = section_by_index(ss->link);
         if (!strsec || strsec->type != 3 || strsec->off > G.size
             || strsec->size > G.size - strsec->off)
             continue;
-        uint64_t n = ss->size / 24;
+        uint64_t n = ss->size / syment;
         if (n > GRAPH_MAX_SYMS - b->nsyms) n = GRAPH_MAX_SYMS - b->nsyms;
         if (b->nsyms + n > cap) {
             size_t nc = cap ? cap * 2 : 512;
@@ -459,17 +460,17 @@ static void graph_collect_syms(RefGraphBuilder *b)
         const uint8_t *tab = G.map + ss->off;
         const uint8_t *str = G.map + strsec->off;
         for (uint64_t i = 0; i < n; ++i) {
-            const uint8_t *p = tab + i * 24;
-            uint8_t info = p[4];
+            const uint8_t *p = tab + i * syment;
+            uint8_t info = elf_sym_info(p);
             uint8_t ty = info & 15;
-            if (ty == 3 || ty == 4 || rex_rd16(p + 6) == 0)
+            if (ty == 3 || ty == 4 || elf_sym_shndx(p) == 0)
                 continue;
-            uint64_t va = rex_rd64(p + 8);
+            uint64_t va = elf_sym_value(p);
             if (!va)
                 continue;
             const uint8_t *nm = NULL;
             size_t nl = 0;
-            str_at(str, (size_t)strsec->size, rex_rd32(p), &nm, &nl);
+            str_at(str, (size_t)strsec->size, elf_sym_name(p), &nm, &nl);
             if (!nl)
                 continue;
             b->syms[b->nsyms++] = (RefGraphSym){ va, nm, (uint32_t)nl, ty,

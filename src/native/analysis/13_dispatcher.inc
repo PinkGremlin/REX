@@ -210,22 +210,25 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
     if ((op_len == 13 && !memcmp(op, "image-inspect", 13))
         || (op_len == 9 && !memcmp(op, "image-map", 9))
         || (op_len == 12 && !memcmp(op, "image-disasm", 12))) {
-        if (G.image_format != IMAGE_FMT_PE && G.image_format != IMAGE_FMT_MACHO)
-            return AN_ERR_UNSUPPORTED_FORMAT;
         buf_reset(&g_out);
         if (op_len == 13) {
             int f = 1;
-            const char *format = G.image_format == IMAGE_FMT_PE ? "PE32+" : "Mach-O";
+            const char *format = G.image_format == IMAGE_FMT_PE
+                ? (G.arch == REX_ARCH_X86_32 ? "PE32" : "PE32+")
+                : G.image_format == IMAGE_FMT_MACHO ? "Mach-O"
+                : (G.elf_class == 1 ? "ELF32" : "ELF64");
             buf_ch(&g_out, '{');
             buf_dec_field(&g_out, "schema_version", 1, &f);
             buf_key(&g_out, "format", &f);
             buf_json_cstr(&g_out, format, strlen(format));
             buf_key(&g_out, "arch", &f);
-            buf_json_cstr(&g_out, "x86-64", 6);
+            const char *an = G.image_format == IMAGE_FMT_PE && G.arch == REX_ARCH_X86_64
+                ? "x86-64" : rex_arch_name(G.arch);
+            buf_json_cstr(&g_out, an, strlen(an));
             buf_key(&g_out, "byte_order", &f);
             buf_json_cstr(&g_out, "little", 6);
             buf_hex_field(&g_out, "entry_va", G.e_entry, &f);
-            buf_dec_field(&g_out, "sections", G.shnum, &f);
+            buf_dec_field(&g_out, "sections", G.sec_valid ? G.shnum : G.e_shnum, &f);
             buf_ch(&g_out, '}');
         } else if (op_len == 9)
             emit_image_mapping(&g_out, a, b != 0);

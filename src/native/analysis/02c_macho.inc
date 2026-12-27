@@ -217,6 +217,8 @@ static int macho_try_open_image(const uint8_t *map, uint64_t size)
     G.e_shnum = (uint16_t)nsecs;
     G.e_type = 2;
     G.e_machine = 62;
+    G.elf_class = 2;
+    G.arch = REX_ARCH_X86_64;
     G.e_entry = 0;
     G.e_phnum = 0;
     G.phnum = 0;

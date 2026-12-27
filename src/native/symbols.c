@@ -98,10 +98,18 @@ static int32_t symbols_scan_impl(const uint8_t *path, size_t path_len,
     }
 
     const uint8_t *h = map;
-    uint64_t shoff = rex_rd64(h + 40);
-    uint64_t shentsize = rex_rd16(h + 58);
-    uint64_t shnum = rex_rd16(h + 60);
-    if (shnum == 0 || shentsize != 64 || shoff > size || shnum * 64 > size - shoff) {
+    RexElfHdr eh;
+    if (rex_parse_elf_header(map, size, &eh) != 0) {
+        stats[3] = 3;
+        return -1;
+    }
+    int cls = eh.elf_class;
+    size_t shent = cls == 2 ? 64 : 40;
+    size_t syment = cls == 2 ? 24 : 16;
+    uint64_t shoff = eh.shoff;
+    uint64_t shentsize = eh.shentsize;
+    uint64_t shnum = eh.shnum;
+    if (shnum == 0 || shentsize != shent || shoff > size || shnum * shent > size - shoff) {
         stats[3] = 3;
         return -1;
     }
@@ -128,26 +136,29 @@ static int32_t symbols_scan_impl(const uint8_t *path, size_t path_len,
     uint64_t next_cursor = 0;
 
     for (uint64_t sec = sec_start; sec < shnum; ++sec) {
-        const uint8_t *s = sh + sec * 64;
+        const uint8_t *s = sh + sec * shent;
         uint32_t kind = rex_rd32(s + 4);
         int accepted = view == 2 ? kind == 11 : (kind == 2 || kind == 11);
         if (!accepted)
             continue;
         found_table = 1;
-        uint64_t off = rex_rd64(s + 24), len = rex_rd64(s + 32);
-        uint64_t rows_total = len / 24;
-        if (off > size || len > size - off || len % 24 != 0 || rex_rd64(s + 56) != 24
+        uint64_t off = cls == 2 ? rex_rd64(s + 24) : rex_rd32(s + 16);
+        uint64_t len = cls == 2 ? rex_rd64(s + 32) : rex_rd32(s + 20);
+        uint64_t entsz = cls == 2 ? rex_rd64(s + 56) : rex_rd32(s + 36);
+        uint64_t rows_total = len / syment;
+        if (off > size || len > size - off || len % syment != 0 || entsz != syment
             || rows_total > 0xffffffffu) {
             stats[3] = 3;
             return -1;
         }
-        uint32_t link = rex_rd32(s + 40);
+        uint32_t link = cls == 2 ? rex_rd32(s + 40) : rex_rd32(s + 24);
         if (link >= shnum) {
             stats[3] = 3;
             return -1;
         }
-        const uint8_t *ss = sh + (uint64_t)link * 64;
-        uint64_t stroff = rex_rd64(ss + 24), strlen = rex_rd64(ss + 32);
+        const uint8_t *ss = sh + (uint64_t)link * shent;
+        uint64_t stroff = cls == 2 ? rex_rd64(ss + 24) : rex_rd32(ss + 16);
+        uint64_t strlen = cls == 2 ? rex_rd64(ss + 32) : rex_rd32(ss + 20);
         if (rex_rd32(ss + 4) != 3 || stroff > size || strlen > size - stroff) {
             stats[3] = 3;
             return -1;
@@ -166,12 +177,23 @@ static int32_t symbols_scan_impl(const uint8_t *path, size_t path_len,
                 goto finish;
             }
             inspected++;
-            const uint8_t *e = map + off + row * 24;
+            const uint8_t *e = map + off + row * syment;
             uint32_t st_name = rex_rd32(e);
-            uint8_t info = e[4];
-            uint8_t ty = info & 15;
-            uint16_t shndx = rex_rd16(e + 6);
-            uint64_t value = rex_rd64(e + 8), sz = rex_rd64(e + 16);
+            uint8_t info, ty;
+            uint16_t shndx;
+            uint64_t value, sz;
+            if (cls == 2) {
+                info = e[4];
+                shndx = rex_rd16(e + 6);
+                value = rex_rd64(e + 8);
+                sz = rex_rd64(e + 16);
+            } else {
+                value = rex_rd32(e + 4);
+                sz = rex_rd32(e + 8);
+                info = e[12];
+                shndx = rex_rd16(e + 14);
+            }
+            ty = info & 15;
             row++;
             if (st_name == 0)
                 continue;

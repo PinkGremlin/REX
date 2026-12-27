@@ -115,29 +115,30 @@ static int xref_symbol_exact(uint64_t va, const uint8_t **name, size_t *len,
         return 0;
     int found = 0;
     uint8_t best_bind = 0;
+    uint32_t syment = elf_sym_entsize();
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *ss = &G.secs[si];
         if (ss->type != 2 && ss->type != 11)
             continue;
-        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+        if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
             continue;
         const RexSec *strsec = section_by_index(ss->link);
         if (!strsec || strsec->type != 3 || strsec->off > G.size
             || strsec->size > G.size - strsec->off)
             continue;
-        uint64_t count = ss->size / 24;
+        uint64_t count = ss->size / syment;
         const uint8_t *tab = G.map + ss->off;
         for (uint64_t i = 0; i < count; ++i) {
-            const uint8_t *p = tab + i * 24;
-            uint8_t info = p[4];
+            const uint8_t *p = tab + i * syment;
+            uint8_t info = elf_sym_info(p);
             uint8_t ty = info & 15;
             if (ty == 0 || ty == 3 || ty == 4)
                 continue;
-            if (rex_rd16(p + 6) == 0 || rex_rd64(p + 8) != va)
+            if (elf_sym_shndx(p) == 0 || elf_sym_value(p) != va)
                 continue;
             const uint8_t *nm = NULL;
             size_t nl = 0;
-            str_at(G.map + strsec->off, (size_t)strsec->size, rex_rd32(p), &nm, &nl);
+            str_at(G.map + strsec->off, (size_t)strsec->size, elf_sym_name(p), &nm, &nl);
             if (!nl)
                 continue;
             uint8_t bind = info >> 4;
@@ -1379,32 +1380,33 @@ static int rtti_collect_symbols(RttiSym **out, size_t *nout)
         *nout = 0;
         return 1;
     }
+    uint32_t syment = elf_sym_entsize();
     for (size_t si = 0; si < G.shnum; ++si) {
         const RexSec *ss = &G.secs[si];
         if (ss->type != 2 && ss->type != 11)
             continue;
-        if (ss->entsize != 24 || ss->off > G.size || ss->size > G.size - ss->off)
+        if (ss->entsize != syment || ss->off > G.size || ss->size > G.size - ss->off)
             continue;
         const RexSec *strsec = section_by_index(ss->link);
         if (!strsec || strsec->type != 3 || strsec->off > G.size
             || strsec->size > G.size - strsec->off)
             continue;
-        uint64_t cnt = ss->size / 24;
+        uint64_t cnt = ss->size / syment;
         for (uint64_t i = 0; i < cnt; ++i) {
-            const uint8_t *p = G.map + ss->off + i * 24;
-            uint8_t ty = p[4] & 15;
+            const uint8_t *p = G.map + ss->off + i * syment;
+            uint8_t ty = elf_sym_info(p) & 15;
             if (ty != 0 && ty != 1 && ty != 2 && ty != 10)
                 continue;
-            uint16_t shndx = rex_rd16(p + 6);
+            uint16_t shndx = elf_sym_shndx(p);
             if (shndx == 0)
                 continue;
-            uint64_t val = rex_rd64(p + 8);
+            uint64_t val = elf_sym_value(p);
             if (!val)
                 continue;
             const uint8_t *nm = NULL;
             size_t nl = 0;
             str_at(G.map + strsec->off, (size_t)strsec->size,
-                   rex_rd32(p), &nm, &nl);
+                   elf_sym_name(p), &nm, &nl);
             if (!nl)
                 continue;
             if (n == cap) {

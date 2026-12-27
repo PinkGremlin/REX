@@ -37,6 +37,56 @@ static void decode_reset(void)
     decode_ready = 0;
 }
 
+/* Per-architecture disassembly handles for the bounded generic path. */
+typedef struct {
+    int used;
+    int arch;
+    int thumb;
+    csh handle;
+    cs_insn *insn;
+} ArchDecode;
+static ArchDecode arch_dec[8];
+
+static int cs_arch_mode_for(int arch, int thumb, int *ca, int *mode)
+{
+    if (arch == REX_ARCH_X86_64) { *ca = CS_ARCH_X86; *mode = CS_MODE_64; return 1; }
+    if (arch == REX_ARCH_X86_32) { *ca = CS_ARCH_X86; *mode = CS_MODE_32; return 1; }
+    if (arch == REX_ARCH_ARM) { *ca = CS_ARCH_ARM; *mode = thumb ? CS_MODE_THUMB : CS_MODE_ARM; return 1; }
+    if (arch == REX_ARCH_AARCH64) { *ca = CS_ARCH_ARM64; *mode = CS_MODE_ARM; return 1; }
+    return 0;
+}
+
+static ArchDecode *arch_decode_get(int arch, int thumb)
+{
+    for (int i = 0; i < 8; ++i) {
+        if (arch_dec[i].used && arch_dec[i].arch == arch && arch_dec[i].thumb == thumb)
+            return &arch_dec[i];
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (arch_dec[i].used)
+            continue;
+        int ca = 0, mode = 0;
+        if (!cs_arch_mode_for(arch, thumb, &ca, &mode))
+            return NULL;
+        csh h;
+        if (cs_open(ca, mode, &h) != CS_ERR_OK)
+            return NULL;
+        cs_option(h, CS_OPT_DETAIL, CS_OPT_OFF);
+        cs_insn *ins = cs_malloc(h);
+        if (!ins) {
+            cs_close(&h);
+            return NULL;
+        }
+        arch_dec[i].used = 1;
+        arch_dec[i].arch = arch;
+        arch_dec[i].thumb = thumb;
+        arch_dec[i].handle = h;
+        arch_dec[i].insn = ins;
+        return &arch_dec[i];
+    }
+    return NULL;
+}
+
 /* Each row starts with the instruction width and its two text lengths. */
 int32_t rex_decode_x86_64(const uint8_t *code, size_t len, uint64_t va,
                           uint8_t *out, size_t cap, uint64_t count)
@@ -206,12 +256,17 @@ static int find_etrel_section_va(int fd, const uint8_t *h, uint64_t size,
                                   uint64_t va, uint64_t *off_out,
                                   uint64_t *span_out)
 {
-    uint64_t shoff = rex_rd64(h + 40);
-    uint64_t shentsize = rex_rd16(h + 58);
-    uint64_t shnum = rex_rd16(h + 60);
-    if (shnum == 0 || shentsize != 64 || shoff < 64 || shoff > size)
+    RexElfHdr eh;
+    if (rex_parse_elf_header(h, size, &eh) != 0 || eh.type != 1)
         return 0;
-    uint64_t table_len = shnum * 64;
+    int cls = eh.elf_class;
+    size_t ent = cls == 2 ? 64 : 40;
+    uint64_t shoff = eh.shoff;
+    uint64_t shentsize = eh.shentsize;
+    uint64_t shnum = eh.shnum;
+    if (shnum == 0 || shentsize != ent || shoff < eh.ehsize || shoff > size)
+        return 0;
+    uint64_t table_len = shnum * ent;
     if (table_len > size - shoff)
         return 0;
     uint8_t stack[32 * 64];
@@ -230,12 +285,12 @@ static int find_etrel_section_va(int fd, const uint8_t *h, uint64_t size,
     int found = 0;
     uint64_t out_off = 0, out_span = 0;
     for (uint64_t i = 0; i < shnum; ++i) {
-        const uint8_t *sh = table + i * 64;
+        const uint8_t *sh = table + i * ent;
         uint32_t type = rex_rd32(sh + 4);
-        uint64_t flags = rex_rd64(sh + 8);
-        uint64_t off = rex_rd64(sh + 24);
-        uint64_t len = rex_rd64(sh + 32);
-        uint64_t align = rex_rd64(sh + 48);
+        uint64_t flags = cls == 2 ? rex_rd64(sh + 8) : rex_rd32(sh + 8);
+        uint64_t off = cls == 2 ? rex_rd64(sh + 24) : rex_rd32(sh + 16);
+        uint64_t len = cls == 2 ? rex_rd64(sh + 32) : rex_rd32(sh + 20);
+        uint64_t align = cls == 2 ? rex_rd64(sh + 48) : rex_rd32(sh + 32);
         if (!(flags & 2) || type == 0)
             continue;
         if (align < 16) align = 16;
@@ -307,33 +362,29 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
     }
     uint64_t size = (uint64_t)st.st_size;
     uint8_t h[64];
-    if (size < 64 || read_full_at(fd, h, 64, 0) != 64) {
+    size_t hwant = size < sizeof h ? (size_t)size : sizeof h;
+    if (hwant < 16 || read_full_at(fd, h, hwant, 0) != (ssize_t)hwant) {
         close(fd);
         return -4;
     }
-    if (h[0] != 0x7f || h[1] != 0x45 || h[2] != 0x4c || h[3] != 0x46) {
+    RexElfHdr eh;
+    int hp = rex_parse_elf_header(h, size, &eh);
+    if (hp != 0) {
         close(fd);
-        return -5;
+        return hp;
     }
-    if (h[4] != 2 || h[5] != 1 || rex_rd16(h + 18) != 62) {
-        close(fd);
-        return -6;
-    }
-    if (h[6] != 1 || rex_rd32(h + 20) != 1 || rex_rd16(h + 52) != 64) {
-        close(fd);
-        return -7;
-    }
-    uint16_t kind = rex_rd16(h + 16);
-    if (kind != 1 && kind != 2 && kind != 3 && kind != 4) {
-        close(fd);
-        return -8;
-    }
+    int cls = eh.elf_class;
+    size_t phent = cls == 2 ? 56 : 32;
+    int kind = eh.type;
     if (count == 0 || count > 128) {
         close(fd);
         return -10;
     }
+    int thumb = eh.arch == REX_ARCH_ARM && ((eh.entry & 1) || (va & 1));
+    if (thumb)
+        va &= ~(uint64_t)1;
 
-    uint64_t phnum = rex_rd16(h + 56);
+    uint64_t phnum = eh.phnum;
     uint64_t ph_len = 0;
     uint8_t table_stack[64 * 56];
     uint8_t *table = table_stack;
@@ -342,9 +393,9 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
         return -11;
     }
     if (phnum != 0) {
-        uint64_t phoff = rex_rd64(h + 32);
-        ph_len = phnum * 56;
-        if (rex_rd16(h + 54) != 56 || phoff < 64 || phoff > size || ph_len > size - phoff) {
+        uint64_t phoff = eh.phoff;
+        ph_len = phnum * phent;
+        if (eh.phentsize != phent || phoff < eh.ehsize || phoff > size || ph_len > size - phoff) {
             close(fd);
             return -12;
         }
@@ -369,13 +420,13 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
     uint64_t backing_off = 0;
     uint64_t span = UINT64_MAX;
     for (uint64_t i = 0; i < phnum; ++i) {
-        const uint8_t *ph = table + i * 56;
+        const uint8_t *ph = table + i * phent;
         if (rex_rd32(ph) != 1)
             continue;
-        uint64_t off = rex_rd64(ph + 8);
-        uint64_t start = rex_rd64(ph + 16);
-        uint64_t filesz = rex_rd64(ph + 32);
-        uint64_t memsz = rex_rd64(ph + 40);
+        uint64_t off = cls == 2 ? rex_rd64(ph + 8) : rex_rd32(ph + 4);
+        uint64_t start = cls == 2 ? rex_rd64(ph + 16) : rex_rd32(ph + 8);
+        uint64_t filesz = cls == 2 ? rex_rd64(ph + 32) : rex_rd32(ph + 16);
+        uint64_t memsz = cls == 2 ? rex_rd64(ph + 40) : rex_rd32(ph + 20);
         if (filesz > memsz || memsz > UINT64_MAX - start
             || (filesz != 0 && (off > size || filesz > size - off))) {
             if (table != table_stack)
@@ -444,7 +495,8 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
     }
     close(fd);
 
-    if (decode_init() != 0)
+    ArchDecode *ad = arch_decode_get(eh.arch, thumb);
+    if (!ad)
         return -15;
     if (out_cap < 512)
         return -24;
@@ -460,30 +512,23 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
     uint64_t listed = 0;
     while (listed < count && left > 0) {
         if ((size_t)(end - p) < 1200) {
-            decode_reset();
             return -24;
         }
         const uint8_t *insn_bytes = ptr;
         uint64_t insn_off = backing_off + consumed;
-        if (!cs_disasm_iter(decode_handle, &ptr, &left, &addr, decode_insn)) {
-            if (cs_errno(decode_handle) != CS_ERR_OK) {
-                decode_reset();
+        if (!cs_disasm_iter(ad->handle, &ptr, &left, &addr, ad->insn)) {
+            if (cs_errno(ad->handle) != CS_ERR_OK)
                 return -15;
-            }
             break;
         }
-        const char *mn_end = memchr(decode_insn->mnemonic, 0, sizeof decode_insn->mnemonic);
-        const char *op_end = memchr(decode_insn->op_str, 0, sizeof decode_insn->op_str);
-        if (!mn_end || !op_end || !decode_insn->size || decode_insn->size > 15) {
-            decode_reset();
+        const char *mn_end = memchr(ad->insn->mnemonic, 0, sizeof ad->insn->mnemonic);
+        const char *op_end = memchr(ad->insn->op_str, 0, sizeof ad->insn->op_str);
+        if (!mn_end || !op_end || !ad->insn->size || ad->insn->size > 15)
             return -15;
-        }
-        size_t mn = (size_t)(mn_end - decode_insn->mnemonic);
-        size_t op = (size_t)(op_end - decode_insn->op_str);
-        if (!mn || mn > 32 || op > 160) {
-            decode_reset();
+        size_t mn = (size_t)(mn_end - ad->insn->mnemonic);
+        size_t op = (size_t)(op_end - ad->insn->op_str);
+        if (!mn || mn > 32 || op > 160)
             return -15;
-        }
         if (listed > 0)
             *p++ = ',';
         REX_LIT(p, "{\"va\":\"");
@@ -491,13 +536,13 @@ int32_t rex_disassemble_json(const uint8_t *path, size_t path_len, uint64_t va,
         REX_LIT(p, "\",\"file_offset\":\"");
         p = rex_put_hex(p, insn_off);
         REX_LIT(p, "\",\"bytes\":\"");
-        p = rex_put_hex_bytes(p, insn_bytes, decode_insn->size);
+        p = rex_put_hex_bytes(p, insn_bytes, ad->insn->size);
         REX_LIT(p, "\",\"mnemonic\":");
-        p = rex_put_json_string(p, (const uint8_t *)decode_insn->mnemonic, mn);
+        p = rex_put_json_string(p, (const uint8_t *)ad->insn->mnemonic, mn);
         REX_LIT(p, ",\"operands\":");
-        p = rex_put_json_string(p, (const uint8_t *)decode_insn->op_str, op);
+        p = rex_put_json_string(p, (const uint8_t *)ad->insn->op_str, op);
         *p++ = '}';
-        consumed += decode_insn->size;
+        consumed += ad->insn->size;
         addr = va + consumed;
         listed++;
     }

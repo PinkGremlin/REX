@@ -107,25 +107,30 @@ static int pe_try_open_image(const uint8_t *map, uint64_t size)
     if (peoff > size || size - peoff < 24 || memcmp(map + peoff, "PE\0\0", 4) != 0)
         return 0;
     uint16_t machine = rex_rd16(map + peoff + 4);
-    if (machine != 0x8664)
-        return AN_ERR_UNSUPPORTED_FORMAT;
     uint16_t nsecs = rex_rd16(map + peoff + 6);
     uint16_t optsz = rex_rd16(map + peoff + 20);
     uint64_t optoff = (uint64_t)peoff + 24;
-    if (optsz < 112 || optoff > size || optsz > size - optoff
+    if (optoff > size || optsz > size - optoff || optsz < 96
         || nsecs == 0 || nsecs > 512)
         return AN_ERR_FORMAT;
     uint16_t magic = rex_rd16(map + optoff);
-    if (magic != 0x20b)
+    int pe32 = magic == 0x10b;
+    int pe64 = magic == 0x20b;
+    if (!pe32 && !pe64)
         return AN_ERR_UNSUPPORTED_FORMAT;
+    if ((pe32 && machine != 0x14c) || (pe64 && machine != 0x8664))
+        return AN_ERR_UNSUPPORTED_FORMAT;
+    uint32_t opt_hdr = pe64 ? 112u : 96u;
+    if (optsz < opt_hdr)
+        return AN_ERR_FORMAT;
     uint32_t entry_rva = rex_rd32(map + optoff + 16);
-    uint64_t image_base = rex_rd64(map + optoff + 24);
+    uint64_t image_base = pe64 ? rex_rd64(map + optoff + 24) : rex_rd32(map + optoff + 28);
     uint32_t image_size = rex_rd32(map + optoff + 56);
-    uint32_t ndirs_raw = rex_rd32(map + optoff + 108);
+    uint32_t ndirs_raw = rex_rd32(map + optoff + (pe64 ? 108u : 92u));
     uint32_t ndirs = ndirs_raw;
     if (ndirs > 16) ndirs = 16;
-    if ((uint64_t)ndirs * 8 > optsz - 112)
-        ndirs = (uint32_t)((optsz - 112) / 8);
+    if ((uint64_t)ndirs * 8 > optsz - opt_hdr)
+        ndirs = (uint32_t)((optsz - opt_hdr) / 8);
     uint64_t secoff = optoff + optsz;
     if (!pe_code_layout(map, size, secoff, nsecs, image_base))
         return AN_ERR_FORMAT;
@@ -181,7 +186,9 @@ static int pe_try_open_image(const uint8_t *map, uint64_t size)
     G.shnum = nsecs;
     G.e_shnum = nsecs;
     G.e_type = 2;
-    G.e_machine = 62;
+    G.e_machine = machine;
+    G.elf_class = pe64 ? 2 : 1;
+    G.arch = pe64 ? REX_ARCH_X86_64 : REX_ARCH_X86_32;
     G.e_entry = entry_rva && entry_rva <= UINT64_MAX - image_base
         && pe_va_is_exec(image_base + entry_rva) ? image_base + entry_rva : 0;
     G.e_phnum = 0;
@@ -192,7 +199,7 @@ static int pe_try_open_image(const uint8_t *map, uint64_t size)
     G.pe_ndirs = ndirs;
     memset(G.pe_data_dir, 0, sizeof G.pe_data_dir);
     for (uint32_t i = 0; i < ndirs; ++i) {
-        const uint8_t *de = map + optoff + 112 + (uint64_t)i * 8;
+        const uint8_t *de = map + optoff + opt_hdr + (uint64_t)i * 8;
         G.pe_data_dir[i][0] = rex_rd32(de);
         G.pe_data_dir[i][1] = rex_rd32(de + 4);
     }
@@ -223,14 +230,17 @@ static void pe_load_gots_unsorted(void)
         size_t dll_len = 0;
         if (!pe_cstr_rva(name_rva, &dll_name, &dll_len))
             continue;
+        size_t stride = G.arch == REX_ARCH_X86_32 ? 4 : 8;
         for (uint32_t ti = 0; ti < 65536; ++ti) {
             uint64_t toff = 0, tavail = 0;
-            if (!pe_rva_to_file(thunk_rva + ti * 8, &toff, &tavail) || tavail < 8)
+            if (thunk_rva > UINT32_MAX - ti * (uint32_t)stride
+                || !pe_rva_to_file(thunk_rva + ti * (uint32_t)stride, &toff, &tavail)
+                || tavail < stride)
                 break;
-            uint64_t entry = rex_rd64(G.map + toff);
+            uint64_t entry = stride == 4 ? rex_rd32(G.map + toff) : rex_rd64(G.map + toff);
             if (!entry)
                 break;
-            if (entry & (1ull << 63))
+            if (stride == 4 ? (entry & (1ull << 31)) : (entry & (1ull << 63)))
                 continue;
             uint64_t noff = 0, navail = 0;
             if (!pe_rva_to_file((uint32_t)entry + 2, &noff, &navail) || navail < 2)
@@ -251,7 +261,7 @@ static void pe_load_gots_unsorted(void)
                 G.capgots = nc;
             }
             G.gots[G.ngots++] = (GotRel){
-                .got = G.pe_image_base + ft + (uint64_t)ti * 8,
+                .got = G.pe_image_base + ft + (uint64_t)ti * stride,
                 .name = nm,
                 .name_len = nl,
             };
