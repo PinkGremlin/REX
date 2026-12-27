@@ -550,6 +550,7 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = emit_bsim_build_query(&g_out, a ? a : 4096, name, name_len);
         if (rc != AN_OK)
             return rc;
+        session_attach_auto_artifact(&g_out, 3, 0);
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }
@@ -565,6 +566,7 @@ int32_t rex_analysis_query(const uint8_t *op, size_t op_len,
         rc = emit_index_query(&g_out, a != 0);
         if (rc != AN_OK)
             return rc;
+        session_attach_auto_artifact(&g_out, 3, 0);
         rc = finish_output(out, out_cap, &result);
         return rc == AN_OK ? result : rc;
     }

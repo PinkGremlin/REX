@@ -812,14 +812,10 @@ static void session_buf_trim_close(Buf *b)
         b->len--;
 }
 
-static int session_attach_decompile_artifact(Buf *answer, uint64_t va,
-                                             const uint8_t *label, size_t label_len)
+static int session_attach_artifact_fields(Buf *answer, const char *id,
+                                          const char *binid,
+                                          const uint8_t *label, size_t label_len)
 {
-    char id[96], binid[65];
-    if (!session_artifact_save_buf(1, answer->data, answer->len, va,
-                                   label, label_len, id, sizeof id,
-                                   binid, sizeof binid))
-        return 0;
     session_buf_trim_close(answer);
     int first = answer->len <= 1;
     buf_key(answer, "artifact_id", &first);
@@ -834,6 +830,26 @@ static int session_attach_decompile_artifact(Buf *answer, uint64_t va,
     }
     buf_ch(answer, '}');
     return 1;
+}
+
+static int session_attach_decompile_artifact(Buf *answer, uint64_t va,
+                                             const uint8_t *label, size_t label_len)
+{
+    char id[96], binid[65];
+    if (!session_artifact_save_buf(1, answer->data, answer->len, va,
+                                   label, label_len, id, sizeof id,
+                                   binid, sizeof binid))
+        return 0;
+    return session_attach_artifact_fields(answer, id, binid, label, label_len);
+}
+
+static int session_attach_auto_artifact(Buf *answer, uint32_t kind, uint64_t va)
+{
+    char id[96], binid[65];
+    if (!session_artifact_save_buf(kind, answer->data, answer->len, va,
+                                   NULL, 0, id, sizeof id, binid, sizeof binid))
+        return 0;
+    return session_attach_artifact_fields(answer, id, binid, NULL, 0);
 }
 
 static int emit_artifact_read_query(Buf *out, const uint8_t *id, size_t id_len,
