@@ -1,0 +1,383 @@
+namespace rex
+
+priv const ARCHQ_TIMEOUT: u64 = 10_000_000_000
+
+priv fn archq_run(move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/rex")
+    cmd.args = move args
+    cmd.timeout_ns = ARCHQ_TIMEOUT
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("integration")
+test "architecture IR quality and decompiler provenance cover ARM, Thumb, AArch64 and x86-32" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-archquality")?
+        defer dir.close_quiet()
+        let csrc = dir.join("arch_quality.c")?
+        let source = r#"int mix(int a, int b) { int x = a + 3; if (a > b) x *= 2; else x -= 5; return x; }
+__attribute__((noinline)) int leaf(int x) { return x * 3 + 1; }
+__attribute__((noinline)) int caller(int a) { return leaf(a) + leaf(a + 1); }
+__attribute__((noinline)) int sum3(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) s += p[i]; return s; }
+"#
+        std.sys.write_text(csrc, source)?
+        let targets = [
+            ("arm.o", ["--target=armv7-linux-gnueabihf", "-g", "-O1", "-c"]),
+            ("thumb.o", ["--target=armv7-linux-gnueabihf", "-mthumb", "-O1", "-c"]),
+            ("a64.o", ["--target=aarch64-linux-gnu", "-g", "-O1", "-c"]),
+            ("x86.o", ["--target=i386-linux-gnu", "-g", "-O1", "-c"]),
+        ]
+        for item in targets {
+            let (name, flags) = item
+            let obj = dir.join(name)?
+            let cc = std.sys.command("clang")
+            let args = Vec.with_capacity<str>(6)
+            for f in flags { args.push(f.clone()) }
+            args.push(csrc.clone())
+            args.push("-o")
+            args.push(obj.clone())
+            cc.args = move args
+            cc.timeout_ns = ARCHQ_TIMEOUT
+            let built = try { std.sys.Process.run_status(cc)? } catch {
+                std.sys.IoError { .. } => return (),
+            }
+            if built.status != .Code(0) { return () }
+
+            let fq = archq_run(["funcs", obj.clone(), "--name", "mix"])?
+            assert fq.status == .Code(0) && fq.stderr.is_empty()
+            let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let ir1 = archq_run(["ir", obj.clone(), "--va", va.clone(), "--limit", "128"])?
+            assert ir1.status == .Code(0) && ir1.stderr.is_empty()
+            let ir2 = archq_run(["ir", obj.clone(), "--va", va.clone(), "--limit", "128"])?
+            assert ir2.stdout == ir1.stdout
+            let ij = std.json.Cursor.new(ir1.stdout)
+            let lc = ij.field("lift_coverage")?
+            assert lc.field("instructions_total")?.as_u64()? >= 4
+            assert lc.field("instructions_lifted")?.as_u64()? > 0
+            assert lc.field("instructions_unsupported")?.as_u64()? == 0
+            assert lc.field("complete")?.as_bool()? == true
+            let ap = ij.field("analysis_passes")?
+            assert ap.field("blocks_reachable")?.as_u64()? >= 1
+            let vn_total = ap.field("value_numbers_total")?.as_u64()?
+            let vn_unique = ap.field("value_numbers_unique")?.as_u64()?
+            assert vn_total >= 4 && vn_unique > 0 && vn_unique <= vn_total
+            assert ap.field("typed_rows")?.as_u64()? >= 4
+            assert ij.field("verification")?.field("checks_run")?.as_u64()? >= 7
+            assert ij.field("verification")?.field("failed")?.as_bool()? == false
+            let items = ij.field("items")?
+            let saw_sem = false
+            let saw_alu = false
+            let saw_type = false
+            let saw_vn = false
+            let saw_flags = false
+            while items.next_elem()? is .Some(it) {
+                let sem = it.field("semantic")?.as_str()?
+                if sem == "move" || sem == "alu" || sem == "compare"
+                    || sem == "branch" || sem == "load" || sem == "store" {
+                    saw_sem = true
+                }
+                if sem == "alu" || sem == "compare" { saw_alu = true }
+                if it.field("lift")?.as_str()? == "full" || it.field("lift")?.as_str()? == "partial" { }
+                assert it.field("confidence")?.as_u64()? > 0
+                if it.field("type")?.as_str()? != "unknown" { saw_type = true }
+                if it.field("value_number")?.as_u64()? > 0 { saw_vn = true }
+                if it.opt_field("flags_use")? is .Some(_) || it.opt_field("flags_def")? is .Some(_) {
+                    saw_flags = true
+                }
+            }
+            assert saw_sem && saw_alu && saw_type && saw_vn && saw_flags
+
+            let dec1 = archq_run(["decompile", obj.clone(), "--va", va.clone()])?
+            assert dec1.status == .Code(0) && dec1.stderr.is_empty()
+            let dec2 = archq_run(["decompile", obj.clone(), "--va", va.clone()])?
+            assert dec2.stdout == dec1.stdout
+            let dj = std.json.Cursor.new(dec1.stdout)
+            assert dj.field("naming_policy")?.as_str()? == "symbol>demangled>prototype>type>vN"
+            assert dj.field("status")?.as_str()? == "complete"
+            assert dj.field("partial")?.as_bool()? == false
+            assert dj.field("lift_coverage")?.field("complete")?.as_bool()? == true
+            assert dj.field("analysis_passes")?.field("blocks_reachable")?.as_u64()? >= 1
+            assert dj.field("verification")?.field("failed")?.as_bool()? == false
+            let lines = dj.field("lines")?
+            let saw_prov = false
+            while lines.next_elem()? is .Some(line) {
+                let p = line.field("provenance")?.as_str()?
+                assert p == "lifted" || p == "heuristic" || p == "synthetic"
+                assert line.field("confidence")?.raw()?.len() > 0
+                saw_prov = true
+            }
+            assert saw_prov
+
+            let sq = archq_run(["funcs", obj.clone(), "--name", "sum3"])?
+            assert sq.status == .Code(0)
+            let sva = std.json.Cursor.new(sq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let sir1 = archq_run(["ir", obj.clone(), "--va", sva.clone(), "--limit", "128"])?
+            let sir2 = archq_run(["ir", obj.clone(), "--va", sva.clone(), "--limit", "128"])?
+            assert sir1.status == .Code(0) && sir2.stdout == sir1.stdout
+            let sij = std.json.Cursor.new(sir1.stdout)
+            assert sij.field("lift_coverage")?.field("complete")?.as_bool()? == true
+            assert sij.field("analysis_passes")?.field("blocks_reachable")?.as_u64()? >= 2
+            assert sij.field("analysis_passes")?.field("value_numbers_total")?.as_u64()? >= 8
+            assert sij.field("verification")?.field("failed")?.as_bool()? == false
+            let sitems = sij.field("items")?
+            let saw_branch = false
+            let saw_mem = false
+            while sitems.next_elem()? is .Some(it) {
+                let sem = it.field("semantic")?.as_str()?
+                if sem == "branch" { saw_branch = true }
+                if it.opt_field("mem_access")? is .Some(_) {
+                    saw_mem = true
+                    assert it.field("mem_class")?.as_str()? != ""
+                    assert it.field("mem_in")?.as_u64()? > 0
+                }
+            }
+            assert saw_branch && saw_mem
+            let sdec = archq_run(["decompile", obj.clone(), "--va", sva.clone()])?
+            assert sdec.status == .Code(0) && sdec.stderr.is_empty()
+            let sdj = std.json.Cursor.new(sdec.stdout)
+            assert sdj.field("status")?.as_str()? == "complete"
+            assert sdj.field("verification")?.field("failed")?.as_bool()? == false
+
+            let lim = archq_run(["ir", obj.clone(), "--va", sva.clone(), "--limit", "2"])?
+            assert lim.status == .Code(0)
+            let limj = std.json.Cursor.new(lim.stdout)
+            assert limj.field("truncated")?.as_bool()? == true
+            assert limj.field("stop_reason")?.as_str()? == "line_limit"
+            let lim_items = limj.field("items")?
+            let lim_count: u64 = 0
+            while lim_items.next_elem()? is .Some(_) { lim_count += 1 }
+            assert lim_count == 2
+
+            let cq = archq_run(["funcs", obj.clone(), "--name", "caller"])?
+            let cva = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let pg = archq_run(["decompile", obj.clone(), "--va", cva.clone(), "--line-limit", "1"])?
+            assert pg.status == .Code(0)
+            let pgj = std.json.Cursor.new(pg.stdout)
+            assert pgj.field("lines_emitted")?.as_u64()? <= 1
+            if pgj.field("truncated")?.as_bool()? {
+                let next = pgj.field("next_line")?.as_u64()?
+                assert next == 1
+                let pg2 = archq_run(["decompile", obj.clone(), "--va", cva.clone(),
+                                     "--line-start", "1", "--line-limit", "1"])?
+                assert pg2.status == .Code(0)
+                let pg2j = std.json.Cursor.new(pg2.stdout)
+                assert pg2j.field("lines_emitted")?.as_u64()? == 1
+                let plines = pg2j.field("lines")?
+                while plines.next_elem()? is .Some(line) {
+                    assert line.field("provenance")?.as_str()? != ""
+                    assert line.field("confidence")?.raw()?.len() > 0
+                }
+            }
+        }
+    }
+}
+
+@tag("integration")
+test "architecture unsupported instructions expose coverage verification and unlifted provenance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-archbad")?
+        defer dir.close_quiet()
+        let arm_asm = dir.join("bad_arm.s")?
+        std.sys.write_text(arm_asm, ".text\n.globl bad\n.type bad,%function\nbad:\n mrc p15, 0, r0, c1, c0, 0\n bx lr\n")?
+        let a64_asm = dir.join("bad_a64.s")?
+        std.sys.write_text(a64_asm, ".text\n.globl bad\n.type bad,@function\nbad:\n mrs x0, tpidr_el0\n ret\n")?
+        let x86_asm = dir.join("bad_x86.s")?
+        std.sys.write_text(x86_asm, ".text\n.globl bad\n.type bad,@function\nbad:\n wrmsr\n ret\n")?
+        let targets = [
+            ("bad_arm.o", "armv7-linux-gnueabihf", arm_asm.clone()),
+            ("bad_a64.o", "aarch64-linux-gnu", a64_asm.clone()),
+            ("bad_x86.o", "i386-linux-gnu", x86_asm.clone()),
+        ]
+        for item in targets {
+            let (name, triple, asm) = item
+            let obj = dir.join(name)?
+            let triple_owned = triple.clone()
+            let asm_owned = asm.clone()
+            let cc = std.sys.command("clang")
+            cc.args = ["--target=${triple_owned}", "-c", asm_owned, "-o", obj.clone()]
+            cc.timeout_ns = ARCHQ_TIMEOUT
+            let built = try { std.sys.Process.run_status(cc)? } catch {
+                std.sys.IoError { .. } => return (),
+            }
+            if built.status != .Code(0) { return () }
+            let fq = archq_run(["funcs", obj.clone(), "--name", "bad"])?
+            assert fq.status == .Code(0)
+            let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let ir = archq_run(["ir", obj.clone(), "--va", va.clone()])?
+            assert ir.status == .Code(0) && ir.stderr.is_empty()
+            let ij = std.json.Cursor.new(ir.stdout)
+            assert ij.field("lift_coverage")?.field("instructions_unsupported")?.as_u64()? >= 1
+            assert ij.field("lift_coverage")?.field("complete")?.as_bool()? == false
+            assert ij.field("verification")?.field("failed")?.as_bool()? == true
+            assert ir.stdout.contains("\"kind\":\"unsupported_instruction\"")
+            let dec = archq_run(["decompile", obj, "--va", va])?
+            assert dec.status == .Code(0) && dec.stderr.is_empty()
+            let dj = std.json.Cursor.new(dec.stdout)
+            assert dj.field("status")?.as_str()? == "partial"
+            assert dj.field("partial")?.as_bool()? == true
+            assert dj.field("lift_coverage")?.field("instructions_unsupported")?.as_u64()? >= 1
+            assert dj.field("verification")?.field("failed")?.as_bool()? == true
+            assert dec.stdout.contains("\"provenance\":\"unlifted\"")
+            assert dec.stdout.contains("\"confidence\":0.20")
+        }
+    }
+}
+
+@tag("integration")
+test "architecture format uniformity bounds paging and malformed inputs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("rex-archbounds")?
+        defer dir.close_quiet()
+        let script = r#"import sys,struct,pathlib
+d=pathlib.Path(sys.argv[1])
+buf=bytearray(0x400)
+buf[0:2]=b'MZ'; struct.pack_into('<I',buf,0x3c,0x80); buf[0x80:0x84]=b'PE\0\0'
+struct.pack_into('<HHIIIHH',buf,0x84,0x8664,1,0,0,0,0xF0,0x22)
+opt=0x98; struct.pack_into('<H',buf,opt,0x20b); struct.pack_into('<I',buf,opt+16,0x1000)
+struct.pack_into('<Q',buf,opt+24,0x140000000); struct.pack_into('<I',buf,opt+32,0x1000)
+struct.pack_into('<I',buf,opt+36,0x200); struct.pack_into('<I',buf,opt+56,0x2000)
+struct.pack_into('<I',buf,opt+60,0x200); struct.pack_into('<H',buf,opt+68,3)
+struct.pack_into('<H',buf,opt+70,0x140); struct.pack_into('<Q',buf,opt+72,0x100000)
+struct.pack_into('<Q',buf,opt+80,0x1000); struct.pack_into('<Q',buf,opt+88,0x100000)
+struct.pack_into('<Q',buf,opt+96,0x1000); struct.pack_into('<I',buf,opt+108,16)
+sec=0x188; buf[sec:sec+5]=b'.text'; struct.pack_into('<IIII',buf,sec+8,0x240,0x1000,0x200,0x200)
+struct.pack_into('<I',buf,sec+36,0x60000020); buf[0x200:0x206]=bytes([0xb8,7,0,0,0,0xc3])
+pe32=bytearray(buf)
+struct.pack_into('<H',pe32,0x84,0x14c); struct.pack_into('<H',pe32,opt,0x10b)
+struct.pack_into('<I',pe32,opt+28,0x400000); struct.pack_into('<I',pe32,opt+72,0x100000)
+struct.pack_into('<I',pe32,opt+76,0x1000); struct.pack_into('<I',pe32,opt+80,0x100000)
+struct.pack_into('<I',pe32,opt+84,0x1000); struct.pack_into('<I',pe32,opt+92,16)
+(d/'minpe32.exe').write_bytes(pe32)
+(d/'shortpe32.exe').write_bytes(pe32[:0x180])
+"#
+        let py = std.sys.command("python3")
+        py.args = ["-c", script, dir.join(".")?]
+        py.timeout_ns = ARCHQ_TIMEOUT
+        assert (std.sys.Process.run_status(py)?).status == .Code(0)
+
+        let pe = dir.join("minpe32.exe")?
+        let ir1 = archq_run(["ir", pe.clone(), "--va", "0x401000"])?
+        assert ir1.status == .Code(0) && ir1.stderr.is_empty()
+        let ir2 = archq_run(["ir", pe.clone(), "--va", "0x401000"])?
+        assert ir2.stdout == ir1.stdout
+        let ij = std.json.Cursor.new(ir1.stdout)
+        assert ij.field("lift_coverage")?.field("complete")?.as_bool()? == true
+        assert ij.field("analysis_passes")?.field("value_numbers_total")?.as_u64()? >= 2
+        assert ij.field("analysis_passes")?.field("typed_rows")?.as_u64()? >= 1
+        assert ij.field("verification")?.field("failed")?.as_bool()? == false
+        let dec = archq_run(["decompile", pe.clone(), "--va", "0x401000"])?
+        assert dec.status == .Code(0) && dec.stderr.is_empty()
+        let dj = std.json.Cursor.new(dec.stdout)
+        assert dj.field("status")?.as_str()? == "complete"
+        assert dj.field("lift_coverage")?.field("complete")?.as_bool()? == true
+        assert dec.stdout.contains("\"provenance\":\"lifted\"")
+        assert dec.stdout.contains("\"confidence\":1.00")
+
+        let mal = dir.join("shortpe32.exe")?
+        let bad_ir = archq_run(["ir", mal.clone(), "--va", "0x401000"])?
+        assert bad_ir.status == .Code(1)
+        assert bad_ir.stderr.contains("\"code\":\"invalid_format\"")
+        let bad_dec = archq_run(["decompile", mal.clone(), "--va", "0x401000"])?
+        assert bad_dec.status == .Code(1)
+        assert bad_dec.stderr.contains("\"code\":\"invalid_format\"")
+
+        let csrc = dir.join("coff_quality.c")?
+        std.sys.write_text(csrc, "int mix(int a, int b) { int x = a + 3; if (a > b) x *= 2; return x; }\n")?
+        let coff = dir.join("quality.obj")?
+        let cc = std.sys.command("clang")
+        cc.args = ["--target=i386-windows-gnu", "-O1", "-c", csrc.clone(), "-o", coff.clone()]
+        cc.timeout_ns = ARCHQ_TIMEOUT
+        let built = try { std.sys.Process.run_status(cc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        if built.status == .Code(0) {
+            let fq = archq_run(["funcs", coff.clone(), "--name", "_mix"])?
+            assert fq.status == .Code(0)
+            let va = std.json.Cursor.new(fq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let cir = archq_run(["ir", coff.clone(), "--va", va.clone()])?
+            assert cir.status == .Code(0) && cir.stderr.is_empty()
+            let cij = std.json.Cursor.new(cir.stdout)
+            assert cij.field("lift_coverage")?.field("complete")?.as_bool()? == true
+            assert cij.field("verification")?.field("failed")?.as_bool()? == false
+            let cdec = archq_run(["decompile", coff, "--va", va])?
+            assert cdec.status == .Code(0) && cdec.stderr.is_empty()
+            let cdj = std.json.Cursor.new(cdec.stdout)
+            assert cdj.field("status")?.as_str()? == "complete"
+            assert cdec.stdout.contains("\"provenance\":\"lifted\"")
+        }
+
+        let big_asm = dir.join("big_arm.s")?
+        let big_lines = r#".text
+.globl big_leaf
+.type big_leaf,%function
+big_leaf:
+ bx lr
+.size big_leaf,.-big_leaf
+.globl big_arch
+.type big_arch,%function
+big_arch:
+ push {r4, lr}
+"#
+        let big_buf = std.bytes.Bytes.new()
+        big_buf.push_str(big_lines)
+        let rep: u64 = 0
+        while rep < 80 { big_buf.push_str(" bl big_leaf\n"); rep += 1 }
+        let add_rep: u64 = 0
+        while add_rep < 1200 { big_buf.push_str(" add r0, r0, #1\n"); add_rep += 1 }
+        big_buf.push_str(" bx lr\n.size big_arch,.-big_arch\n")
+        std.sys.write_text(big_asm.clone(), std.bytes.Bytes.into_str(big_buf) ?? "")?
+        let big_obj = dir.join("big_arm.o")?
+        let bcc = std.sys.command("clang")
+        bcc.args = ["--target=armv7-linux-gnueabihf", "-c", big_asm, "-o", big_obj.clone()]
+        bcc.timeout_ns = ARCHQ_TIMEOUT
+        let bbuilt = try { std.sys.Process.run_status(bcc)? } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        if bbuilt.status != .Code(0) { return () }
+        let bfq = archq_run(["funcs", big_obj.clone(), "--name", "big_arch"])?
+        assert bfq.status == .Code(0)
+        let bva = std.json.Cursor.new(bfq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+        let bir1 = archq_run(["ir", big_obj.clone(), "--va", bva.clone(), "--limit", "16"])?
+        let bir2 = archq_run(["ir", big_obj.clone(), "--va", bva.clone(), "--limit", "16"])?
+        assert bir1.status == .Code(0) && bir2.stdout == bir1.stdout
+        let bij = std.json.Cursor.new(bir1.stdout)
+        assert bij.field("instructions")?.as_u64()? >= 1000
+        assert bij.field("truncated")?.as_bool()? == true
+        assert bij.field("stop_reason")?.as_str()? == "line_limit"
+        assert bij.field("lift_coverage")?.field("complete")?.as_bool()? == true
+        assert bij.field("analysis_passes")?.field("calls_total")?.as_u64()? >= 80
+        assert bij.field("verification")?.field("failed")?.as_bool()? == false
+        let bitems = bij.field("items")?
+        let bcount: u64 = 0
+        while bitems.next_elem()? is .Some(_) { bcount += 1 }
+        assert bcount == 16
+
+        let bd1 = archq_run(["decompile", big_obj.clone(), "--va", bva.clone(), "--line-limit", "16"])?
+        assert bd1.status == .Code(0) && bd1.stderr.is_empty()
+        let bdj = std.json.Cursor.new(bd1.stdout)
+        assert bdj.field("lines_emitted")?.as_u64()? <= 16
+        assert bdj.field("truncated")?.as_bool()? == true
+        let bnext = bdj.field("next_line")?.as_u64()?
+        assert bnext > 0
+        let bd2 = archq_run(["decompile", big_obj.clone(), "--va", bva.clone(),
+                              "--line-start", "16", "--line-limit", "16"])?
+        assert bd2.status == .Code(0)
+        let bd2j = std.json.Cursor.new(bd2.stdout)
+        assert bd2j.field("line_start")?.as_u64()? == 16
+        let blines = bd2j.field("lines")?
+        while blines.next_elem()? is .Some(line) {
+            assert line.field("provenance")?.as_str()? != ""
+            assert line.field("confidence")?.raw()?.len() > 0
+        }
+        let bad_limit = archq_run(["decompile", big_obj.clone(), "--va", bva.clone(), "--line-limit", "9000"])?
+        assert bad_limit.status == .Code(1)
+        let huge_start = archq_run(["decompile", big_obj.clone(), "--va", bva.clone(),
+                                    "--line-start", "100000", "--line-limit", "4"])?
+        assert huge_start.status == .Code(0)
+        assert std.json.Cursor.new(huge_start.stdout).field("lines_emitted")?.as_u64()? == 0
+        let huge_limit = archq_run(["ir", big_obj, "--va", bva, "--limit", "999999"])?
+        assert huge_limit.status == .Code(0)
+        assert std.json.Cursor.new(huge_limit.stdout).field("truncated")?.as_bool()? == true
+        assert std.json.Cursor.new(huge_limit.stdout).field("stop_reason")?.as_str()? == "line_limit"
+    }
+}
