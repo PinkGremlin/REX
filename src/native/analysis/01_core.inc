@@ -1626,10 +1626,9 @@ static int etrel_relocate_section_copy(const uint8_t *map, size_t map_size,
     return 1;
 }
 
-/* Resolve an x86-64 RIP-relative displacement in an ET_REL object. Linkers
-   patch these fields from .rela.text/.rel.text; the synthetic section map
-   otherwise sees only the placeholder zero. Kept bounded and invoked only
-   on ET_REL query paths. */
+/* Resolve a linker relocation covering an instruction immediate/displacement
+   field in an ET_REL object. x86 encodes PC-relative displacements in a field
+   at field_va; ARM/AArch64 relocations cover the instruction itself. */
 static int etrel_rip_target(uint64_t insn_va, uint64_t field_va,
                             uint64_t next_va, uint64_t *out)
 {
@@ -1639,7 +1638,6 @@ static int etrel_rip_target(uint64_t insn_va, uint64_t field_va,
     if (!G.sec_valid || !G.secs)
         return 0;
     int target_idx = -1;
-    uint64_t roff_target = 0;
     const RexSec *ts = NULL;
     for (uint32_t i = 0; i < G.shnum; ++i) {
         const RexSec *s = &G.secs[i];
@@ -1648,51 +1646,111 @@ static int etrel_rip_target(uint64_t insn_va, uint64_t field_va,
         if (insn_va >= s->addr && insn_va - s->addr < s->size
             && field_va >= s->addr && field_va - s->addr < s->size) {
             target_idx = (int)i;
-            roff_target = field_va - s->addr;
             ts = s;
             break;
         }
     }
     if (!ts || target_idx < 0)
         return 0;
+    int is_x86 = G.arch == REX_ARCH_X86_64 || G.arch == REX_ARCH_X86_32;
+    int is_arm = G.arch == REX_ARCH_ARM;
+    int is_a64 = G.arch == REX_ARCH_AARCH64;
+    if (!is_x86 && !is_arm && !is_a64)
+        return 0;
+    uint64_t roff_target = is_x86 ? field_va - ts->addr : insn_va - ts->addr;
     for (uint32_t ri = 0; ri < G.shnum; ++ri) {
         const RexSec *rs = &G.secs[ri];
         if ((rs->type != 4 && rs->type != 9) || (int)rs->info != target_idx)
             continue;
-        unsigned esz = G.elf_class == 1 ? (rs->type == 4 ? 12u : 8u)
-                                      : (rs->type == 4 ? 24u : 16u);
+        int rela = rs->type == 4;
+        unsigned esz = G.elf_class == 1 ? (rela ? 12u : 8u)
+                                        : (rela ? 24u : 16u);
         if ((rs->entsize && rs->entsize != esz) || rs->off > G.size
             || rs->size > G.size - rs->off)
             continue;
         uint64_t count = rs->size / esz;
         if (count > 1000000) count = 1000000;
         const RexSec *symsec = rs->link < G.shnum ? &G.secs[rs->link] : NULL;
-        if (!symsec || symsec->entsize != 24)
+        if (!symsec || symsec->entsize != elf_sym_entsize())
             continue;
         for (uint64_t k = 0; k < count; ++k) {
             const uint8_t *ep = G.map + rs->off + k * esz;
-            if (rex_rd64(ep) != roff_target)
+            uint64_t roff = 0;
+            uint32_t sym = 0, rtype = 0;
+            int64_t expl_add = 0;
+            if (G.elf_class == 1) {
+                roff = rex_rd32(ep);
+                uint32_t rinfo = rex_rd32(ep + 4);
+                sym = rinfo >> 8;
+                rtype = rinfo & 0xffu;
+                if (rela) expl_add = (int32_t)rex_rd32(ep + 8);
+            } else {
+                roff = rex_rd64(ep);
+                uint64_t rinfo = rex_rd64(ep + 8);
+                sym = (uint32_t)(rinfo >> 32);
+                rtype = (uint32_t)rinfo;
+                if (rela) expl_add = (int64_t)rex_rd64(ep + 16);
+            }
+            if (roff != roff_target)
                 continue;
-            uint64_t rinfo = rex_rd64(ep + 8);
-            uint32_t rtype = (uint32_t)rinfo;
-            if (rtype != 2 && rtype != 4)
-                return 0; /* PC32 / PLT32 */
-            uint32_t sym = (uint32_t)(rinfo >> 32);
             uint64_t S = 0;
             if (!etrel_sym_value(G.map, G.size, G.secs, G.shnum, symsec, sym, &S))
-                return 0;
-            int64_t A = 0;
-            if (rs->type == 4) {
-                A = (int64_t)rex_rd64(ep + 16);
-            } else {
-                if (ts->off > G.size || ts->size > G.size - ts->off
-                    || roff_target > ts->size - 4)
+                continue;
+            if (is_x86) {
+                unsigned width = 0;
+                int pc_rel = 0, is_abs = 0;
+                if (G.arch == REX_ARCH_X86_64) {
+                    switch (rtype) {
+                    case 1: width = 8; is_abs = 1; break; /* R_X86_64_64 */
+                    case 2: case 4: width = 4; pc_rel = 1; break; /* PC32/PLT32 */
+                    case 10: case 11: width = 4; is_abs = 1; break; /* 32/32S */
+                    case 12: width = 2; is_abs = 1; break;
+                    case 13: width = 2; pc_rel = 1; break;
+                    case 14: width = 1; is_abs = 1; break;
+                    case 15: width = 1; pc_rel = 1; break;
+                    default: continue;
+                    }
+                } else {
+                    switch (rtype) {
+                    case 1: width = 4; is_abs = 1; break; /* R_386_32 */
+                    case 2: case 4: width = 4; pc_rel = 1; break; /* PC32/PLT32 */
+                    case 10: width = 4; is_abs = 1; break; /* R_386_32PLT */
+                    case 11: width = 2; is_abs = 1; break; /* R_386_16 */
+                    case 12: width = 2; pc_rel = 1; break; /* R_386_PC16 */
+                    case 13: width = 1; is_abs = 1; break; /* R_386_8 */
+                    case 14: width = 1; pc_rel = 1; break; /* R_386_PC8 */
+                    default: continue;
+                    }
+                }
+                uint64_t rel_off = roff;
+                if (rel_off > ts->size || width > ts->size - rel_off)
                     return 0;
-                A = etrel_load_signed(G.map + ts->off + roff_target, 4);
+                int64_t A = rela ? expl_add
+                    : etrel_load_signed(G.map + ts->off + rel_off, width);
+                uint64_t value = S + (uint64_t)A;
+                if (pc_rel)
+                    value += next_va - field_va;
+                else
+                    (void)is_abs;
+                *out = value;
+                return 1;
             }
-            uint64_t value = S + (uint64_t)A + (next_va - field_va);
-            *out = value;
-            return 1;
+            if (is_arm) {
+                if (rtype != 1 && rtype != 10 && rtype != 27 && rtype != 28
+                    && rtype != 29 && rtype != 30)
+                    continue;
+                /* Branch/call relocations target the symbol address. */
+                *out = S + (uint64_t)expl_add;
+                if ((G.arch == REX_ARCH_ARM) && (*out & 1))
+                    *out &= ~1ull;
+                return 1;
+            }
+            if (is_a64) {
+                if (rtype != 282 && rtype != 283) /* JUMP26 / CALL26 */
+                    continue;
+                *out = S + (uint64_t)expl_add;
+                return 1;
+            }
         }
     }
     return 0;
@@ -1717,7 +1775,9 @@ static int etrel_resolve_field_value(uint64_t va, uint64_t *out)
             const RexSec *rs = &G.secs[ri];
             if ((rs->type != 4 && rs->type != 9) || rs->info != i)
                 continue;
-            unsigned esz = rs->type == 4 ? 24 : 16;
+            int rela = rs->type == 4;
+            unsigned esz = G.elf_class == 1 ? (rela ? 12u : 8u)
+                                            : (rela ? 24u : 16u);
             if ((rs->entsize && rs->entsize != esz) || rs->off > G.size
                 || rs->size > G.size - rs->off)
                 continue;
@@ -1728,38 +1788,66 @@ static int etrel_resolve_field_value(uint64_t va, uint64_t *out)
                 continue;
             for (uint64_t k = 0; k < count; ++k) {
                 const uint8_t *ep = G.map + rs->off + k * esz;
-                if (rex_rd64(ep) != roff_target)
+                uint64_t roff = 0;
+                uint32_t sym = 0, rtype = 0;
+                int64_t expl_add = 0;
+                if (G.elf_class == 1) {
+                    roff = rex_rd32(ep);
+                    uint32_t rinfo = rex_rd32(ep + 4);
+                    sym = rinfo >> 8;
+                    rtype = rinfo & 0xffu;
+                    if (rela) expl_add = (int32_t)rex_rd32(ep + 8);
+                } else {
+                    roff = rex_rd64(ep);
+                    uint64_t rinfo = rex_rd64(ep + 8);
+                    sym = (uint32_t)(rinfo >> 32);
+                    rtype = (uint32_t)rinfo;
+                    if (rela) expl_add = (int64_t)rex_rd64(ep + 16);
+                }
+                if (roff != roff_target)
                     continue;
-                uint64_t rinfo = rex_rd64(ep + 8);
-                uint32_t sym = (uint32_t)(rinfo >> 32);
-                uint32_t rtype = (uint32_t)rinfo;
                 uint64_t S = 0;
                 if (!etrel_sym_value(G.map, G.size, G.secs, G.shnum, symsec, sym, &S))
                     return 0;
-                int64_t A = 0;
-                if (rs->type == 4) {
-                    A = (int64_t)rex_rd64(ep + 16);
+                unsigned width = 4;
+                int kind = 0; /* 0 abs, 1 pc-relative, 2 32-bit abs */
+                if (G.arch == REX_ARCH_X86_64) {
+                    if (rtype == 1) { width = 8; kind = 0; }
+                    else if (rtype == 2 || rtype == 4) { width = 4; kind = 1; }
+                    else if (rtype == 10 || rtype == 11) { width = 4; kind = 2; }
+                    else return 0;
+                } else if (G.arch == REX_ARCH_X86_32) {
+                    if (rtype == 1) { width = 4; kind = 0; }
+                    else if (rtype == 2 || rtype == 4) { width = 4; kind = 1; }
+                    else return 0;
+                } else if (G.arch == REX_ARCH_ARM) {
+                    if (rtype == 2) { width = 4; kind = 0; } /* R_ARM_ABS32 */
+                    else if (rtype == 3) { width = 4; kind = 1; } /* REL32 */
+                    else return 0;
+                } else if (G.arch == REX_ARCH_AARCH64) {
+                    if (rtype == 257) { width = 8; kind = 0; } /* ABS64 */
+                    else if (rtype == 258) { width = 4; kind = 0; } /* ABS32 */
+                    else if (rtype == 260) { width = 4; kind = 1; } /* PREL32 */
+                    else return 0;
                 } else {
-                    unsigned w = rtype == 1 ? 8 : (rtype == 14 || rtype == 15) ? 1
-                             : (rtype == 12 || rtype == 13) ? 2 : 4;
+                    return 0;
+                }
+                int64_t A = 0;
+                if (rela) {
+                    A = expl_add;
+                } else {
                     if (ts->off > G.size || ts->size > G.size - ts->off
-                        || roff_target > ts->size - w)
+                        || roff_target > ts->size - width)
                         return 0;
-                    A = etrel_load_signed(G.map + ts->off + roff_target, w);
+                    A = etrel_load_signed(G.map + ts->off + roff_target, width);
                 }
-                if (rtype == 2 || rtype == 4) {
+                if (kind == 1)
                     *out = S + (uint64_t)A - va;
-                    return 1;
-                }
-                if (rtype == 1) {
-                    *out = S + (uint64_t)A;
-                    return 1;
-                }
-                if (rtype == 10 || rtype == 11) {
+                else if (kind == 2)
                     *out = (uint32_t)(S + (uint64_t)A);
-                    return 1;
-                }
-                return 0;
+                else
+                    *out = S + (uint64_t)A;
+                return 1;
             }
         }
     }

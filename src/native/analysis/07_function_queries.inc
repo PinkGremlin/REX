@@ -1201,6 +1201,7 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
     int has_more = 0;
     int scan_limited = 0;
     int decoder_error = 0;
+    uint64_t resynced = 0;
     if (G.sec_valid && G.secs) {
         for (size_t si = 0; si < G.shnum && !has_more && !decoder_error; ++si) {
             const RexSec *sec = &G.secs[si];
@@ -1215,23 +1216,35 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
             const uint8_t *ptr = G.map + sec->off;
             size_t left = (size_t)avail;
             uint64_t addr = sec->addr;
+            size_t resync_step = 1;
+            if (G.arch == REX_ARCH_ARM)
+                resync_step = arm_thumb_at(sec->addr) ? 2 : 4;
+            else if (G.arch == REX_ARCH_AARCH64)
+                resync_step = 4;
             while (left > 0) {
                 uint64_t site = addr;
                 uint64_t before_left = left;
                 if (!cs_disasm_iter(G.cfg_handle, &ptr, &left, &addr, G.cfg_insn)) {
-                    decoder_error = 1;
-                    break;
+                    resynced++;
+                    if (left <= resync_step) { left = 0; break; }
+                    ptr += resync_step;
+                    left -= resync_step;
+                    addr += resync_step;
+                    if (scanned + resync_step > budget) { scan_limited = 1; break; }
+                    scanned += resync_step;
+                    continue;
                 }
                 scanned += before_left - left;
                 const cs_insn *ci = G.cfg_insn;
-                if (!ci->detail || ci->id != X86_INS_CALL && ci->id != X86_INS_JMP)
+                int is_call = arch_insn_is_call(ci);
+                int is_jump = arch_insn_is_jump(ci) && arch_insn_is_uncond_jmp(ci);
+                if (!ci->detail || (!is_call && !is_jump))
                     continue;
-                const cs_x86 *x = &ci->detail->x86;
-                if (x->op_count < 1 || x->operands[0].type != X86_OP_IMM)
+                uint64_t tgt = 0;
+                if (!arch_insn_imm_target(ci, &tgt))
                     continue;
-                uint64_t tgt = (uint64_t)x->operands[0].imm;
-                int kind = ci->id == X86_INS_CALL ? 0 : 1;
-                if (tgt != tstart) continue;
+                int kind = is_call ? 0 : 1;
+                if (tgt != tstart && (tgt & ~1ull) != tstart) continue;
                 if (site <= cursor) continue;
                 if (emitted >= limit) {
                     has_more = 1;
@@ -1275,6 +1288,8 @@ static int emit_callers_query(Buf *out, uint64_t va, uint64_t cursor, uint64_t l
     }
     buf_ch(out, ']');
     buf_dec_field(out, "count", emitted, &first);
+    if (resynced)
+        buf_dec_field(out, "resynced_bytes", resynced, &first);
     if (has_more) {
         buf_key(out, "next_cursor", &first);
         buf_hex_str(out, last_site);

@@ -938,22 +938,22 @@ static void graph_scan_instruction(RefGraphBuilder *b, uint64_t func, uint64_t f
 {
     if (!ci->detail)
         return;
-    int is_call = ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL);
-    int is_jump = insn_has_group(ci, CS_GRP_JUMP);
-    int is_uncond = ci->id == X86_INS_JMP;
-    const cs_x86 *x = &ci->detail->x86;
+    int is_call = arch_insn_is_call(ci);
+    int is_jump = arch_insn_is_jump(ci);
+    int is_uncond = arch_insn_is_uncond_jmp(ci);
     int handled_control = 0;
-    if ((is_call || is_jump) && x->op_count >= 1
-        && x->operands[0].type == X86_OP_IMM) {
-        uint64_t target = (uint64_t)x->operands[0].imm;
-        if (target && graph_va_mapped(target)) {
+    uint64_t ctgt = 0;
+    if ((is_call || is_jump) && arch_insn_imm_target(ci, &ctgt) && ctgt) {
+        uint64_t target = ctgt;
+        uint64_t norm = target;
+        if (G.arch == REX_ARCH_ARM && (norm & 1)) norm &= ~1ull;
+        if (graph_va_mapped(norm) || graph_va_mapped(target)) {
+            if (!graph_va_mapped(target)) target = norm;
             uint32_t role = is_call ? GR_CALL
                 : (is_uncond ? ((target < func || (fend && target >= fend))
                                 ? GR_TAIL_CALL : GR_JUMP)
                              : GR_COND_JUMP);
             if ((is_call || is_uncond) && graph_node_add_va(b, target) >= 0) {
-                /* Tail-call classification needs the caller end; func range
-                   is approximated by first instruction block's function start. */
                 graph_edge_add_conf(b, insn_va, target, func, role, 1, 0,
                                     ICONF_EXACT);
             } else if (!is_call && !is_uncond
@@ -965,38 +965,22 @@ static void graph_scan_instruction(RefGraphBuilder *b, uint64_t func, uint64_t f
     }
     if (handled_control && is_call)
         return;
-    for (uint8_t oi = 0; oi < x->op_count; ++oi) {
-        const cs_x86_op *op = &x->operands[oi];
-        if (op->type == X86_OP_IMM) {
-            if (handled_control && oi == 0)
-                continue;
-            uint64_t target = (uint64_t)op->imm;
-            if (!target || !graph_va_mapped(target))
-                continue;
-            int nidx = graph_node_add_va(b, target);
-            if (nidx < 0)
-                continue;
-            const RefGraphNode *tn = &b->nodes[nidx];
-            graph_edge_add(b, insn_va, target, func,
-                           (uint32_t)graph_role_for_target(tn->kind), 1, 0);
-        } else if (op->type == X86_OP_MEM) {
-            uint64_t target = 0;
-            if (op->mem.base == X86_REG_RIP) {
-                target = (uint64_t)(ci->address + ci->size
-                                    + (uint64_t)op->mem.disp);
-            } else if (op->mem.base == X86_REG_INVALID
-                       && op->mem.index == X86_REG_INVALID) {
-                target = (uint64_t)op->mem.disp;
-            }
-            if (!target || !graph_va_mapped(target))
-                continue;
-            int nidx = graph_node_add_va(b, target);
-            if (nidx < 0)
-                continue;
-            const RefGraphNode *tn = &b->nodes[nidx];
-            graph_edge_add(b, insn_va, target, func,
-                           (uint32_t)graph_role_for_target(tn->kind), 1, 0);
-        }
+    uint64_t refs[8];
+    int nr = arch_insn_collect_refs(ci, refs, 8);
+    for (int ri = 0; ri < nr; ++ri) {
+        uint64_t target = refs[ri];
+        if (handled_control && ri == 0 && target == ctgt)
+            continue;
+        if (G.arch == REX_ARCH_ARM && (target & 1) && !graph_va_mapped(target))
+            target &= ~1ull;
+        if (!target || !graph_va_mapped(target))
+            continue;
+        int nidx = graph_node_add_va(b, target);
+        if (nidx < 0)
+            continue;
+        const RefGraphNode *tn = &b->nodes[nidx];
+        graph_edge_add(b, insn_va, target, func,
+                       (uint32_t)graph_role_for_target(tn->kind), 1, 0);
         if (b->truncated)
             return;
     }

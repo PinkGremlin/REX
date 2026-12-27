@@ -159,10 +159,10 @@ static int arch_insn_is_call(const cs_insn *ci)
     if (G.arch == REX_ARCH_X86_64 || G.arch == REX_ARCH_X86_32)
         return ci->id == X86_INS_CALL;
     if (G.arch == REX_ARCH_ARM)
-        return !strcmp(ci->mnemonic, "bl") || !strcmp(ci->mnemonic, "blx")
-            || !strcmp(ci->mnemonic, "blxeq") || !strncmp(ci->mnemonic, "bl", 2);
+        return !strcmp(ci->mnemonic, "bl") || !strcmp(ci->mnemonic, "blx");
     if (G.arch == REX_ARCH_AARCH64)
-        return !strcmp(ci->mnemonic, "bl") || !strcmp(ci->mnemonic, "blr") || !strcmp(ci->mnemonic, "blraa") || !strcmp(ci->mnemonic, "blrab");
+        return !strcmp(ci->mnemonic, "bl") || !strcmp(ci->mnemonic, "blr")
+            || !strcmp(ci->mnemonic, "blraa") || !strcmp(ci->mnemonic, "blrab");
     return 0;
 }
 
@@ -252,14 +252,15 @@ static int arch_insn_imm_target(const cs_insn *ci, uint64_t *target)
         if (x->op_count < 1 || x->operands[0].type != X86_OP_IMM)
             return 0;
         *target = (uint64_t)x->operands[0].imm;
-        if (G.arch == REX_ARCH_X86_64) {
-            uint64_t next = ci->address + ci->size;
-            uint64_t off = x->encoding.imm_offset;
-            uint64_t field = off && off + 4 <= ci->size
-                ? ci->address + off : ci->size >= 4 ? next - 4 : next;
-            uint64_t resolved = 0;
-            if (etrel_rip_target(ci->address, field, next, &resolved))
-                *target = resolved;
+        uint64_t next = ci->address + ci->size;
+        uint64_t off = x->encoding.imm_offset;
+        uint64_t field = off && off + 4 <= ci->size
+            ? ci->address + off : ci->size >= 4 ? next - 4 : next;
+        uint64_t resolved = 0;
+        if (etrel_rip_target(ci->address, field, next, &resolved)) {
+            *target = resolved;
+        } else if (G.e_type == 1 && arch_insn_is_call(ci) && *target == next) {
+            return 0; /* PIC thunk call to the next instruction */
         }
         return 1;
     }
@@ -267,7 +268,12 @@ static int arch_insn_imm_target(const cs_insn *ci, uint64_t *target)
         const cs_arm *a = &ci->detail->arm;
         for (int i = (int)a->op_count - 1; i >= 0; --i) {
             if (a->operands[i].type == ARM_OP_IMM) {
-                *target = (uint64_t)a->operands[i].imm & ~1ull;
+                uint64_t tgt = (uint64_t)a->operands[i].imm & ~1ull;
+                uint64_t resolved = 0;
+                if (etrel_rip_target(ci->address, ci->address,
+                                     ci->address + ci->size, &resolved))
+                    tgt = resolved;
+                *target = tgt;
                 return 1;
             }
         }
@@ -277,7 +283,12 @@ static int arch_insn_imm_target(const cs_insn *ci, uint64_t *target)
         const cs_arm64 *a = &ci->detail->arm64;
         for (int i = (int)a->op_count - 1; i >= 0; --i) {
             if (a->operands[i].type == ARM64_OP_IMM) {
-                *target = (uint64_t)a->operands[i].imm;
+                uint64_t tgt = (uint64_t)a->operands[i].imm;
+                uint64_t resolved = 0;
+                if (etrel_rip_target(ci->address, ci->address,
+                                     ci->address + ci->size, &resolved))
+                    tgt = resolved;
+                *target = tgt;
                 return 1;
             }
         }
@@ -310,3 +321,157 @@ static int arch_insn_direct_call_target(const cs_insn *ci, uint64_t *target)
     return 0;
 }
 
+
+
+/* Classify an instruction operand reference to target.
+   kind: 1 = pc-relative, 2 = immediate/branch, 3 = absolute memory. */
+static int arch_insn_ref_kind(const cs_insn *ci, uint64_t target, uint8_t *kind)
+{
+    if (!ci || !ci->detail)
+        return 0;
+    if (G.arch == REX_ARCH_X86_64 || G.arch == REX_ARCH_X86_32) {
+        const cs_x86 *x = &ci->detail->x86;
+        for (uint8_t i = 0; i < x->op_count; ++i) {
+            const cs_x86_op *op = &x->operands[i];
+            if (op->type == X86_OP_MEM) {
+                if (op->mem.base == X86_REG_RIP &&
+                    (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp) == target) {
+                    *kind = 1;
+                    return 1;
+                }
+                if (op->mem.base == X86_REG_INVALID && op->mem.index == X86_REG_INVALID &&
+                    (uint64_t)op->mem.disp == target) {
+                    *kind = 3;
+                    return 1;
+                }
+            } else if (op->type == X86_OP_IMM && (uint64_t)op->imm == target) {
+                *kind = 2;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (G.arch == REX_ARCH_ARM) {
+        const cs_arm *a = &ci->detail->arm;
+        int thumb = arm_thumb_at(ci->address);
+        uint64_t pc = ci->address + (thumb ? 4u : 8u);
+        if (thumb) pc &= ~3ull;
+        for (uint8_t i = 0; i < a->op_count; ++i) {
+            const cs_arm_op *op = &a->operands[i];
+            if (op->type == ARM_OP_MEM) {
+                if (op->mem.base == ARM_REG_PC) {
+                    int64_t disp = op->mem.disp;
+                    if (op->subtracted) disp = -disp;
+                    if ((uint64_t)((int64_t)pc + disp) == target) {
+                        *kind = 1;
+                        return 1;
+                    }
+                } else if (op->mem.base == ARM_REG_INVALID
+                           && op->mem.index == ARM_REG_INVALID) {
+                    if ((uint64_t)(int64_t)op->mem.disp == target) {
+                        *kind = 3;
+                        return 1;
+                    }
+                }
+            } else if (op->type == ARM_OP_IMM) {
+                uint64_t v = (uint64_t)op->imm;
+                if (v == target || (v & ~1ull) == target) {
+                    *kind = 2;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if (G.arch == REX_ARCH_AARCH64) {
+        const cs_arm64 *a = &ci->detail->arm64;
+        for (uint8_t i = 0; i < a->op_count; ++i) {
+            const cs_arm64_op *op = &a->operands[i];
+            if (op->type == ARM64_OP_MEM) {
+                if (op->mem.base == ARM64_REG_INVALID
+                    && op->mem.index == ARM64_REG_INVALID
+                    && (uint64_t)(int64_t)op->mem.disp == target) {
+                    *kind = 3;
+                    return 1;
+                }
+            } else if (op->type == ARM64_OP_IMM) {
+                uint64_t v = (uint64_t)op->imm;
+                if (v == target) {
+                    *kind = 2;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* Collect candidate mapped addresses referenced by one instruction.
+   Returns count up to max. */
+static int arch_insn_collect_refs(const cs_insn *ci, uint64_t *out, int max)
+{
+    int n = 0;
+    if (!ci || !ci->detail || max <= 0)
+        return 0;
+    if (G.arch == REX_ARCH_X86_64 || G.arch == REX_ARCH_X86_32) {
+        const cs_x86 *x = &ci->detail->x86;
+        for (uint8_t oi = 0; oi < x->op_count && n < max; ++oi) {
+            const cs_x86_op *op = &x->operands[oi];
+            uint64_t t = 0;
+            if (op->type == X86_OP_IMM) {
+                t = (uint64_t)op->imm;
+            } else if (op->type == X86_OP_MEM) {
+                if (op->mem.base == X86_REG_RIP)
+                    t = (uint64_t)(ci->address + ci->size + (uint64_t)op->mem.disp);
+                else if (op->mem.base == X86_REG_INVALID
+                         && op->mem.index == X86_REG_INVALID)
+                    t = (uint64_t)op->mem.disp;
+            }
+            if (t)
+                out[n++] = t;
+        }
+        return n;
+    }
+    if (G.arch == REX_ARCH_ARM) {
+        const cs_arm *a = &ci->detail->arm;
+        int thumb = arm_thumb_at(ci->address);
+        uint64_t pc = ci->address + (thumb ? 4u : 8u);
+        if (thumb) pc &= ~3ull;
+        for (uint8_t oi = 0; oi < a->op_count && n < max; ++oi) {
+            const cs_arm_op *op = &a->operands[oi];
+            uint64_t t = 0;
+            if (op->type == ARM_OP_IMM) {
+                t = (uint64_t)op->imm;
+            } else if (op->type == ARM_OP_MEM && op->mem.base == ARM_REG_PC) {
+                int64_t disp = op->mem.disp;
+                if (op->subtracted) disp = -disp;
+                t = (uint64_t)((int64_t)pc + disp);
+            } else if (op->type == ARM_OP_MEM
+                       && op->mem.base == ARM_REG_INVALID
+                       && op->mem.index == ARM_REG_INVALID) {
+                t = (uint64_t)(int64_t)op->mem.disp;
+            }
+            if (t)
+                out[n++] = t;
+        }
+        return n;
+    }
+    if (G.arch == REX_ARCH_AARCH64) {
+        const cs_arm64 *a = &ci->detail->arm64;
+        for (uint8_t oi = 0; oi < a->op_count && n < max; ++oi) {
+            const cs_arm64_op *op = &a->operands[oi];
+            uint64_t t = 0;
+            if (op->type == ARM64_OP_IMM)
+                t = (uint64_t)op->imm;
+            else if (op->type == ARM64_OP_MEM
+                     && op->mem.base == ARM64_REG_INVALID
+                     && op->mem.index == ARM64_REG_INVALID)
+                t = (uint64_t)(int64_t)op->mem.disp;
+            if (t)
+                out[n++] = t;
+        }
+        return n;
+    }
+    return 0;
+}

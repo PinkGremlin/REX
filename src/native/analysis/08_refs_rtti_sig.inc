@@ -2,28 +2,7 @@
 
 static int ref_kind_for_insn(const cs_insn *insn, uint64_t target, uint8_t *kind)
 {
-    if (!insn->detail)
-        return 0;
-    const cs_x86 *x = &insn->detail->x86;
-    for (uint8_t i = 0; i < x->op_count; ++i) {
-        const cs_x86_op *op = &x->operands[i];
-        if (op->type == X86_OP_MEM) {
-            if (op->mem.base == X86_REG_RIP &&
-                (uint64_t)(insn->address + insn->size + (uint64_t)op->mem.disp) == target) {
-                *kind = 1; /* rip_relative */
-                return 1;
-            }
-            if (op->mem.base == X86_REG_INVALID && op->mem.index == X86_REG_INVALID &&
-                (uint64_t)op->mem.disp == target) {
-                *kind = 3; /* absolute_memory */
-                return 1;
-            }
-        } else if (op->type == X86_OP_IMM && (uint64_t)op->imm == target) {
-            *kind = 2; /* immediate/branch */
-            return 1;
-        }
-    }
-    return 0;
+    return arch_insn_ref_kind(insn, target, kind);
 }
 
 static const RexSec *section_for_va(uint64_t va)
@@ -735,7 +714,7 @@ static int xref_ranges_build(XrefRange **out, size_t *nout)
 
 static int xref_scan_indirect_jmp(const cs_insn *ci)
 {
-    if (ci->id != X86_INS_JMP || !ci->size)
+    if (!arch_is_x86() || ci->id != X86_INS_JMP || !ci->size)
         return 0;
     const uint8_t *b = ci->bytes;
     unsigned k = 0;
@@ -796,6 +775,8 @@ static int xref_raw_function_maybe(const RexFunc *f, uint64_t target,
     if (need_vcall) *need_vcall = 0;
     if (!f || f->end <= f->addr)
         return 0;
+    if (G.arch != REX_ARCH_X86_64)
+        return 1;
     uint64_t off = 0, avail = 0;
     if (!va_to_file(f->addr, &off, &avail) || !avail)
         return 0;
@@ -902,9 +883,9 @@ static int xref_hit_from_cfg(CFG *cfg, const RexFunc *f, uint64_t target,
             }
         if (is_switch_site)
             continue;
-        int is_call = ci->id == X86_INS_CALL || insn_has_group(ci, CS_GRP_CALL);
-        int is_jump = insn_has_group(ci, CS_GRP_JUMP);
-        int is_uncond = ci->id == X86_INS_JMP;
+        int is_call = arch_insn_is_call(ci);
+        int is_jump = arch_insn_is_jump(ci);
+        int is_uncond = arch_insn_is_uncond_jmp(ci);
         int outside = f->end > f->addr
             ? (target < f->addr || target >= f->end)
             : (target != f->addr);
@@ -1582,30 +1563,35 @@ static int flirt_build(const RexFunc *f, FlirtSig *sig)
         uint64_t off = insn_va - f->addr;
         if (!ci->detail)
             continue;
-        const cs_x86 *x = &ci->detail->x86;
-        const cs_x86_encoding *enc = &x->encoding;
-        int is_branch = ci->id == X86_INS_CALL || ci->id == X86_INS_JMP
-            || (ci->id >= X86_INS_JA && ci->id <= X86_INS_JLE);
-        if (is_branch && enc->imm_size)
-            flirt_mask_range(sig->mask, sig->len, off + enc->imm_offset, enc->imm_size);
-        int rip_mem = 0, abs_mem = 0, big_imm = 0;
-        for (uint8_t oi = 0; oi < x->op_count; ++oi) {
-            const cs_x86_op *op = &x->operands[oi];
-            if (op->type == X86_OP_MEM) {
-                if (op->mem.base == X86_REG_RIP)
-                    rip_mem = 1;
-                else if (op->mem.base == X86_REG_INVALID
-                         && op->mem.index == X86_REG_INVALID)
-                    abs_mem = 1;
-            } else if (op->type == X86_OP_IMM && !is_branch) {
-                if (op->imm > 0xffffff || op->imm < -0x1000000)
-                    big_imm = 1;
+        if (arch_is_x86()) {
+            const cs_x86 *x = &ci->detail->x86;
+            const cs_x86_encoding *enc = &x->encoding;
+            int is_branch = ci->id == X86_INS_CALL || ci->id == X86_INS_JMP
+                || (ci->id >= X86_INS_JA && ci->id <= X86_INS_JLE);
+            if (is_branch && enc->imm_size)
+                flirt_mask_range(sig->mask, sig->len, off + enc->imm_offset, enc->imm_size);
+            int rip_mem = 0, abs_mem = 0, big_imm = 0;
+            for (uint8_t oi = 0; oi < x->op_count; ++oi) {
+                const cs_x86_op *op = &x->operands[oi];
+                if (op->type == X86_OP_MEM) {
+                    if (op->mem.base == X86_REG_RIP)
+                        rip_mem = 1;
+                    else if (op->mem.base == X86_REG_INVALID
+                             && op->mem.index == X86_REG_INVALID)
+                        abs_mem = 1;
+                } else if (op->type == X86_OP_IMM && !is_branch) {
+                    if (op->imm > 0xffffff || op->imm < -0x1000000)
+                        big_imm = 1;
+                }
             }
+            if ((rip_mem || abs_mem) && enc->disp_size)
+                flirt_mask_range(sig->mask, sig->len, off + enc->disp_offset, enc->disp_size);
+            if (big_imm && enc->imm_size)
+                flirt_mask_range(sig->mask, sig->len, off + enc->imm_offset, enc->imm_size);
+        } else if (arch_insn_is_call(ci) || arch_insn_is_jump(ci)) {
+            /* Neutralize PC-relative branch fields for cross-image matching. */
+            flirt_mask_range(sig->mask, sig->len, off, ci->size);
         }
-        if ((rip_mem || abs_mem) && enc->disp_size)
-            flirt_mask_range(sig->mask, sig->len, off + enc->disp_offset, enc->disp_size);
-        if (big_imm && enc->imm_size)
-            flirt_mask_range(sig->mask, sig->len, off + enc->imm_offset, enc->imm_size);
         (void)before;
     }
     /* CRC is computed over masked pattern bytes (address/relocation bytes

@@ -3756,7 +3756,7 @@ test "ARM, AArch64 and x86-32 ELF code analysis and decompilation work" {
         let dir = std.r#test.TempDir.with_prefix("rex-arch")?
         defer dir.close_quiet()
         let csrc = dir.join("arch.c")?
-        std.sys.write_text(csrc, "int add(int a, int b) { return a + b; }\nint sum3(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) s += p[i]; return s; }\n")?
+        std.sys.write_text(csrc, "int add(int a, int b) { return a + b; }\n__attribute__((noinline)) int leaf(int x) { return x * 3 + 1; }\nint caller(int a) { return leaf(a) + leaf(a + 1); }\nint sum3(int *p, int n) { int s = 0; for (int i = 0; i < n; ++i) s += p[i]; return s; }\n")?
         let targets = [
             ("arm.o", ["--target=armv7-linux-gnueabihf", "-O1", "-c"]),
             ("a64.o", ["--target=aarch64-linux-gnu", "-O1", "-c"]),
@@ -3788,12 +3788,28 @@ test "ARM, AArch64 and x86-32 ELF code analysis and decompilation work" {
             let ir = run_rex(["ir", obj.clone(), "--va", va.clone()])?
             assert ir.status == .Code(0) && ir.stdout.contains("\"items\"")
             assert ir.stdout.contains("\"live_out\"") && ir.stdout.contains("\"uses\"")
-            let dec = run_rex(["decompile", obj, "--va", va])?
+            let dec = run_rex(["decompile", obj.clone(), "--va", va.clone()])?
             assert dec.status == .Code(0) && dec.stderr.is_empty()
             let j = std.json.Cursor.new(dec.stdout)
             assert j.field("signature")?.as_str()?.contains("add(")
             assert dec.stdout.contains("return ")
             assert j.field("lines_emitted")?.as_u64()? > 0
+            let lq = run_rex(["funcs", obj.clone(), "--name", "leaf"])?
+            assert lq.status == .Code(0)
+            let leaf = std.json.Cursor.new(lq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let cq = run_rex(["funcs", obj.clone(), "--name", "caller"])?
+            assert cq.status == .Code(0)
+            let caller = std.json.Cursor.new(cq.stdout).field("items")?.index(0)?.field("addr")?.as_str()?.clone()
+            let callers = run_rex(["callers", obj.clone(), "--va", leaf.clone(), "--limit", "5"])?
+            assert callers.status == .Code(0) && callers.stderr.is_empty()
+            assert callers.stdout.contains("\"count\":2")
+            assert callers.stdout.contains("\"kind\":\"call\"")
+            let refs = run_rex(["refs", obj.clone(), "--va", leaf.clone(), "--limit", "5"])?
+            assert refs.status == .Code(0) && refs.stderr.is_empty()
+            let cg = run_rex(["callgraph", obj, "--va", caller, "--depth", "1"])?
+            assert cg.status == .Code(0) && cg.stderr.is_empty()
+            assert cg.stdout.contains("\"kind\":\"call\"")
+            assert cg.stdout.contains(leaf)
         }
     }
 }

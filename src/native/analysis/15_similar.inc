@@ -37,6 +37,36 @@ static uint32_t sim_insn_token(const cs_insn *ci)
     h = (h ^ ci->id) * 16777619u;
     if (!ci->detail)
         return h;
+    if (!arch_is_x86()) {
+        uint8_t oc = 0;
+        uint8_t types[8];
+        uint8_t shapes[8];
+        memset(types, 0, sizeof types);
+        memset(shapes, 0, sizeof shapes);
+        if (G.arch == REX_ARCH_ARM) {
+            const cs_arm *a = &ci->detail->arm;
+            oc = a->op_count > 8 ? 8 : a->op_count;
+            for (uint8_t i = 0; i < oc; ++i) {
+                types[i] = (uint8_t)a->operands[i].type;
+                if (a->operands[i].type == ARM_OP_MEM)
+                    shapes[i] = (uint8_t)((a->operands[i].mem.index != ARM_REG_INVALID)
+                                          | (a->operands[i].subtracted ? 2 : 0));
+            }
+        } else if (G.arch == REX_ARCH_AARCH64) {
+            const cs_arm64 *a = &ci->detail->arm64;
+            oc = a->op_count > 8 ? 8 : a->op_count;
+            for (uint8_t i = 0; i < oc; ++i) {
+                types[i] = (uint8_t)a->operands[i].type;
+                if (a->operands[i].type == ARM64_OP_MEM)
+                    shapes[i] = (uint8_t)(a->operands[i].mem.index != ARM64_REG_INVALID);
+            }
+        }
+        h = (h ^ oc) * 16777619u;
+        for (uint8_t i = 0; i < oc; ++i) {
+            h = (h ^ ((uint32_t)types[i] * 0x9e3779b9u + shapes[i])) * 16777619u;
+        }
+        return sim_mix32(h);
+    }
     const cs_x86 *x = &ci->detail->x86;
     h = (h ^ x->op_count) * 16777619u;
     for (uint8_t i = 0; i < x->op_count; ++i) {
